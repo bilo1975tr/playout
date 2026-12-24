@@ -1,0 +1,77 @@
+================================================================================
+          BIO PLAYOUT - GELİŞMİŞ SİSTEM VE YAYIN GÜVENLİĞİ YÖNERGELERİ
+================================================================================
+
+Bu belge, BioPlayout kesintisiz yayın otomasyon sisteminde geliştirme yaparken ve 
+uygulamayı genişletirken kararlılığı, yayın güvenliğini (Watchdog) ve eşzamanlılığı 
+(thread-safety) korumak için tasarlanmış kılavuzdur.
+
+--------------------------------------------------------------------------------
+1. MİMARİ VE TEKNOLOJİ KATMANLARI
+--------------------------------------------------------------------------------
+* Dil & Altyapı: C# .NET 8 Windows Forms (Yüksek DPI desteği aktif).
+* Video Oynatıcı: LibVLCSharp (VLC motoru) - Ham bellek callback mekanizması kullanır.
+* Grafik Çizim (CG): SkiaSharp (GPU hızlandırmalı vektör ve katman kompozisyonu).
+* Broadcast Çıkış: Processing.NDI (NewTek NDI SDK sarmalayıcı).
+* Veritabanı Servisi: SQLite veritabanı altyapılı thread-safe `DatabaseService.cs`.
+
+--------------------------------------------------------------------------------
+2. EŞZAMANLILIK (THREAD-SAFETY) VE KİLİT DİSİPLİNİ [CRITICAL]
+--------------------------------------------------------------------------------
+Uygulamanın arka plan iş parçacıkları (Watchdog, RTÜK Planlayıcı, Prefetch, 
+Otomasyon görevleri) ile ana arayüz (UI) thread'i arasındaki veri bütünlüğünü 
+korumak için aşağıdaki kilit kurallarına harfiyen uyulmalıdır:
+
+A. Playlist Güvenliği (`_playlistItems`):
+   * `_playlistItems` listesi üzerinde ekleme, silme, temizleme, sıralama veya 
+     döngüsel okuma (foreach, IndexOf vb.) yaparken mutlaka `lock (_playlistItems)` 
+     bloğu kullanılmalıdır.
+   * Örnek Güvenli Kullanım:
+     lock (_playlistItems)
+     {
+         _playlistItems.Clear();
+         _playlistItems.Add(yeniItem);
+     }
+   * UI üzerinde uzun süreli döngülerde koleksiyonun değişmesini önlemek için 
+     kilit altında yerel bir kopya (`ToList()`) alınmalı ve döngü bu kopya 
+     üzerinde koşturulmalıdır.
+
+B. Veritabanı Güvenliği (`DatabaseService`):
+   * Veritabanı okuma ve yazma işlemleri asenkron süreçler tarafından ortak 
+     çağrılabileceğinden, `DatabaseService` içindeki tüm public metotlar 
+     statik kilit objesiyle koruma altına alınmıştır. Doğrudan bu servis 
+     metotlarını çağırmak güvenlidir.
+
+C. UI Thread ve Invoke Altın Kuralı:
+   * Kontrollerin durumunu güncellerken veya UI elemanlarına erişirken asla 
+     kilit bloklarının (lock) içinde `Control.Invoke` veya `Control.BeginInvoke` 
+     çağrısı YAPMAYIN. Bu durum ölümcül kilitlenmelere (Deadlock) sebep olur.
+   * Önce kilidi açıp veriyi alın, ardından elde edilen veriyle UI iş parçacığına 
+     giriş (Invoke) yapın.
+
+--------------------------------------------------------------------------------
+3. GRAFİK VE RENDER HATTINI KORUMA (ZERO-ALLOCATION)
+--------------------------------------------------------------------------------
+* Video kareleri saniyede 25-60 kez VLC/NDI kanallarından akar. Her karede 
+  `new Bitmap()` veya `new SKBitmap()` oluşturmak bellek şişmesine (GC Churn) 
+  ve anlık donmalara yol açar.
+* Kare işlemede her zaman önceden tahsis edilmiş (double-buffered) tamponlar 
+  ve doğrudan pointer kopyalaması (`Buffer.MemoryCopy`) tercih edilmelidir.
+* Tüm grafik, yazı ve logo yerleşimlerinde SkiaSharp motorunun `lock (_vlcLock)` 
+  güvenli alanı altında kaldığından emin olunmalıdır.
+
+--------------------------------------------------------------------------------
+4. YENİ ÖZELLİK EKLEME VE GELİŞTİRME PRENSİPLERİ
+--------------------------------------------------------------------------------
+* Bloklamayan UI: Ağ erişimi, dosya kopyalama (prefetch), API çağrıları gibi 
+  I/O ağırlıklı işleri kesinlikle ana arayüz iş parçacığında yapmayın; her 
+  zaman `Task.Run()` veya arka plan işçileri kullanın.
+* Kaynak Yönetimi (IDisposable): MediaPlayer, Media, SKBitmap, Brush, Pen gibi 
+  unmanaged kaynakları işleri bittiğinde mutlaka `Dispose()` edin veya `using` 
+  bloğu içine alın.
+* Kararlılık Takibi: Oynatma hatalarında sistemin kararmasını önlemek için 
+  failsafe modülünün (dolgu oynatımı) devrede kalmasını sağlayın.
+
+================================================================================
+                                 Yayın Hayatında Başarılar!
+================================================================================

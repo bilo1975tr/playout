@@ -1,0 +1,148 @@
+channel:
+  id: "bio-tv-1"
+  name: "BIO TV HD"
+  timezone: "Europe/Istanbul"
+
+server:
+  listen_addr: ":3000"
+
+media:
+  ffmpeg_binary: "ffmpeg"
+  yt_dlp_binary: "yt-dlp"
+  output_mode: "hls"
+  output_target: "data/hls/live.m3u8"
+  hls_dir: "data/hls"
+  resolution: "1920x1080"
+  fps: 25
+  video_bitrate: "4500k"
+  audio_bitrate: "192k"
+  preset: "veryfast"
+  aspect_mode: "fit" # fit | fill | stretch
+  failover_source: ""
+  max_restarts: 2
+  bootstrap_samples: false
+  dry_run_ffmpeg: false
+  outputs:
+    - id: "out-hls"
+      name: "Web Önizleme (HLS)"
+      type: "hls"
+      enabled: true
+      url: "data/hls/live.m3u8"
+    - id: "out-youtube"
+      name: "YouTube Live"
+      type: "youtube"
+      enabled: false
+      url: "rtmp://a.rtmp.youtube.com/live2"
+      stream_key: ""
+    - id: "out-facebook"
+      name: "Facebook Live"
+      type: "facebook"
+      enabled: false
+      url: "rtmps://live-api-s.facebook.com:443/rtmp"
+      stream_key: ""
+    - id: "out-ndi"
+      name: "NDI Çıkışı"
+      type: "ndi"
+      enabled: false
+      url: "BIO_PLAYOUT_1"
+      bridge_url: ""
+    - id: "out-srt"
+      name: "SRT Broadcast"
+      type: "srt"
+      enabled: false
+      url: "srt://0.0.0.0:9000?mode=listener"
+    - id: "out-udp"
+      name: "UDP MPEG-TS"
+      type: "udp"
+      enabled: false
+      url: "udp://239.0.0.1:1234"
+
+overlay:
+  logo_path: "data/media/channel_logo.png"
+  logo_position: "top-right" # top-right | top-left | bottom-right | bottom-left | custom
+  logo_scale: 0.10
+  logo_opacity: 0.92
+  global_scale: 1.0
+  hidden_categories:
+    - "Reklam"
+    - "Kamu Spotu"
+  ticker_mode: "news_weather_loop" # manual | news_only | news_weather_loop
+  ticker_items: []
+  ticker_speed: 75
+  news_refresh_minutes: 10
+  news_cache_file: "data/news_cache.json"
+  news_feeds:
+    - id: "trt"
+      name: "TRT Haber"
+      url: "https://www.trthaber.com/sondakika.rss"
+      enabled: true
+    - id: "ntv"
+      name: "NTV"
+      url: "https://www.ntv.com.tr/son-dakika.rss"
+      enabled: true
+    - id: "bbc"
+      name: "BBC Türkçe"
+      url: "https://feeds.bbci.co.uk/turkce/rss.xml"
+      enabled: true
+    - id: "ht"
+      name: "Habertürk"
+      url: "https://www.haberturk.com/rss"
+      enabled: false
+  clock_visible: true
+  weather_visible: true
+  show_weather_on_filler: true
+
+psa:
+  max_video_audio_sec: 0
+  max_lower_third_sec: 10
+  prime_time_start: "17:00"
+  prime_time_end: "22:00"
+  auto_inject_interval_sec: 0
+  official_sync_url: "https://www.rtuk.gov.tr/oncelikli-yayinlar/1687"
+  ffprobe_binary: "ffprobe"
+  quarantine_dir: "data/rtuk_quarantine"
+  spots_dir: "data/rtuk_spots"
+  auto_approve_verified: false
+
+weather:
+  provider: "open-meteo" # open-meteo | mock
+  refresh_minutes: 15
+  rotation_seconds: 8
+  cache_file: "data/weather_cache.json"
+  locations:
+    - city: "İstanbul"
+      district: "Beşiktaş"
+      latitude: 41.042
+      longitude: 29.007
+    - city: "Ankara"
+      district: "Çankaya"
+      latitude: 39.920
+      longitude: 32.854
+    - city: "İzmir"
+      district: "Konak"
+      latitude: 38.419
+      longitude: 27.128
+    - city: "Tekirdağ"
+      district: "Süleymanpaşa"
+      latitude: 40.978
+      longitude: 27.511
+
+storage:
+  playlist_file: "data/playlist.json"
+  psa_campaign_file: "data/psa_campaigns.json"
+  asrun_file: "data/asrun_log.json"
+  library_file: "data/library.json"
+  library_folders_file: "data/library_folders.json"
+  library_uploads_dir: "data/media/uploads"
+  policy_file: "data/playout_policy.json"
+
+policy:
+  playlist_loop_enabled: true
+  end_of_list_mode: "filler"
+  fill_gaps_with_filler: true
+  interrupt_long_programs_for_psa: true
+  long_program_min_sec: 1200
+  psa_interval_min: 45
+  show_weather_on_filler: true
+  stall_timeout_sec: 8
+  auto_build_24h_on_start: true

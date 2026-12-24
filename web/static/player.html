@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BIO Playout — Canlı Monitör Önizleme</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Manrope:wght@500;600;700;800&display=swap" rel="stylesheet" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.15/dist/hls.min.js"></script>
+  <style>
+    body { font-family: 'Manrope', sans-serif; background: #0B0E14; color: #E2E8F0; }
+    .mono { font-family: 'JetBrains Mono', monospace; font-variant-numeric: tabular-nums; }
+    .safe-guide-action {
+      position: absolute; inset: 3.5%; border: 1px dashed rgba(245, 158, 11, 0.65); pointer-events: none;
+    }
+    .safe-guide-title {
+      position: absolute; inset: 5%; border: 1px solid rgba(56, 189, 248, 0.7); pointer-events: none;
+    }
+    .safe-guide-cross {
+      position: absolute; left: 50%; top: 50%; width: 28px; height: 28px;
+      transform: translate(-50%, -50%); pointer-events: none;
+    }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col">
+  <header class="border-b border-white/10 bg-[#0B0E14] px-6 py-3.5 flex items-center justify-between gap-6">
+    <a href="/" class="text-base font-extrabold text-white whitespace-nowrap shrink-0">BIO Playout</a>
+    <span class="hidden md:block text-xs text-slate-400 truncate mono" id="stream-meta">HLS Canlı Monitör</span>
+    <div class="flex items-center gap-2 shrink-0">
+      <button type="button" id="btn-safe" onclick="toggleSafeArea()" class="px-3 py-1.5 rounded bg-[#151A24] border border-white/10 text-xs font-semibold text-slate-200 hover:bg-[#1E2533] whitespace-nowrap">Güvenli Alan: Kapalı</button>
+      <button type="button" id="btn-overlay" onclick="toggleOverlay()" class="px-3 py-1.5 rounded bg-[#151A24] border border-white/10 text-xs font-semibold text-slate-200 hover:bg-[#1E2533] whitespace-nowrap">HTML5 Katman: Kapalı</button>
+      <button type="button" id="btn-sound" onclick="toggleSound()" class="px-3 py-1.5 rounded bg-[#151A24] border border-white/10 text-xs font-semibold text-slate-200 hover:bg-[#1E2533] whitespace-nowrap">Sesi Aç</button>
+      <button type="button" onclick="togglePiP()" class="hidden sm:inline-flex px-3 py-1.5 rounded bg-[#151A24] border border-white/10 text-xs font-semibold text-slate-200 hover:bg-[#1E2533] whitespace-nowrap">PiP</button>
+      <button type="button" onclick="goFullscreen()" class="px-3.5 py-1.5 rounded bg-amber-500 text-xs font-bold text-[#090D16] hover:bg-amber-400 whitespace-nowrap">Tam Ekran</button>
+    </div>
+  </header>
+
+  <main class="flex-1 flex flex-col items-center justify-center p-4 sm:p-6 gap-4">
+    <div id="stage" class="relative w-full max-w-[1280px] aspect-video bg-black border border-white/10 rounded-lg overflow-hidden">
+      <video id="video" class="w-full h-full object-contain" controls autoplay muted playsinline crossorigin="anonymous"></video>
+      <iframe id="overlay-frame" src="/overlay" title="Canlı HTML5 Yayın Katmanı" style="display:none" class="absolute inset-0 w-full h-full border-0 pointer-events-none"></iframe>
+      <div id="safe-guides" class="hidden absolute inset-0 pointer-events-none">
+        <div class="safe-guide-action"></div>
+        <div class="safe-guide-title"></div>
+        <svg class="safe-guide-cross" viewBox="0 0 28 28">
+          <line x1="14" y1="0" x2="14" y2="28" stroke="rgba(255,255,255,0.45)" stroke-width="1" />
+          <line x1="0" y1="14" x2="28" y2="14" stroke="rgba(255,255,255,0.45)" stroke-width="1" />
+        </svg>
+      </div>
+      <div id="wait-msg" class="absolute inset-0 flex flex-col items-center justify-center bg-[#0B0E14]/92 text-center px-6 pointer-events-none">
+        <div class="text-sm font-semibold text-white">Yayın akışı bekleniyor...</div>
+        <div class="text-xs mono text-slate-400 mt-1" id="src-label"></div>
+      </div>
+    </div>
+
+    <div class="w-full max-w-[1280px] flex flex-wrap items-center justify-between gap-4 px-1 text-xs text-slate-400">
+      <div class="flex items-center gap-3">
+        <span>Ses Seviyesi:</span>
+        <div class="w-40 h-2 bg-[#151A24] border border-white/10 rounded overflow-hidden">
+          <div id="vu-bar" class="h-full bg-emerald-500 transition-[width] duration-75" style="width: 0%"></div>
+        </div>
+        <span id="vu-db" class="mono text-slate-300">-∞ dB</span>
+      </div>
+      <div class="flex items-center gap-3">
+        <label class="flex items-center gap-2">
+          <span>Görüntü Oranı:</span>
+          <select id="fit-mode" onchange="setFitMode(this.value)" class="bg-[#151A24] border border-white/10 rounded px-2 py-1 text-slate-200">
+            <option value="object-contain">Sığdır (Contain)</option>
+            <option value="object-cover">Doldur (Cover)</option>
+            <option value="object-fill">Esnet (Fill)</option>
+          </select>
+        </label>
+        <label class="flex items-center gap-2">
+          <span>Ses:</span>
+          <input type="range" min="0" max="1" step="0.05" value="1" oninput="video.volume = Number(this.value)" class="w-20" />
+        </label>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    const params = new URLSearchParams(location.search);
+    const src = params.get('src') || '/hls/live.m3u8';
+    document.getElementById('src-label').textContent = src;
+    document.getElementById('stream-meta').textContent = src;
+
+    const video = document.getElementById('video');
+    const waitMsg = document.getElementById('wait-msg');
+    const overlayFrame = document.getElementById('overlay-frame');
+    let overlayOn = false;
+    let safeOn = false;
+    let hls = null;
+    let audioCtx = null;
+    let analyser = null;
+
+    video.addEventListener('playing', () => { waitMsg.classList.add('hidden'); initAudioMeter(); });
+    video.addEventListener('canplay', () => { if (!video.paused) waitMsg.classList.add('hidden'); });
+    video.addEventListener('error', () => waitMsg.classList.remove('hidden'));
+
+    function initAudioMeter() {
+      if (audioCtx) return;
+      try {
+        const AudioContext = window.AudioContext || window.webkitAudioContext;
+        audioCtx = new AudioContext();
+        const source = audioCtx.createMediaElementSource(video);
+        analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 256;
+        source.connect(analyser);
+        analyser.connect(audioCtx.destination);
+        const data = new Uint8Array(analyser.frequencyBinCount);
+        const tick = () => {
+          analyser.getByteTimeDomainData(data);
+          let sum = 0;
+          for (let i = 0; i < data.length; i++) {
+            const v = (data[i] - 128) / 128;
+            sum += v * v;
+          }
+          const rms = Math.sqrt(sum / data.length);
+          const db = rms > 0.0001 ? 20 * Math.log10(rms) : -60;
+          const pct = Math.max(0, Math.min(100, ((db + 60) / 60) * 100));
+          const bar = document.getElementById('vu-bar');
+          bar.style.width = `${pct.toFixed(1)}%`;
+          bar.className = `h-full transition-[width] duration-75 ${db > -3 ? 'bg-red-500' : db > -12 ? 'bg-amber-500' : 'bg-emerald-500'}`;
+          document.getElementById('vu-db').textContent = db <= -59 ? '-∞ dB' : `${db.toFixed(1)} dB`;
+          requestAnimationFrame(tick);
+        };
+        tick();
+      } catch {}
+    }
+
+    function startHLS() {
+      if (window.Hls && Hls.isSupported()) {
+        hls = new Hls({
+          liveDurationInfinity: true,
+          lowLatencyMode: false,
+          liveSyncDurationCount: 3,
+          liveMaxLatencyDurationCount: 6,
+          maxBufferLength: 6,
+          maxMaxBufferLength: 12,
+          manifestLoadingTimeOut: 6000,
+          manifestLoadingMaxRetry: 12,
+          manifestLoadingRetryDelay: 350,
+        });
+        hls.loadSource(src);
+        hls.attachMedia(video);
+        hls.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}));
+        hls.on(Hls.Events.ERROR, (_, data) => {
+          if (data.fatal) {
+            waitMsg.classList.remove('hidden');
+            setTimeout(() => { if (hls) hls.loadSource(src); }, 350);
+          }
+        });
+      } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+        video.src = src;
+      }
+    }
+
+    function toggleSound() {
+      video.muted = !video.muted;
+      if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+      document.getElementById('btn-sound').textContent = video.muted ? 'Sesi Aç' : 'Sesi Kapat';
+    }
+    function toggleOverlay() {
+      overlayOn = !overlayOn;
+      overlayFrame.style.display = overlayOn ? 'block' : 'none';
+      document.getElementById('btn-overlay').textContent = overlayOn ? 'HTML5 Katman: Açık' : 'HTML5 Katman: Kapalı';
+    }
+    function toggleSafeArea() {
+      safeOn = !safeOn;
+      document.getElementById('safe-guides').classList.toggle('hidden', !safeOn);
+      document.getElementById('btn-safe').textContent = safeOn ? 'Güvenli Alan: Açık' : 'Güvenli Alan: Kapalı';
+    }
+    function setFitMode(cls) {
+      video.className = `w-full h-full ${cls}`;
+    }
+    function togglePiP() {
+      if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
+      else if (video.requestPictureInPicture) video.requestPictureInPicture().catch(() => {});
+    }
+    function goFullscreen() {
+      const stage = document.getElementById('stage');
+      if (stage.requestFullscreen) stage.requestFullscreen();
+    }
+
+    startHLS();
+  </script>
+</body>
+</html>

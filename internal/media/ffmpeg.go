@@ -1,0 +1,1931 @@
+package media
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha1"
+	"encoding/hex"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"bioplayout-go/internal/config"
+	"bioplayout-go/internal/domain"
+)
+
+// PlayRequest describes a single playback/transcode job for the media engine.
+type PlayRequest struct {
+	Item               domain.PlaylistItem
+	Overlay            domain.OverlayConfig
+	Weather            *domain.WeatherData
+	WeatherCities      []domain.WeatherData
+	StartOffsetSec     float64
+	TickerOffsetSec    float64
+	StallTimeoutSec    int
+	ForceRestartMaster bool
+	Loop               bool
+	UseTestSrc         bool
+}
+
+// Engine abstracts video playback / encoding backends (FFmpeg, GStreamer, mock).
+type Engine interface {
+	Start(ctx context.Context, req PlayRequest) error
+	Stop() error
+	Health() domain.MediaEngineHealth
+	BuildArgs(req PlayRequest) ([]string, error)
+	SetFailoverHandler(fn func(reason string))
+	SetItemEndedHandler(fn func(itemID string))
+	SetStallTimeout(sec int)
+	Profile() domain.VideoProfile
+	SetProfile(p domain.VideoProfile)
+	Outputs() []domain.OutputTarget
+	SetOutputs(outputs []domain.OutputTarget)
+	Capabilities() domain.MediaCapabilities
+	Resolver() SourceResolver
+}
+
+// FFmpegEngine supervises a 2-stage continuous FFmpeg broadcast pipeline:
+// Stage 1 (feederCmd) decodes/normalizes each clip, live URL, or filler into MPEG-TS;
+// Stage 2 (masterCmd) remains persistent across normal clips, burning continuous clock/ticker/overlays and tee-muxing outputs.
+type FFmpegEngine struct {
+	mu              sync.Mutex
+	cfg             config.MediaConfig
+	profile         domain.VideoProfile
+	outputs         []domain.OutputTarget
+	caps            domain.MediaCapabilities
+	resolver        SourceResolver
+	cmd             *exec.Cmd
+	cancel          context.CancelFunc
+	masterCmd       *exec.Cmd
+	masterCancel    context.CancelFunc
+	masterIn        *io.PipeWriter
+	masterSig       string
+	masterStartedAt time.Time
+	masterSeq       uint64
+	feederSeq       uint64
+	stallTimeoutSec int
+	stopping        bool
+	runSeq          uint64
+	lastReq         *PlayRequest
+	onFailover      func(reason string)
+	onItemEnded     func(itemID string)
+	health          domain.MediaEngineHealth
+	lastMasterCmd   string
+	lastFeederCmd   string
+	hlsProxy        *hlsProxy
+	stderrLines     []string
+	warnings        []string
+}
+
+func NewFFmpegEngine(cfg config.MediaConfig) *FFmpegEngine {
+	bin := cfg.FFmpegBinary
+	if bin == "" {
+		bin = "ffmpeg"
+	}
+	cfg.FFmpegBinary = bin
+
+	profile := domain.VideoProfile{
+		Resolution:   fallbackStr(cfg.Resolution, "1920x1080"),
+		FPS:          fallbackInt(cfg.FPS, 25),
+		VideoBitrate: fallbackStr(cfg.VideoBitrate, "4500k"),
+		AudioBitrate: fallbackStr(cfg.AudioBitrate, "192k"),
+		Preset:       fallbackStr(cfg.Preset, "veryfast"),
+		AspectMode:   fallbackStr(cfg.AspectMode, "fit"),
+	}
+
+	outputs := append([]domain.OutputTarget(nil), cfg.Outputs...)
+	if len(outputs) == 0 {
+		outputs = []domain.OutputTarget{
+			{
+				ID:      "out-primary",
+				Name:    "Ana Çıkış",
+				Type:    fallbackStr(cfg.OutputMode, "hls"),
+				Enabled: true,
+				URL:     fallbackStr(cfg.OutputTarget, "data/hls/live.m3u8"),
+			},
+		}
+	}
+
+	caps := DetectCapabilities(bin, cfg.YtDlpBinary)
+	return &FFmpegEngine{
+		cfg:      cfg,
+		profile:  profile,
+		outputs:  outputs,
+		caps:     caps,
+		resolver: NewDefaultResolver(cfg.YtDlpBinary),
+		health: domain.MediaEngineHealth{
+			OutputMode:   fallbackStr(cfg.OutputMode, "hls"),
+			OutputTarget: fallbackStr(cfg.OutputTarget, "data/hls/live.m3u8"),
+			VideoProfile: profile,
+			Capabilities: caps,
+		},
+	}
+}
+
+func (e *FFmpegEngine) Resolver() SourceResolver { return e.resolver }
+func (e *FFmpegEngine) Capabilities() domain.MediaCapabilities {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.caps
+}
+
+func (e *FFmpegEngine) Profile() domain.VideoProfile {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.profile
+}
+
+func (e *FFmpegEngine) SetProfile(p domain.VideoProfile) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if p.Resolution != "" {
+		e.profile.Resolution = p.Resolution
+	}
+	if p.FPS > 0 {
+		e.profile.FPS = p.FPS
+	}
+	if p.VideoBitrate != "" {
+		e.profile.VideoBitrate = p.VideoBitrate
+	}
+	if p.AudioBitrate != "" {
+		e.profile.AudioBitrate = p.AudioBitrate
+	}
+	if p.Preset != "" {
+		e.profile.Preset = p.Preset
+	}
+	if p.AspectMode != "" {
+		e.profile.AspectMode = p.AspectMode
+	}
+	e.health.VideoProfile = e.profile
+}
+
+func (e *FFmpegEngine) Outputs() []domain.OutputTarget {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]domain.OutputTarget, len(e.outputs))
+	copy(out, e.outputs)
+	return out
+}
+
+func (e *FFmpegEngine) SetOutputs(outputs []domain.OutputTarget) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.outputs = append([]domain.OutputTarget(nil), outputs...)
+}
+
+func (e *FFmpegEngine) SetFailoverHandler(fn func(reason string)) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.onFailover = fn
+}
+
+func (e *FFmpegEngine) SetItemEndedHandler(fn func(itemID string)) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.onItemEnded = fn
+}
+
+func (e *FFmpegEngine) SetStallTimeout(sec int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if sec < 0 {
+		sec = 0
+	}
+	e.stallTimeoutSec = sec
+}
+
+func (e *FFmpegEngine) Health() domain.MediaEngineHealth {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	h := e.health
+	h.VideoProfile = e.profile
+	h.Capabilities = e.caps
+	h.Warnings = append([]string(nil), e.warnings...)
+	h.RecentStderr = append([]string(nil), e.stderrLines...)
+	active := make([]domain.OutputTarget, 0, len(e.outputs))
+	for _, o := range e.outputs {
+		if o.Enabled {
+			active = append(active, o)
+		}
+	}
+	h.ActiveOutputs = active
+	return h
+}
+
+// BuildArgs constructs deterministic FFmpeg arguments supporting multi-ingest, VideoProfile, logo overlay, and multi-output tee muxing.
+func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
+	e.mu.Lock()
+	profile := e.profile
+	outputs := append([]domain.OutputTarget(nil), e.outputs...)
+	caps := e.caps
+	hlsDir := e.cfg.HLSDir
+	e.mu.Unlock()
+
+	width, height := parseResolution(profile.Resolution)
+	fps := fallbackInt(profile.FPS, 25)
+	vBitrate := fallbackStr(profile.VideoBitrate, "4500k")
+	aBitrate := fallbackStr(profile.AudioBitrate, "192k")
+	preset := fallbackStr(profile.Preset, "veryfast")
+
+	args := []string{"-hide_banner", "-loglevel", "warning", "-y"}
+
+	kind := e.resolver.Classify(req.Item.Source)
+	useLavfi := req.UseTestSrc || kind == KindLavfi
+	resolvedSource := req.Item.Source
+
+	if !useLavfi {
+		// In live Start(), caller resolves YouTube/NDI first; if BuildArgs is called directly, resolve synchronously if needed
+		if kind == KindNDI && !strings.HasPrefix(strings.ToLower(resolvedSource), "ndi://") {
+			// already resolved
+		} else if kind == KindNDI {
+			resolvedSource = strings.TrimPrefix(resolvedSource, "ndi://")
+		}
+
+		isPushLive := kind == KindRTMP || kind == KindSRT || kind == KindUDP || kind == KindRTSP || kind == KindNDI
+		isNetworkPull := kind == KindHLS || kind == KindHTTP
+		if !isPushLive {
+			args = append(args, "-re")
+		}
+		if isPushLive || isNetworkPull {
+			args = append(args, "-fflags", "+genpts+discardcorrupt")
+			if kind == KindHTTP {
+				args = append(args, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5")
+			}
+			if kind == KindNDI {
+				args = append(args, "-f", "libndi_newtek")
+			}
+			if kind == KindRTSP {
+				args = append(args, "-rtsp_transport", "tcp")
+			}
+		}
+		if !isPushLive && kind != KindHLS {
+			if req.Loop {
+				args = append(args, "-stream_loop", "-1")
+			}
+			baseInSec := 0.0
+			if req.Item.InMs > 0 {
+				baseInSec = float64(req.Item.InMs) / 1000.0
+			} else if req.Item.ResumeOffsetSec > 0 {
+				baseInSec = req.Item.ResumeOffsetSec
+			}
+			totalSeekSec := baseInSec + math.Max(0, req.StartOffsetSec)
+			if totalSeekSec > 0.05 {
+				args = append(args, "-ss", fmt.Sprintf("%.3f", totalSeekSec))
+			}
+			if req.Item.OutMs > req.Item.InMs {
+				durSec := float64(req.Item.OutMs-req.Item.InMs)/1000.0 - math.Max(0, req.StartOffsetSec)
+				if durSec > 0.1 {
+					args = append(args, "-t", fmt.Sprintf("%.3f", durSec))
+				}
+			}
+		}
+		args = append(args, "-i", resolvedSource)
+	} else {
+		dur := req.Item.DurationSec
+		if dur <= 0 {
+			dur = 30
+		}
+		smpteSrc := fmt.Sprintf("smptebars=size=%dx%d:rate=%d", width, height, fps)
+		sineSrc := "sine=frequency=440:sample_rate=48000"
+		if !req.Loop {
+			smpteSrc = fmt.Sprintf("%s:duration=%.2f", smpteSrc, dur)
+			sineSrc = fmt.Sprintf("%s:duration=%.2f", sineSrc, dur)
+		}
+		args = append(args,
+			"-re",
+			"-f", "lavfi", "-i", smpteSrc,
+			"-f", "lavfi", "-i", sineSrc,
+		)
+	}
+
+	// Detect if a real local media file has an audio stream; if not, inject anullsrc stereo audio
+	// so MPEG-TS / VLC / HLS always receive a valid audio PID/track on item #1.
+	nextInputIdx := 1
+	nullAudioIdx := -1
+	if !useLavfi && kind == KindFile {
+		if st, err := os.Stat(resolvedSource); err == nil && !st.IsDir() {
+			if hasAudio, checked := probeFileHasAudio(deriveFFprobeBinary(e.cfg.FFmpegBinary), resolvedSource); checked && !hasAudio {
+				args = append(args, "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000")
+				nullAudioIdx = nextInputIdx
+				nextInputIdx++
+			}
+		}
+	} else if useLavfi {
+		nextInputIdx = 2
+	}
+
+	// Optional logo PNG input
+	logoInputIdx := -1
+	if req.Overlay.EffectiveLogoShow && req.Overlay.Logo.Path != "" {
+		if _, err := os.Stat(req.Overlay.Logo.Path); err == nil {
+			logoInputIdx = nextInputIdx
+			nextInputIdx++
+			args = append(args, "-i", req.Overlay.Logo.Path)
+		}
+	}
+
+	// Video scaling filter according to AspectMode ("fit", "fill", "stretch") + all broadcast overlays
+	// burned directly into the encoded video so HLS, UDP/VLC, SRT, RTMP, and NDI all show identical graphics.
+	var baseFilter string
+	switch profile.AspectMode {
+	case "fill":
+		baseFilter = fmt.Sprintf("[0:v]scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,fps=%d,format=yuv420p[base]", width, height, width, height, fps)
+	case "stretch":
+		baseFilter = fmt.Sprintf("[0:v]scale=%d:%d,fps=%d,format=yuv420p[base]", width, height, fps)
+	default: // "fit"
+		baseFilter = fmt.Sprintf("[0:v]scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,fps=%d,format=yuv420p[base]", width, height, width, height, fps)
+	}
+
+	overlayDir := resolveOverlayAssetDir(hlsDir)
+	filterComplex, finalVideoLabel := buildBroadcastFilterComplex(baseFilter, width, height, logoInputIdx, req, overlayDir)
+	args = append(args, "-filter_complex", filterComplex, "-map", "["+finalVideoLabel+"]")
+
+	if useLavfi {
+		args = append(args, "-map", "1:a")
+	} else if nullAudioIdx >= 0 {
+		args = append(args, "-map", fmt.Sprintf("%d:a", nullAudioIdx), "-shortest")
+	} else {
+		args = append(args, "-map", "0:a?")
+	}
+
+	// Compile enabled output targets
+	enabled := make([]domain.OutputTarget, 0, len(outputs))
+	for _, o := range outputs {
+		if o.Enabled {
+			enabled = append(enabled, o)
+		}
+	}
+	if len(enabled) == 0 {
+		enabled = []domain.OutputTarget{{ID: "fallback-null", Type: "null", Enabled: true}}
+	}
+
+	var teeBranches []string
+	var warnings []string
+
+	for _, o := range enabled {
+		branch, warn, err := buildOutputBranch(o, hlsDir, caps)
+		if warn != "" {
+			warnings = append(warnings, warn)
+		}
+		if err != nil {
+			warnings = append(warnings, err.Error())
+			continue
+		}
+		if branch != "" {
+			teeBranches = append(teeBranches, branch)
+		}
+	}
+
+	e.mu.Lock()
+	e.warnings = warnings
+	e.mu.Unlock()
+
+	if len(teeBranches) == 0 {
+		args = append(args, "-f", "null", "-")
+		return args, nil
+	}
+
+	// Single-null shortcut
+	if len(enabled) == 1 && enabled[0].Type == "null" {
+		args = append(args, "-f", "null", "-")
+		return args, nil
+	}
+
+	// Single-output direct encoding (cleaner for standalone HLS/RTMP) vs Multi-output FFmpeg Tee Muxer
+	// 0.5s GOP + 0.5s HLS segments give near-instant start in browser and VLC when Play is clicked.
+	gop := maxInt(1, fps/2)
+	bufSize := doubleBitrate(vBitrate)
+	encodeArgs := []string{
+		"-c:v", "libx264", "-preset", preset, "-tune", "zerolatency",
+		"-g", fmt.Sprintf("%d", gop), "-keyint_min", fmt.Sprintf("%d", gop), "-sc_threshold", "0",
+		"-b:v", vBitrate, "-maxrate", vBitrate, "-bufsize", bufSize,
+		"-c:a", "aac", "-ac", "2", "-b:a", aBitrate, "-ar", "48000",
+	}
+	args = append(args, encodeArgs...)
+
+	if len(teeBranches) == 1 && enabled[0].Type == "hls" {
+		target := resolveOutputDest(enabled[0], hlsDir)
+		_ = os.MkdirAll(filepath.Dir(target), 0o755)
+		args = append(args,
+			"-f", "hls",
+			"-hls_time", "0.5",
+			"-hls_list_size", "8",
+			"-hls_flags", "delete_segments+independent_segments",
+			target,
+		)
+		return args, nil
+	}
+
+	// Multi-output tee muxer (e.g. HLS + Facebook + YouTube + SRT + NDI simultaneously in one encode pass)
+	args = append(args, "-flags", "+global_header", "-f", "tee", strings.Join(teeBranches, "|"))
+	return args, nil
+}
+
+func buildOutputBranch(o domain.OutputTarget, hlsDir string, caps domain.MediaCapabilities) (branch string, warn string, err error) {
+	switch strings.ToLower(o.Type) {
+	case "null":
+		return "[f=null:onfail=ignore]/dev/null", "", nil
+
+	case "hls":
+		target := resolveOutputDest(o, hlsDir)
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return "", "", fmt.Errorf("HLS dizini oluşturulamadı: %w", err)
+		}
+		return fmt.Sprintf("[f=hls:hls_time=0.5:hls_list_size=8:hls_flags=delete_segments+independent_segments:onfail=ignore]%s", target), "", nil
+
+	case "youtube", "facebook", "twitch", "rtmp":
+		dest := combineRTMPDest(o.Type, o.URL, o.StreamKey)
+		if dest == "" {
+			return "", fmt.Sprintf("%s çıkışı etkin ancak akış anahtarı/URL eksik; atlandı", o.Name), nil
+		}
+		return fmt.Sprintf("[f=flv:onfail=ignore]%s", dest), "", nil
+
+	case "srt", "udp":
+		targetURL := strings.TrimSpace(o.URL)
+		if targetURL == "" {
+			return "", fmt.Sprintf("%s çıkışı için URL girilmemiş; atlandı", o.Name), nil
+		}
+		if strings.ToLower(o.Type) == "udp" {
+			targetURL = ensureUDPPacketSize(targetURL)
+		}
+		return fmt.Sprintf("[f=mpegts:bsfs/v=dump_extra:mpegts_flags=resend_headers:onfail=ignore]%s", targetURL), "", nil
+
+	case "ndi":
+		if caps.HasNDI {
+			name := fallbackStr(o.URL, o.Name)
+			return fmt.Sprintf("[f=libndi_newtek:onfail=ignore]%s", name), "", nil
+		}
+		if strings.TrimSpace(o.BridgeURL) != "" {
+			bridge := ensureUDPPacketSize(strings.TrimSpace(o.BridgeURL))
+			return fmt.Sprintf("[f=mpegts:bsfs/v=dump_extra:mpegts_flags=resend_headers:onfail=ignore]%s", bridge),
+				"FFmpeg'de native NDI SDK yok; NDI çıkışı Bridge URL üzerinden MPEG-TS olarak gönderiliyor.", nil
+		}
+		return "", "NDI çıkışı seçili ancak sunucudaki FFmpeg libndi_newtek içermiyor (Bridge URL girerek SRT/UDP köprüsü kullanabilirsiniz).", nil
+
+	default:
+		return "", fmt.Sprintf("Bilinmeyen çıkış türü: %s", o.Type), nil
+	}
+}
+
+func ensureUDPPacketSize(rawURL string) string {
+	u := strings.TrimSpace(rawURL)
+	if !strings.HasPrefix(strings.ToLower(u), "udp://") {
+		return u
+	}
+	// Strip VLC listener '@' syntax if entered into the output target URL so FFmpeg sender binds cleanly
+	if strings.HasPrefix(strings.ToLower(u), "udp://@") {
+		u = "udp://" + u[len("udp://@"):]
+	}
+	if strings.Contains(strings.ToLower(u), "pkt_size=") {
+		return u
+	}
+	if strings.Contains(u, "?") {
+		return u + "&pkt_size=1316"
+	}
+	return u + "?pkt_size=1316"
+}
+
+func combineRTMPDest(typ, baseURL, streamKey string) string {
+	u := strings.TrimSpace(baseURL)
+	k := strings.TrimSpace(streamKey)
+	if u == "" {
+		switch strings.ToLower(typ) {
+		case "youtube":
+			u = "rtmp://a.rtmp.youtube.com/live2"
+		case "facebook":
+			u = "rtmps://live-api-s.facebook.com:443/rtmp"
+		case "twitch":
+			u = "rtmp://live.twitch.tv/app"
+		}
+	}
+	if u == "" {
+		return ""
+	}
+	if k == "" {
+		// If user entered full RTMP URL including key directly in URL (not just base host), accept it for custom rtmp
+		if strings.ToLower(typ) == "rtmp" && strings.Count(u, "/") >= 4 {
+			return u
+		}
+		return ""
+	}
+	return strings.TrimRight(u, "/") + "/" + k
+}
+
+func resolveOutputDest(o domain.OutputTarget, hlsDir string) string {
+	if strings.TrimSpace(o.URL) != "" {
+		return strings.TrimSpace(o.URL)
+	}
+	if hlsDir == "" {
+		hlsDir = "data/hls"
+	}
+	return filepath.Join(hlsDir, "live.m3u8")
+}
+
+// BuildFeederArgs builds Stage-1 FFmpeg arguments that normalize any media/live/filler input into standardized MPEG-TS.
+func (e *FFmpegEngine) BuildFeederArgs(req PlayRequest, tsOffsetSec float64) ([]string, error) {
+	e.mu.Lock()
+	profile := e.profile
+	e.mu.Unlock()
+
+	width, height := parseResolution(profile.Resolution)
+	fps := fallbackInt(profile.FPS, 25)
+	gop := maxInt(1, fps)
+
+	args := []string{"-hide_banner", "-loglevel", "warning", "-y"}
+
+	kind := e.resolver.Classify(req.Item.Source)
+	useLavfi := req.UseTestSrc || kind == KindLavfi
+	resolvedSource := req.Item.Source
+
+	if !useLavfi {
+		if kind == KindNDI && strings.HasPrefix(strings.ToLower(resolvedSource), "ndi://") {
+			resolvedSource = strings.TrimPrefix(resolvedSource, "ndi://")
+		}
+		isPushLive := kind == KindRTMP || kind == KindSRT || kind == KindUDP || kind == KindRTSP || kind == KindNDI
+		isNetworkPull := kind == KindHLS || kind == KindHTTP
+		if !isPushLive {
+			args = append(args, "-re")
+		}
+		if isPushLive || isNetworkPull {
+			args = append(args, "-fflags", "+genpts+discardcorrupt")
+			if kind == KindHTTP {
+				args = append(args, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5")
+			}
+			if kind == KindNDI {
+				args = append(args, "-f", "libndi_newtek")
+			}
+			if kind == KindRTSP {
+				args = append(args, "-rtsp_transport", "tcp")
+			}
+		}
+		if !isPushLive && kind != KindHLS {
+			if req.Loop {
+				args = append(args, "-stream_loop", "-1")
+			}
+			baseInSec := 0.0
+			if req.Item.InMs > 0 {
+				baseInSec = float64(req.Item.InMs) / 1000.0
+			} else if req.Item.ResumeOffsetSec > 0 {
+				baseInSec = req.Item.ResumeOffsetSec
+			}
+			totalSeekSec := baseInSec + math.Max(0, req.StartOffsetSec)
+			if totalSeekSec > 0.05 {
+				args = append(args, "-ss", fmt.Sprintf("%.3f", totalSeekSec))
+			}
+			if req.Item.OutMs > req.Item.InMs {
+				durSec := float64(req.Item.OutMs-req.Item.InMs)/1000.0 - math.Max(0, req.StartOffsetSec)
+				if durSec > 0.1 {
+					args = append(args, "-t", fmt.Sprintf("%.3f", durSec))
+				}
+			}
+		}
+		args = append(args, "-i", resolvedSource)
+	} else {
+		dur := req.Item.DurationSec
+		if dur <= 0 {
+			dur = 30
+		}
+		smpteSrc := fmt.Sprintf("smptebars=size=%dx%d:rate=%d", width, height, fps)
+		sineSrc := "sine=frequency=440:sample_rate=48000"
+		if !req.Loop {
+			smpteSrc = fmt.Sprintf("%s:duration=%.2f", smpteSrc, dur)
+			sineSrc = fmt.Sprintf("%s:duration=%.2f", sineSrc, dur)
+		}
+		args = append(args,
+			"-re",
+			"-f", "lavfi", "-i", smpteSrc,
+			"-f", "lavfi", "-i", sineSrc,
+		)
+	}
+
+	nullAudioIdx := -1
+	if !useLavfi && kind == KindFile {
+		if st, err := os.Stat(resolvedSource); err == nil && !st.IsDir() {
+			if hasAudio, checked := probeFileHasAudio(deriveFFprobeBinary(e.cfg.FFmpegBinary), resolvedSource); checked && !hasAudio {
+				args = append(args, "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000")
+				nullAudioIdx = 1
+			}
+		}
+	} else if !useLavfi && !e.cfg.DryRunFFmpeg && (kind == KindHLS || kind == KindHTTP) {
+		if hasAudio, checked := probeFileHasAudio(deriveFFprobeBinary(e.cfg.FFmpegBinary), resolvedSource); checked && !hasAudio {
+			args = append(args, "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000")
+			nullAudioIdx = 1
+		}
+	}
+
+	var vf string
+	switch profile.AspectMode {
+	case "fill":
+		vf = fmt.Sprintf("[0:v]setpts=PTS-STARTPTS,scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,fps=%d,format=yuv420p[vout]", width, height, width, height, fps)
+	case "stretch":
+		vf = fmt.Sprintf("[0:v]setpts=PTS-STARTPTS,scale=%d:%d,fps=%d,format=yuv420p[vout]", width, height, fps)
+	default:
+		vf = fmt.Sprintf("[0:v]setpts=PTS-STARTPTS,scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,fps=%d,format=yuv420p[vout]", width, height, width, height, fps)
+	}
+	args = append(args, "-filter_complex", vf, "-map", "[vout]")
+
+	if useLavfi {
+		args = append(args, "-map", "1:a", "-af", "asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0")
+	} else if nullAudioIdx >= 0 {
+		args = append(args, "-map", fmt.Sprintf("%d:a", nullAudioIdx), "-shortest")
+	} else {
+		args = append(args, "-map", "0:a?", "-af", "asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0")
+	}
+
+	args = append(args,
+		"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "18",
+		"-g", fmt.Sprintf("%d", gop), "-keyint_min", fmt.Sprintf("%d", gop), "-sc_threshold", "0",
+		"-c:a", "aac", "-ac", "2", "-b:a", "256k", "-ar", "48000",
+		"-muxpreload", "0", "-muxdelay", "0",
+		"-output_ts_offset", fmt.Sprintf("%.3f", math.Max(0, tsOffsetSec)),
+		"-f", "mpegts", "pipe:1",
+	)
+	return args, nil
+}
+
+// BuildMasterArgs builds Stage-2 persistent FFmpeg arguments reading continuous MPEG-TS from stdin,
+// burning all broadcast overlays (with continuous ticker phase), and tee-muxing to all enabled outputs.
+func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
+	e.mu.Lock()
+	profile := e.profile
+	outputs := append([]domain.OutputTarget(nil), e.outputs...)
+	caps := e.caps
+	hlsDir := e.cfg.HLSDir
+	e.mu.Unlock()
+
+	width, height := parseResolution(profile.Resolution)
+	fps := fallbackInt(profile.FPS, 25)
+	vBitrate := fallbackStr(profile.VideoBitrate, "4500k")
+	aBitrate := fallbackStr(profile.AudioBitrate, "192k")
+	preset := fallbackStr(profile.Preset, "veryfast")
+
+	args := []string{
+		"-hide_banner", "-loglevel", "warning", "-y",
+		"-analyzeduration", "1000000", "-probesize", "1000000",
+		"-fflags", "+genpts+discardcorrupt",
+		"-f", "mpegts", "-i", "pipe:0",
+	}
+
+	logoInputIdx := -1
+	if req.Overlay.EffectiveLogoShow && req.Overlay.Logo.Path != "" {
+		if _, err := os.Stat(req.Overlay.Logo.Path); err == nil {
+			logoInputIdx = 1
+			args = append(args, "-i", req.Overlay.Logo.Path)
+		}
+	}
+
+	baseFilter := fmt.Sprintf("[0:v]fps=%d,format=yuv420p[base]", fps)
+	overlayDir := resolveOverlayAssetDir(hlsDir)
+	filterComplex, finalVideoLabel := buildBroadcastFilterComplex(baseFilter, width, height, logoInputIdx, req, overlayDir)
+	filterComplex += ";[0:a]aresample=async=1:first_pts=0[aout]"
+
+	args = append(args, "-filter_complex", filterComplex, "-map", "["+finalVideoLabel+"]", "-map", "[aout]")
+
+	enabled := make([]domain.OutputTarget, 0, len(outputs))
+	for _, o := range outputs {
+		if o.Enabled {
+			enabled = append(enabled, o)
+		}
+	}
+	if len(enabled) == 0 {
+		enabled = []domain.OutputTarget{{ID: "fallback-null", Type: "null", Enabled: true}}
+	}
+
+	var teeBranches []string
+	var warnings []string
+	for _, o := range enabled {
+		branch, warn, err := buildOutputBranch(o, hlsDir, caps)
+		if warn != "" {
+			warnings = append(warnings, warn)
+		}
+		if err != nil {
+			warnings = append(warnings, err.Error())
+			continue
+		}
+		if branch != "" {
+			teeBranches = append(teeBranches, branch)
+		}
+	}
+
+	e.mu.Lock()
+	e.warnings = warnings
+	e.mu.Unlock()
+
+	if len(teeBranches) == 0 || (len(enabled) == 1 && enabled[0].Type == "null") {
+		args = append(args, "-f", "null", "-")
+		return args, nil
+	}
+
+	gop := maxInt(1, fps/2)
+	bufSize := doubleBitrate(vBitrate)
+	args = append(args,
+		"-c:v", "libx264", "-preset", preset, "-tune", "zerolatency",
+		"-g", fmt.Sprintf("%d", gop), "-keyint_min", fmt.Sprintf("%d", gop), "-sc_threshold", "0",
+		"-b:v", vBitrate, "-maxrate", vBitrate, "-bufsize", bufSize,
+		"-c:a", "aac", "-ac", "2", "-b:a", aBitrate, "-ar", "48000",
+	)
+
+	if len(teeBranches) == 1 && enabled[0].Type == "hls" {
+		target := resolveOutputDest(enabled[0], hlsDir)
+		_ = os.MkdirAll(filepath.Dir(target), 0o755)
+		args = append(args,
+			"-f", "hls",
+			"-hls_time", "0.5",
+			"-hls_list_size", "8",
+			"-hls_flags", "delete_segments+independent_segments",
+			target,
+		)
+		return args, nil
+	}
+
+	args = append(args, "-flags", "+global_header", "-f", "tee", strings.Join(teeBranches, "|"))
+	return args, nil
+}
+
+// Start runs playback using the continuous 2-stage FFmpeg pipeline so clip transitions keep VLC/HLS connected and ticker smooth.
+func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
+	if !req.UseTestSrc && req.Item.Source != "" {
+		resolved, err := e.resolver.Resolve(ctx, req.Item.Source, e.caps.HasNDI)
+		if err != nil {
+			e.mu.Lock()
+			e.health.LastError = err.Error()
+			e.mu.Unlock()
+			return err
+		}
+		req.Item.Source = resolved.PlayableURL
+		if !e.cfg.DryRunFFmpeg && e.resolver.Classify(req.Item.Source) == KindHLS {
+			lowerSrc := strings.ToLower(req.Item.Source)
+			if strings.HasPrefix(lowerSrc, "http://") || strings.HasPrefix(lowerSrc, "https://") {
+				if px := e.ensureHLSProxy(); px != nil {
+					req.Item.Source = px.Register(req.Item.Source)
+				}
+			}
+		}
+	}
+
+	if e.cfg.DryRunFFmpeg {
+		_ = e.Stop()
+		args, err := e.BuildArgs(req)
+		if err != nil {
+			return err
+		}
+		e.mu.Lock()
+		e.runSeq++
+		reqCopy := req
+		e.lastReq = &reqCopy
+		e.health.Running = true
+		e.health.PipelineMode = "two_stage"
+		e.health.PID = 0
+		e.health.LastCommand = e.cfg.FFmpegBinary + " " + sanitizeCmdForDisplay(args)
+		e.health.LastError = ""
+		e.health.LastStartedAt = time.Now().UTC()
+		e.mu.Unlock()
+		return nil
+	}
+
+	e.mu.Lock()
+	e.stopping = false
+	e.runSeq++
+	sig := e.computeOverlaySignatureLocked(req)
+	needNewMaster := req.ForceRestartMaster || e.masterCmd == nil || e.masterIn == nil || e.masterSig != sig
+
+	// Stop previous Stage-1 feeder cleanly before launching the new feeder
+	oldFeederCancel := e.cancel
+	oldFeederCmd := e.cmd
+	e.cancel = nil
+	e.cmd = nil
+	e.feederSeq++
+	fSeq := e.feederSeq
+
+	var oldMasterCancel context.CancelFunc
+	var oldMasterCmd *exec.Cmd
+	var oldMasterIn *io.PipeWriter
+	if needNewMaster {
+		oldMasterCancel = e.masterCancel
+		oldMasterCmd = e.masterCmd
+		oldMasterIn = e.masterIn
+		e.masterCancel = nil
+		e.masterCmd = nil
+		e.masterIn = nil
+		e.masterSig = ""
+	}
+	e.mu.Unlock()
+
+	if oldFeederCancel != nil {
+		oldFeederCancel()
+	}
+	if oldFeederCmd != nil && oldFeederCmd.Process != nil {
+		_ = oldFeederCmd.Process.Kill()
+	}
+	if needNewMaster {
+		if oldMasterIn != nil {
+			_ = oldMasterIn.Close()
+		}
+		if oldMasterCancel != nil {
+			oldMasterCancel()
+		}
+		if oldMasterCmd != nil && oldMasterCmd.Process != nil {
+			_ = oldMasterCmd.Process.Kill()
+		}
+	}
+
+	if needNewMaster {
+		masterArgs, err := e.BuildMasterArgs(req)
+		if err != nil {
+			return err
+		}
+		e.mu.Lock()
+		e.cleanStaleHLSOutputsLocked()
+		mCtx, mCancel := context.WithCancel(ctx)
+		mCmd := exec.CommandContext(mCtx, e.cfg.FFmpegBinary, masterArgs...)
+		if runtime.GOOS != "windows" {
+			if tz := strings.TrimSpace(req.Overlay.Clock.Timezone); tz != "" {
+				mCmd.Env = append(os.Environ(), "TZ="+tz)
+			}
+		}
+		pr, pw := io.Pipe()
+		mCmd.Stdin = pr
+		mStderr, err := mCmd.StderrPipe()
+		if err != nil {
+			mCancel()
+			_ = pr.Close()
+			_ = pw.Close()
+			e.mu.Unlock()
+			return err
+		}
+		if err := mCmd.Start(); err != nil {
+			mCancel()
+			_ = pr.Close()
+			_ = pw.Close()
+			e.health.Running = false
+			e.health.LastError = err.Error()
+			e.mu.Unlock()
+			return fmt.Errorf("start master ffmpeg: %w", err)
+		}
+		e.masterSeq++
+		mSeq := e.masterSeq
+		e.masterCmd = mCmd
+		e.masterCancel = mCancel
+		e.masterIn = pw
+		e.masterSig = sig
+		e.masterStartedAt = time.Now().UTC()
+		e.health.PipelineMode = "two_stage"
+		e.health.MasterPID = mCmd.Process.Pid
+		e.health.PID = mCmd.Process.Pid
+		e.lastMasterCmd = e.cfg.FFmpegBinary + " " + sanitizeCmdForDisplay(masterArgs)
+		e.health.LastCommand = formatCombinedCommands(e.lastFeederCmd, e.lastMasterCmd)
+		e.mu.Unlock()
+
+		go e.readStderr(mStderr)
+		go e.superviseMaster(ctx, mCmd, mSeq, req)
+	}
+
+	e.mu.Lock()
+	tsOffset := 0.0
+	if !e.masterStartedAt.IsZero() {
+		tsOffset = time.Since(e.masterStartedAt).Seconds() + 0.08
+	}
+	masterWriter := e.masterIn
+	stallSec := req.StallTimeoutSec
+	if stallSec <= 0 {
+		stallSec = e.stallTimeoutSec
+	}
+	e.mu.Unlock()
+
+	feederArgs, err := e.BuildFeederArgs(req, tsOffset)
+	if err != nil {
+		return err
+	}
+
+	fCtx, fCancel := context.WithCancel(ctx)
+	fCmd := exec.CommandContext(fCtx, e.cfg.FFmpegBinary, feederArgs...)
+	fStdout, err := fCmd.StdoutPipe()
+	if err != nil {
+		fCancel()
+		return err
+	}
+	fStderr, err := fCmd.StderrPipe()
+	if err != nil {
+		fCancel()
+		return err
+	}
+
+	if err := fCmd.Start(); err != nil {
+		fCancel()
+		e.mu.Lock()
+		e.health.LastError = err.Error()
+		e.mu.Unlock()
+		return fmt.Errorf("start feeder ffmpeg: %w", err)
+	}
+
+	e.mu.Lock()
+	reqCopy := req
+	e.lastReq = &reqCopy
+	e.cmd = fCmd
+	e.cancel = fCancel
+	e.health.Running = true
+	e.health.PipelineMode = "two_stage"
+	e.health.FeederPID = fCmd.Process.Pid
+	if e.health.PID == 0 {
+		e.health.PID = fCmd.Process.Pid
+	}
+	e.lastFeederCmd = e.cfg.FFmpegBinary + " " + sanitizeCmdForDisplay(feederArgs)
+	e.health.LastCommand = formatCombinedCommands(e.lastFeederCmd, e.lastMasterCmd)
+	e.health.LastError = ""
+	e.health.LastStartedAt = time.Now().UTC()
+	e.mu.Unlock()
+
+	feederStderrCh := make(chan string, 1)
+	go e.readStderrCapture(fStderr, feederStderrCh)
+	go e.pumpFeederAndWatch(ctx, fCmd, fCancel, fStdout, feederStderrCh, masterWriter, fSeq, reqCopy, stallSec)
+	return nil
+}
+
+func (e *FFmpegEngine) ensureHLSProxy() *hlsProxy {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.hlsProxy != nil {
+		return e.hlsProxy
+	}
+	px, err := newHLSProxy()
+	if err != nil {
+		return nil
+	}
+	e.hlsProxy = px
+	return px
+}
+
+func (e *FFmpegEngine) readStderr(r io.ReadCloser) {
+	e.readStderrCapture(r, nil)
+}
+
+func (e *FFmpegEngine) readStderrCapture(r io.ReadCloser, lastErrCh chan<- string) {
+	scanner := bufio.NewScanner(r)
+	tail := make([]string, 0, 5)
+	for scanner.Scan() {
+		raw := scanner.Text()
+		line := strings.TrimSpace(raw)
+		if line != "" {
+			tail = append(tail, line)
+			if len(tail) > 5 {
+				tail = tail[len(tail)-5:]
+			}
+		}
+		e.mu.Lock()
+		e.stderrLines = append(e.stderrLines, raw)
+		if len(e.stderrLines) > 40 {
+			e.stderrLines = e.stderrLines[len(e.stderrLines)-40:]
+		}
+		e.mu.Unlock()
+	}
+	if lastErrCh != nil {
+		lastErrCh <- strings.Join(tail, " | ")
+		close(lastErrCh)
+	}
+}
+
+func (e *FFmpegEngine) pumpFeederAndWatch(
+	parentCtx context.Context,
+	fCmd *exec.Cmd,
+	fCancel context.CancelFunc,
+	fStdout io.ReadCloser,
+	feederStderrCh <-chan string,
+	masterWriter *io.PipeWriter,
+	fSeq uint64,
+	req PlayRequest,
+	stallSec int,
+) {
+	lastDataAt := time.Now()
+	var dataMu sync.Mutex
+	pumpDone := make(chan struct{})
+
+	if stallSec > 0 && !req.UseTestSrc {
+		go func() {
+			t := time.NewTicker(1 * time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-pumpDone:
+					return
+				case <-parentCtx.Done():
+					return
+				case <-t.C:
+					e.mu.Lock()
+					active := e.feederSeq == fSeq && !e.stopping
+					e.mu.Unlock()
+					if !active {
+						return
+					}
+					dataMu.Lock()
+					idle := time.Since(lastDataAt)
+					dataMu.Unlock()
+					if idle >= time.Duration(stallSec)*time.Second {
+						e.mu.Lock()
+						e.health.LastError = fmt.Sprintf("Yayın akışı %d sn dondu / yanıt vermedi", stallSec)
+						failCb := e.onFailover
+						e.mu.Unlock()
+						fCancel()
+						if fCmd.Process != nil {
+							_ = fCmd.Process.Kill()
+						}
+						if failCb != nil {
+							failCb(fmt.Sprintf("Program dondu (%d sn veri gelmedi)", stallSec))
+						}
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	buf := make([]byte, 32*1024)
+	for {
+		n, readErr := fStdout.Read(buf)
+		if n > 0 {
+			dataMu.Lock()
+			lastDataAt = time.Now()
+			dataMu.Unlock()
+			if masterWriter != nil {
+				e.mu.Lock()
+				stillActive := e.feederSeq == fSeq && e.masterIn == masterWriter && !e.stopping
+				e.mu.Unlock()
+				if stillActive {
+					if _, wErr := masterWriter.Write(buf[:n]); wErr != nil {
+						break
+					}
+				}
+			}
+		}
+		if readErr != nil {
+			break
+		}
+	}
+	close(pumpDone)
+
+	waitErr := fCmd.Wait()
+	stderrTail := ""
+	if feederStderrCh != nil {
+		select {
+		case msg := <-feederStderrCh:
+			stderrTail = strings.TrimSpace(msg)
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+
+	e.mu.Lock()
+	if e.feederSeq != fSeq || e.stopping || parentCtx.Err() != nil {
+		e.mu.Unlock()
+		return
+	}
+	e.health.FeederPID = 0
+	endedCb := e.onItemEnded
+	failCb := e.onFailover
+	if waitErr != nil {
+		errText := waitErr.Error()
+		if stderrTail != "" {
+			errText = fmt.Sprintf("%v | %s", waitErr, stderrTail)
+		}
+		e.health.LastError = errText
+		e.health.FailoverCount++
+		e.mu.Unlock()
+		if failCb != nil {
+			failCb(fmt.Sprintf("Kaynak okuma/kodlama hatası (%s)", errText))
+		}
+		return
+	}
+	e.mu.Unlock()
+
+	if !req.Loop && endedCb != nil {
+		endedCb(req.Item.ID)
+	}
+}
+
+func (e *FFmpegEngine) superviseMaster(parentCtx context.Context, mCmd *exec.Cmd, mSeq uint64, req PlayRequest) {
+	err := mCmd.Wait()
+
+	e.mu.Lock()
+	if e.masterSeq != mSeq || e.stopping || parentCtx.Err() != nil {
+		if e.masterSeq == mSeq {
+			e.health.Running = false
+			e.health.MasterPID = 0
+			e.health.PID = 0
+		}
+		e.mu.Unlock()
+		return
+	}
+
+	if e.masterIn != nil {
+		_ = e.masterIn.Close()
+		e.masterIn = nil
+	}
+	e.masterCmd = nil
+	e.masterCancel = nil
+	e.masterSig = ""
+	e.health.Running = false
+	e.health.MasterPID = 0
+	e.health.PID = 0
+
+	if err != nil {
+		e.health.LastError = err.Error()
+		e.health.RestartCount++
+		e.health.FailoverCount++
+		failoverCb := e.onFailover
+		e.mu.Unlock()
+		if failoverCb != nil {
+			failoverCb(fmt.Sprintf("FFmpeg ana kodlayıcı kesintisi (%v)", err))
+		}
+		return
+	}
+	e.mu.Unlock()
+}
+
+func (e *FFmpegEngine) computeOverlaySignatureLocked(req PlayRequest) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s|%d|%s|%s|%s|", e.profile.Resolution, e.profile.FPS, e.profile.Preset, e.profile.VideoBitrate, e.profile.AudioBitrate)
+	for _, o := range e.outputs {
+		if o.Enabled {
+			fmt.Fprintf(&b, "%s:%s:%s|", o.ID, o.Type, o.URL)
+		}
+	}
+	ov := req.Overlay
+	fmt.Fprintf(&b, "logo:%v:%s:%s:%.2f:%.2f|ticker:%v:%s:%s:%d:%s:%s|weather:%v:%d|clock:%v|lt:%v:%s:%s|em:%v:%s|gs:%.2f|",
+		ov.EffectiveLogoShow, ov.Logo.Position, ov.Logo.Path, ov.Logo.Scale, ov.Logo.Opacity,
+		ov.EffectiveTickerShow, ov.Ticker.Position, ov.Ticker.Mode, ov.Ticker.Speed, ov.Ticker.BgColor, ov.Ticker.TextColor,
+		ov.EffectiveWeatherShow, ov.Weather.RotationSeconds,
+		ov.Clock.Visible,
+		ov.LowerThird.Visible, ov.LowerThird.Title, ov.LowerThird.Subtitle,
+		ov.EmergencyActive, ov.EmergencyBanner,
+		ov.GlobalScale,
+	)
+	for _, l := range ov.Layers {
+		fmt.Fprintf(&b, "L:%s:%v:%d|", l.ID, l.Visible, l.ZIndex)
+	}
+	sum := sha1.Sum([]byte(b.String()))
+	return hex.EncodeToString(sum[:8])
+}
+
+// Stop terminates both Stage-1 feeder and Stage-2 master FFmpeg processes cleanly.
+func (e *FFmpegEngine) Stop() error {
+	e.mu.Lock()
+	e.stopping = true
+	fCancel := e.cancel
+	fCmd := e.cmd
+	mCancel := e.masterCancel
+	mCmd := e.masterCmd
+	mIn := e.masterIn
+
+	e.cancel = nil
+	e.cmd = nil
+	e.masterCancel = nil
+	e.masterCmd = nil
+	e.masterIn = nil
+	e.masterSig = ""
+	e.health.Running = false
+	e.health.PID = 0
+	e.health.MasterPID = 0
+	e.health.FeederPID = 0
+	e.mu.Unlock()
+
+	if fCancel != nil {
+		fCancel()
+	}
+	if fCmd != nil && fCmd.Process != nil {
+		_ = fCmd.Process.Kill()
+	}
+	if mIn != nil {
+		_ = mIn.Close()
+	}
+	if mCancel != nil {
+		mCancel()
+	}
+	if mCmd != nil && mCmd.Process != nil {
+		_ = mCmd.Process.Kill()
+	}
+	return nil
+}
+
+func (e *FFmpegEngine) cleanStaleHLSOutputsLocked() {
+	seenDirs := make(map[string]struct{})
+	for _, o := range e.outputs {
+		if !o.Enabled || strings.ToLower(o.Type) != "hls" {
+			continue
+		}
+		dir := filepath.Dir(resolveOutputDest(o, e.cfg.HLSDir))
+		if dir == "" || dir == "." {
+			continue
+		}
+		if _, ok := seenDirs[dir]; ok {
+			continue
+		}
+		seenDirs[dir] = struct{}{}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, ent := range entries {
+			if ent.IsDir() {
+				continue
+			}
+			ext := strings.ToLower(filepath.Ext(ent.Name()))
+			if ext == ".ts" || ext == ".m3u8" {
+				_ = os.Remove(filepath.Join(dir, ent.Name()))
+			}
+		}
+	}
+}
+
+// DetectCapabilities inspects local FFmpeg and yt-dlp support.
+func DetectCapabilities(ffmpegBin, ytDlpBin string) domain.MediaCapabilities {
+	caps := domain.MediaCapabilities{
+		Protocols: []string{"file", "rtmp", "rtmps", "srt", "udp", "rtsp", "http", "https", "hls"},
+	}
+	if _, err := exec.LookPath(fallbackStr(ffmpegBin, "ffmpeg")); err == nil {
+		caps.FFmpegAvailable = true
+		if out, err := exec.Command(fallbackStr(ffmpegBin, "ffmpeg"), "-hide_banner", "-formats").CombinedOutput(); err == nil {
+			text := string(out)
+			caps.HasNDI = strings.Contains(text, "libndi_newtek")
+			caps.HasTeeMuxer = strings.Contains(text, " tee ")
+		}
+	}
+	if _, err := exec.LookPath(fallbackStr(ytDlpBin, "yt-dlp")); err == nil {
+		caps.HasYtDlp = true
+		caps.Protocols = append(caps.Protocols, "youtube")
+	}
+	if caps.HasNDI {
+		caps.Protocols = append(caps.Protocols, "ndi")
+	}
+	return caps
+}
+
+func logoCoords(l domain.LogoConfig, width, height int) (string, string) {
+	padX := maxInt(24, width/40)
+	padY := maxInt(18, height/40)
+	switch l.Position {
+	case domain.LogoTopLeft:
+		return fmt.Sprintf("%d", padX), fmt.Sprintf("%d", padY)
+	case domain.LogoBottomRight:
+		return fmt.Sprintf("main_w-overlay_w-%d", padX), fmt.Sprintf("main_h-overlay_h-%d", padY)
+	case domain.LogoBottomLeft:
+		return fmt.Sprintf("%d", padX), fmt.Sprintf("main_h-overlay_h-%d", padY)
+	case domain.LogoCustom:
+		return fmt.Sprintf("%d", l.X), fmt.Sprintf("%d", l.Y)
+	default:
+		return fmt.Sprintf("main_w-overlay_w-%d", padX), fmt.Sprintf("%d", padY)
+	}
+}
+
+func parseResolution(res string) (int, int) {
+	parts := strings.Split(strings.ToLower(strings.TrimSpace(res)), "x")
+	if len(parts) != 2 {
+		return 1920, 1080
+	}
+	var w, h int
+	_, _ = fmt.Sscanf(parts[0], "%d", &w)
+	_, _ = fmt.Sscanf(parts[1], "%d", &h)
+	if w < 320 || h < 240 {
+		return 1920, 1080
+	}
+	// Ensure even dimensions for x264
+	if w%2 != 0 {
+		w++
+	}
+	if h%2 != 0 {
+		h++
+	}
+	return w, h
+}
+
+func sanitizeCmdForDisplay(args []string) string {
+	return strings.Join(args, " ")
+}
+
+func formatCombinedCommands(feeder, master string) string {
+	var parts []string
+	if strings.TrimSpace(feeder) != "" {
+		parts = append(parts, "[Stage-1 Feeder] "+feeder)
+	}
+	if strings.TrimSpace(master) != "" {
+		parts = append(parts, "[Stage-2 Master] "+master)
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func fallbackStr(s, d string) string {
+	if strings.TrimSpace(s) == "" {
+		return d
+	}
+	return s
+}
+
+func fallbackInt(n, d int) int {
+	if n <= 0 {
+		return d
+	}
+	return n
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func doubleBitrate(rate string) string {
+	s := strings.TrimSpace(rate)
+	if s == "" {
+		return "9000k"
+	}
+	lower := strings.ToLower(s)
+	suffix := ""
+	numStr := lower
+	if strings.HasSuffix(lower, "k") || strings.HasSuffix(lower, "m") {
+		suffix = lower[len(lower)-1:]
+		numStr = lower[:len(lower)-1]
+	}
+	var val int
+	if _, err := fmt.Sscanf(numStr, "%d", &val); err != nil || val <= 0 {
+		return s
+	}
+	return fmt.Sprintf("%d%s", val*2, suffix)
+}
+
+func deriveFFprobeBinary(ffmpegBin string) string {
+	b := strings.TrimSpace(ffmpegBin)
+	if b == "" || b == "ffmpeg" {
+		return "ffprobe"
+	}
+	lower := strings.ToLower(b)
+	if strings.HasSuffix(lower, "ffmpeg.exe") {
+		return b[:len(b)-len("ffmpeg.exe")] + "ffprobe.exe"
+	}
+	if strings.HasSuffix(lower, "ffmpeg") {
+		return b[:len(b)-len("ffmpeg")] + "ffprobe"
+	}
+	return "ffprobe"
+}
+
+func probeFileHasAudio(ffprobeBin, path string) (hasAudio bool, checked bool) {
+	if _, err := exec.LookPath(ffprobeBin); err != nil {
+		return true, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, ffprobeBin,
+		"-v", "error",
+		"-select_streams", "a",
+		"-show_entries", "stream=codec_type",
+		"-of", "default=nk=1:nw=1",
+		path,
+	).Output()
+	if err != nil {
+		return true, false
+	}
+	return strings.TrimSpace(string(out)) != "", true
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func resolveOverlayAssetDir(hlsDir string) string {
+	if strings.TrimSpace(hlsDir) != "" {
+		return filepath.Join(filepath.Clean(hlsDir), "overlays")
+	}
+	return filepath.Join(os.TempDir(), "bioplayout_overlays")
+}
+
+func escapeFFmpegFilterPath(p string) string {
+	s := strings.ReplaceAll(filepath.ToSlash(p), `\`, `/`)
+	s = strings.ReplaceAll(s, `:`, `\:`)
+	s = strings.ReplaceAll(s, `'`, `'\''`)
+	return `'` + s + `'`
+}
+
+func ffmpegHexColor(hexStr, fallbackHex string) string {
+	s := strings.TrimSpace(hexStr)
+	s = strings.TrimPrefix(s, "#")
+	if len(s) != 6 {
+		return "0x" + strings.TrimPrefix(fallbackHex, "#")
+	}
+	for _, r := range s {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+			return "0x" + strings.TrimPrefix(fallbackHex, "#")
+		}
+	}
+	return "0x" + strings.ToUpper(s)
+}
+
+func resolveDrawtextFont(kind string) string {
+	var candidates []string
+	switch kind {
+	case "mono":
+		candidates = []string{
+			`C:\Windows\Fonts\consolab.ttf`,
+			`/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Bold.ttf`,
+			`/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf`,
+			`C:\Windows\Fonts\segoeuib.ttf`,
+			`C:\Windows\Fonts\arialbd.ttf`,
+			`/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf`,
+		}
+	case "bold":
+		candidates = []string{
+			`C:\Windows\Fonts\segoeuib.ttf`,
+			`C:\Windows\Fonts\arialbd.ttf`,
+			`C:\Windows\Fonts\tahomabd.ttf`,
+			`/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf`,
+			`/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf`,
+			`/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf`,
+		}
+	default:
+		candidates = []string{
+			`C:\Windows\Fonts\segoeui.ttf`,
+			`C:\Windows\Fonts\arial.ttf`,
+			`C:\Windows\Fonts\tahoma.ttf`,
+			`/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf`,
+			`/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf`,
+			`/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf`,
+		}
+	}
+	for _, c := range candidates {
+		if st, err := os.Stat(c); err == nil && !st.IsDir() {
+			return "fontfile=" + escapeFFmpegFilterPath(c) + ":"
+		}
+	}
+	return ""
+}
+
+func writeOverlayTextFile(dir, name, content string) (string, bool) {
+	if strings.TrimSpace(dir) == "" {
+		return "", false
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", false
+	}
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		return "", false
+	}
+	return escapeFFmpegFilterPath(path), true
+}
+
+func isOverlayLayerVisible(ov domain.OverlayConfig, id string, flag bool) bool {
+	if !flag {
+		return false
+	}
+	for _, l := range ov.Layers {
+		if l.ID == id {
+			return l.Visible
+		}
+	}
+	return true
+}
+
+func orderedOverlayLayerIDs(ov domain.OverlayConfig) []string {
+	if len(ov.Layers) == 0 {
+		return []string{"logo", "weather", "clock", "lower_third", "ticker", "emergency"}
+	}
+	sorted := append([]domain.OverlayLayer(nil), ov.Layers...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		return sorted[i].ZIndex < sorted[j].ZIndex
+	})
+	ids := make([]string, 0, len(sorted))
+	for _, l := range sorted {
+		ids = append(ids, l.ID)
+	}
+	return ids
+}
+
+func isEffectiveTickerVisible(ov domain.OverlayConfig) bool {
+	if ov.TickerEpochUnix > 0 {
+		return isOverlayLayerVisible(ov, "ticker", ov.EffectiveTickerShow)
+	}
+	return isOverlayLayerVisible(ov, "ticker", ov.Ticker.Visible)
+}
+
+func isEffectiveWeatherVisible(ov domain.OverlayConfig) bool {
+	if ov.TickerEpochUnix > 0 {
+		return ov.EffectiveWeatherShow
+	}
+	return isOverlayLayerVisible(ov, "weather", ov.Weather.Visible)
+}
+
+func buildFFmpegTickerPayload(ov domain.OverlayConfig, curWeather *domain.WeatherData, cities []domain.WeatherData) (label, badgeColor, body string, ok bool) {
+	if !isEffectiveTickerVisible(ov) {
+		return "", "", "", false
+	}
+
+	var newsParts []string
+	for _, it := range ov.Ticker.NewsItems {
+		if t := strings.TrimSpace(it); t != "" {
+			newsParts = append(newsParts, t)
+		}
+	}
+	var manualParts []string
+	for _, it := range ov.Ticker.Items {
+		if t := strings.TrimSpace(it); t != "" {
+			manualParts = append(manualParts, t)
+		}
+	}
+	newsText := strings.Join(newsParts, "   •   ")
+	manualText := strings.Join(manualParts, "   •   ")
+	if newsText == "" {
+		newsText = manualText
+	}
+
+	wCities := cities
+	if len(wCities) == 0 && curWeather != nil {
+		wCities = []domain.WeatherData{*curWeather}
+	}
+	var weatherParts []string
+	for _, w := range wCities {
+		name := w.City
+		if strings.TrimSpace(w.District) != "" {
+			name += " / " + w.District
+		}
+		weatherParts = append(weatherParts, fmt.Sprintf("%s: %d°C (%s, Nem %%%d, Rüzgar %d km/s)",
+			name, int(math.Round(w.TempC)), w.Condition, w.Humidity, int(math.Round(w.WindKmh))))
+	}
+	weatherText := strings.Join(weatherParts, "   •   ")
+
+	mode := strings.TrimSpace(ov.Ticker.Mode)
+	if mode == "" {
+		mode = "manual"
+	}
+
+	switch mode {
+	case "manual":
+		if manualText == "" {
+			return "", "", "", false
+		}
+		label = "SON DAKİKA"
+		badgeColor = "0xD97706"
+		body = manualText
+	case "news_only":
+		if newsText == "" {
+			return "", "", "", false
+		}
+		label = "HABERLER"
+		badgeColor = "0xD97706"
+		body = newsText
+	default: // news_weather_loop
+		if newsText != "" && weatherText != "" {
+			label = "HABERLER"
+			badgeColor = "0xD97706"
+			body = newsText + "     •     HAVA DURUMU: " + weatherText
+		} else if newsText != "" {
+			label = "HABERLER"
+			badgeColor = "0xD97706"
+			body = newsText
+		} else if weatherText != "" {
+			label = "HAVA DURUMU"
+			badgeColor = "0x0284C7"
+			body = weatherText
+		} else {
+			return "", "", "", false
+		}
+	}
+
+	body = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(body)
+	return label, badgeColor, body, true
+}
+
+func buildBroadcastFilterComplex(baseFilter string, width, height, logoInputIdx int, req PlayRequest, overlayDir string) (string, string) {
+	ov := req.Overlay
+	gScale := ov.GlobalScale
+	if gScale < 0.5 || gScale > 1.8 {
+		gScale = 1.0
+	}
+	refScale := float64(minInt(width, height)) / 1080.0
+	if refScale <= 0 {
+		refScale = 1.0
+	}
+	s := refScale * gScale
+
+	padX := maxInt(16, int(math.Round(56*s)))
+	padY := maxInt(14, int(math.Round(44*s)))
+	boxH := maxInt(28, int(math.Round(44*s)))
+	clockW := maxInt(96, int(math.Round(132*s)))
+
+	boldFont := resolveDrawtextFont("bold")
+	regFont := resolveDrawtextFont("regular")
+	monoFont := resolveDrawtextFont("mono")
+
+	clockOn := isOverlayLayerVisible(ov, "clock", ov.Clock.Visible)
+	tickerLbl, tickerBadgeCol, tickerBody, tickerOn := buildFFmpegTickerPayload(ov, req.Weather, req.WeatherCities)
+	tickerH := maxInt(28, int(math.Round(42*s)))
+	emH := maxInt(36, int(math.Round(52*s)))
+	if ov.EmergencyActive && isOverlayLayerVisible(ov, "emergency", true) && strings.TrimSpace(ov.EmergencyBanner) != "" {
+		padY = maxInt(padY, emH+maxInt(10, int(math.Round(16*s))))
+	} else if tickerOn && ov.Ticker.Position == "top" {
+		padY = maxInt(padY, tickerH+maxInt(10, int(math.Round(16*s))))
+	}
+
+	chains := []string{baseFilter}
+	curLabel := "base"
+	stepSeq := 0
+	var pendingVF []string
+
+	flushVF := func(finalName string) {
+		if len(pendingVF) == 0 {
+			return
+		}
+		outLabel := finalName
+		if outLabel == "" {
+			stepSeq++
+			outLabel = fmt.Sprintf("vgfx%d", stepSeq)
+		}
+		chains = append(chains, fmt.Sprintf("[%s]%s[%s]", curLabel, strings.Join(pendingVF, ","), outLabel))
+		curLabel = outLabel
+		pendingVF = nil
+	}
+
+	for _, id := range orderedOverlayLayerIDs(ov) {
+		switch id {
+		case "logo":
+			if req.Overlay.EffectiveLogoShow && logoInputIdx >= 0 {
+				flushVF("")
+				scaleW := int(float64(width) * ov.Logo.Scale)
+				if scaleW < 48 {
+					scaleW = 140
+				}
+				opacity := ov.Logo.Opacity
+				if opacity <= 0 || opacity > 1 {
+					opacity = 0.9
+				}
+				xExpr, yExpr := logoCoords(ov.Logo, width, height)
+				stepSeq++
+				logoTmp := fmt.Sprintf("logo%d", stepSeq)
+				outLabel := fmt.Sprintf("vlogo%d", stepSeq)
+				chains = append(chains,
+					fmt.Sprintf("[%d:v]scale=%d:-1,format=rgba,colorchannelmixer=aa=%.2f[%s]", logoInputIdx, scaleW, opacity, logoTmp),
+					fmt.Sprintf("[%s][%s]overlay=%s:%s[%s]", curLabel, logoTmp, xExpr, yExpr, outLabel),
+				)
+				curLabel = outLabel
+			}
+
+		case "clock":
+			if clockOn {
+				clockFontSz := maxInt(12, int(math.Round(20*s)))
+				pendingVF = append(pendingVF,
+					fmt.Sprintf("drawbox=x=%d:y=%d:w=%d:h=%d:color=0x0A0E17@0.86:t=fill", padX, padY, clockW, boxH),
+					fmt.Sprintf("drawbox=x=%d:y=%d:w=%d:h=%d:color=0xFFFFFF@0.18:t=1", padX, padY, clockW, boxH),
+					fmt.Sprintf("drawtext=%stext='%%{localtime\\:%%H\\\\\\:%%M\\\\\\:%%S}':fontcolor=0xF8FAFC:fontsize=%d:x=%d+(%d-tw)/2:y=%d+(%d-th)/2",
+						monoFont, clockFontSz, padX, clockW, padY, boxH),
+				)
+			}
+
+		case "weather":
+			wCities := req.WeatherCities
+			if len(wCities) == 0 && req.Weather != nil {
+				wCities = []domain.WeatherData{*req.Weather}
+			}
+			if isEffectiveWeatherVisible(ov) && len(wCities) > 0 {
+				wx := padX
+				if clockOn {
+					wx = padX + clockW + maxInt(8, int(math.Round(12*s)))
+				}
+				wy := padY
+				wh := boxH
+				rotSec := fallbackInt(ov.Weather.RotationSeconds, 8)
+				leftSz := maxInt(11, int(math.Round(15*s)))
+				tempSz := maxInt(13, int(math.Round(19*s)))
+				inPad := maxInt(10, int(math.Round(14*s)))
+
+				for idx, w := range wCities {
+					cityLabel := w.City
+					if strings.TrimSpace(w.District) != "" {
+						cityLabel += " / " + w.District
+					}
+					leftTxt := cityLabel
+					if strings.TrimSpace(w.Condition) != "" {
+						leftTxt += " · " + w.Condition
+					}
+					tempTxt := fmt.Sprintf("%d°C", int(math.Round(w.TempC)))
+
+					leftPath, ok1 := writeOverlayTextFile(overlayDir, fmt.Sprintf("weather_l_%d.txt", idx), leftTxt)
+					tempPath, ok2 := writeOverlayTextFile(overlayDir, fmt.Sprintf("weather_t_%d.txt", idx), tempTxt)
+					if !ok1 || !ok2 {
+						continue
+					}
+
+					estLeftW := utf8.RuneCountInString(leftTxt) * maxInt(7, int(math.Round(9.2*s)))
+					estTempW := utf8.RuneCountInString(tempTxt)*maxInt(9, int(math.Round(12*s))) + inPad*3
+					maxAvailW := maxInt(200, width-wx-padX)
+					cardW := clampInt(estLeftW+estTempW, maxInt(180, int(math.Round(210*s))), minInt(maxAvailW, int(math.Round(520*s))))
+
+					enableExpr := ""
+					if len(wCities) > 1 {
+						enableExpr = fmt.Sprintf(":enable='eq(mod(floor(t/%d)\\,%d)\\,%d)'", rotSec, len(wCities), idx)
+					}
+					pendingVF = append(pendingVF,
+						fmt.Sprintf("drawbox=x=%d:y=%d:w=%d:h=%d:color=0x0F172A@0.86:t=fill%s", wx, wy, cardW, wh, enableExpr),
+						fmt.Sprintf("drawbox=x=%d:y=%d:w=%d:h=%d:color=0xFFFFFF@0.18:t=1%s", wx, wy, cardW, wh, enableExpr),
+						fmt.Sprintf("drawtext=%stextfile=%s:expansion=none:fontcolor=0xF8FAFC:fontsize=%d:x=%d:y=%d+(%d-th)/2%s",
+							regFont, leftPath, leftSz, wx+inPad, wy, wh, enableExpr),
+						fmt.Sprintf("drawtext=%stextfile=%s:expansion=none:fontcolor=0xFBBF24:fontsize=%d:x=%d-tw-%d:y=%d+(%d-th)/2%s",
+							boldFont, tempPath, tempSz, wx+cardW, inPad, wy, wh, enableExpr),
+					)
+				}
+			}
+
+		case "lower_third":
+			lt := ov.LowerThird
+			if isOverlayLayerVisible(ov, "lower_third", lt.Visible) && (strings.TrimSpace(lt.Title) != "" || strings.TrimSpace(lt.Subtitle) != "") {
+				remDur := 0.0
+				hasTimer := lt.DurationSec > 0
+				if hasTimer {
+					remDur = float64(lt.DurationSec)
+					if lt.TriggeredAt != nil {
+						remDur -= time.Since(*lt.TriggeredAt).Seconds()
+					}
+				}
+				if !hasTimer || remDur > 0.2 {
+					enableExpr := ""
+					if hasTimer {
+						enableExpr = fmt.Sprintf(":enable='lt(t\\,%.2f)'", remDur)
+					}
+					ltTitlePath, ok1 := writeOverlayTextFile(overlayDir, "lt_title.txt", strings.TrimSpace(lt.Title))
+					ltSubPath, ok2 := writeOverlayTextFile(overlayDir, "lt_sub.txt", strings.TrimSpace(lt.Subtitle))
+					if ok1 {
+						ltH := maxInt(52, int(math.Round(74*s)))
+						bottomGap := maxInt(24, int(math.Round(68*s)))
+						if tickerOn && ov.Ticker.Position != "top" {
+							bottomGap = tickerH + maxInt(16, int(math.Round(24*s)))
+						}
+						ltY := maxInt(padY, height-bottomGap-ltH)
+						maxChars := maxInt(utf8.RuneCountInString(lt.Title), utf8.RuneCountInString(lt.Subtitle))
+						ltW := clampInt(maxChars*maxInt(9, int(math.Round(13*s)))+int(math.Round(64*s)),
+							maxInt(280, int(math.Round(420*s))), maxInt(320, width-padX*2))
+						barW := maxInt(5, int(math.Round(7*s)))
+						inX := padX + barW + maxInt(12, int(math.Round(18*s)))
+
+						bgCol := ffmpegHexColor(lt.BgColor, "0F172A")
+						accCol := ffmpegHexColor(lt.AccentColor, "F59E0B")
+						txtCol := ffmpegHexColor(lt.TextColor, "F8FAFC")
+						titleSz := maxInt(14, int(math.Round(21*s)))
+						subSz := maxInt(11, int(math.Round(15*s)))
+
+						pendingVF = append(pendingVF,
+							fmt.Sprintf("drawbox=x=%d:y=%d:w=%d:h=%d:color=%s@0.92:t=fill%s", padX, ltY, ltW, ltH, bgCol, enableExpr),
+							fmt.Sprintf("drawbox=x=%d:y=%d:w=%d:h=%d:color=0xFFFFFF@0.16:t=1%s", padX, ltY, ltW, ltH, enableExpr),
+							fmt.Sprintf("drawbox=x=%d:y=%d:w=%d:h=%d:color=%s@1.0:t=fill%s", padX, ltY, barW, ltH, accCol, enableExpr),
+						)
+						if ok2 && strings.TrimSpace(lt.Subtitle) != "" {
+							pendingVF = append(pendingVF,
+								fmt.Sprintf("drawtext=%stextfile=%s:expansion=none:fontcolor=%s:fontsize=%d:x=%d:y=%d%s",
+									boldFont, ltTitlePath, txtCol, titleSz, inX, ltY+maxInt(8, int(math.Round(13*s))), enableExpr),
+								fmt.Sprintf("drawtext=%stextfile=%s:expansion=none:fontcolor=0xCBD5E1:fontsize=%d:x=%d:y=%d%s",
+									regFont, ltSubPath, subSz, inX, ltY+maxInt(28, int(math.Round(42*s))), enableExpr),
+							)
+						} else {
+							pendingVF = append(pendingVF,
+								fmt.Sprintf("drawtext=%stextfile=%s:expansion=none:fontcolor=%s:fontsize=%d:x=%d:y=%d+(%d-th)/2%s",
+									boldFont, ltTitlePath, txtCol, titleSz, inX, ltY, ltH, enableExpr),
+							)
+						}
+					}
+				}
+			}
+
+		case "ticker":
+			if tickerOn {
+				tickerPath, ok := writeOverlayTextFile(overlayDir, "ticker.txt", tickerBody)
+				if ok {
+					ty := height - tickerH
+					if ov.Ticker.Position == "top" {
+						ty = 0
+					}
+					badgeW := maxInt(110, int(math.Round(164*s)))
+					speed := ov.Ticker.Speed
+					if speed < 25 || speed > 250 {
+						speed = 75
+					}
+					pxSpeed := maxInt(20, int(math.Round(float64(speed)*refScale)))
+					bgCol := ffmpegHexColor(ov.Ticker.BgColor, "0B1220")
+					txtCol := ffmpegHexColor(ov.Ticker.TextColor, "F8FAFC")
+					tickerFontSz := maxInt(11, int(math.Round(17*s)))
+					badgeFontSz := maxInt(10, int(math.Round(14*s)))
+					badgeTextCol := "0x090D16"
+					if tickerBadgeCol == "0x0284C7" {
+						badgeTextCol = "0xFFFFFF"
+					}
+					lblPath, okLbl := writeOverlayTextFile(overlayDir, "ticker_label.txt", tickerLbl)
+
+					tOffset := math.Max(0, req.TickerOffsetSec)
+					pendingVF = append(pendingVF,
+						fmt.Sprintf("drawbox=x=0:y=%d:w=%d:h=%d:color=%s@0.92:t=fill", ty, width, tickerH, bgCol),
+						fmt.Sprintf("drawbox=x=0:y=%d:w=%d:h=1:color=0xFFFFFF@0.15:t=fill", ty, width),
+						fmt.Sprintf("drawtext=%stextfile=%s:expansion=none:fontcolor=%s:fontsize=%d:x=w-mod((t+%.3f)*%d\\,w+tw):y=%d+(%d-th)/2",
+							regFont, tickerPath, txtCol, tickerFontSz, tOffset, pxSpeed, ty, tickerH),
+						fmt.Sprintf("drawbox=x=0:y=%d:w=%d:h=%d:color=%s@1.0:t=fill", ty, badgeW, tickerH, tickerBadgeCol),
+					)
+					if okLbl {
+						pendingVF = append(pendingVF,
+							fmt.Sprintf("drawtext=%stextfile=%s:expansion=none:fontcolor=%s:fontsize=%d:x=(%d-tw)/2:y=%d+(%d-th)/2",
+								boldFont, lblPath, badgeTextCol, badgeFontSz, badgeW, ty, tickerH),
+						)
+					}
+				}
+			}
+
+		case "emergency":
+			if ov.EmergencyActive && isOverlayLayerVisible(ov, "emergency", true) && strings.TrimSpace(ov.EmergencyBanner) != "" {
+				emPath, ok := writeOverlayTextFile(overlayDir, "emergency.txt", strings.TrimSpace(ov.EmergencyBanner))
+				if ok {
+					emH := maxInt(36, int(math.Round(52*s)))
+					emFontSz := maxInt(14, int(math.Round(21*s)))
+					pendingVF = append(pendingVF,
+						fmt.Sprintf("drawbox=x=0:y=0:w=%d:h=%d:color=0xDC2626@0.95:t=fill", width, emH),
+						fmt.Sprintf("drawtext=%stextfile=%s:expansion=none:fontcolor=0xFFFFFF:fontsize=%d:x=(w-tw)/2:y=(%d-th)/2",
+							boldFont, emPath, emFontSz, emH),
+					)
+				}
+			}
+		}
+	}
+
+	if len(pendingVF) > 0 {
+		flushVF("vout")
+	}
+	return strings.Join(chains, ";"), curLabel
+}
+
+// EnsureDefaultLogo writes a clean default PNG channel logo if no logo file exists at targetPath.
+func EnsureDefaultLogo(targetPath string) error {
+	if strings.TrimSpace(targetPath) == "" {
+		return nil
+	}
+	if _, err := os.Stat(targetPath); err == nil {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
+		return err
+	}
+	return writeSampleLogoPNG(targetPath)
+}
+
+func writeSampleLogoPNG(path string) error {
+	const w, h = 240, 72
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	bg := color.NRGBA{R: 15, G: 23, B: 42, A: 215}
+	amber := color.NRGBA{R: 245, G: 158, B: 11, A: 255}
+	white := color.NRGBA{R: 248, G: 250, B: 252, A: 255}
+
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			if x < 14 {
+				img.SetNRGBA(x, y, amber)
+			} else if y < 2 || y >= h-2 || x >= w-2 {
+				img.SetNRGBA(x, y, color.NRGBA{R: 255, G: 255, B: 255, A: 60})
+			} else {
+				img.SetNRGBA(x, y, bg)
+			}
+		}
+	}
+	for y := 20; y < 52; y++ {
+		for x := 34; x < 54; x++ {
+			img.SetNRGBA(x, y, white)
+		}
+		for x := 64; x < 78; x++ {
+			img.SetNRGBA(x, y, amber)
+		}
+		for x := 88; x < 114; x++ {
+			if y < 26 || y > 45 || x < 95 || x > 107 {
+				img.SetNRGBA(x, y, white)
+			}
+		}
+	}
+
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return png.Encode(f, img)
+}

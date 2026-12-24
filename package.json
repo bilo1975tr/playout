@@ -1,0 +1,17 @@
+{
+  "name": "bio-playout-dashboard",
+  "version": "8.0.0",
+  "description": "Professional Web Dashboard for Bio Playout v8.0 Playout Engine",
+  "main": "server.js",
+  "type": "module",
+  "scripts": {
+    "build": "node --check server.js && chmod +x ./bin/playout && test -x ./bin/playout",
+    "lint": "node --check server.js && (if command -v go >/dev/null 2>&1; then go vet ./...; fi)",
+    "dev": "node server.js",
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "@google/genai": "latest"
+  }
+}

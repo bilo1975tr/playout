@@ -1,0 +1,947 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BIO TV HD — Canlı HTML5 Yayın Katmanı</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Manrope:wght@500;600;700;800&display=swap" rel="stylesheet" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent;
+      font-family: 'Manrope', sans-serif;
+      color: #F8FAFC;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .stage-scaler {
+      position: relative;
+      width: 1920px;
+      height: 1080px;
+      transform-origin: center center;
+      flex-shrink: 0;
+      overflow: hidden;
+    }
+
+    .layer {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      transition: opacity 240ms cubic-bezier(0.16, 1, 0.3, 1);
+    }
+
+    /* Channel Logo (Bug) */
+    .logo-box {
+      position: absolute;
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+      padding: 8px 16px;
+      background: rgba(11, 14, 20, 0.86);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      border-radius: 6px;
+      backdrop-filter: blur(8px);
+      transition: opacity 240ms ease, transform 240ms ease;
+    }
+    .logo-box.is-image {
+      padding: 6px;
+      background: transparent;
+      border: none;
+      backdrop-filter: none;
+    }
+    .logo-box.pos-top-right { top: 44px; right: 56px; transform-origin: top right; }
+    .logo-box.pos-top-left { top: 44px; left: 56px; transform-origin: top left; }
+    .logo-box.pos-bottom-right { bottom: 68px; right: 56px; transform-origin: bottom right; }
+    .logo-box.pos-bottom-left { bottom: 68px; left: 56px; transform-origin: bottom left; }
+    .logo-box img {
+      display: block;
+      max-height: 76px;
+      max-width: 240px;
+      object-fit: contain;
+    }
+    .logo-accent {
+      width: 5px;
+      height: 30px;
+      background: #F59E0B;
+      border-radius: 2px;
+    }
+    .logo-brand {
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      font-size: 21px;
+      line-height: 1.05;
+    }
+    .logo-sub {
+      font-size: 10px;
+      color: #CBD5E1;
+      letter-spacing: 0.14em;
+      margin-top: 2px;
+    }
+
+    /* RTÜK Mandatory Non-Transparent "ÖNCELİKLİ YAYIN" Logo (>=5% screen height = 56px on 1080p) */
+    .rtuk-priority-badge {
+      position: absolute;
+      top: 86px;
+      left: 86px;
+      min-height: 58px;
+      padding: 8px 18px;
+      background: #FFFFFF;
+      color: #0F172A;
+      border: 3px solid #B91C1C;
+      border-radius: 6px;
+      display: none;
+      align-items: center;
+      gap: 10px;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+      z-index: 40;
+    }
+    .rtuk-priority-badge.active { display: flex; }
+    .rtuk-priority-mark {
+      width: 34px;
+      height: 34px;
+      border-radius: 999px;
+      background: #B91C1C;
+      color: #FFFFFF;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 800;
+      font-size: 17px;
+      flex-shrink: 0;
+    }
+    .rtuk-priority-text {
+      display: flex;
+      flex-direction: column;
+      line-height: 1.1;
+    }
+    .rtuk-priority-main {
+      font-weight: 800;
+      font-size: 18px;
+      letter-spacing: 0.02em;
+      color: #0F172A;
+    }
+    .rtuk-priority-sub {
+      font-size: 10px;
+      font-weight: 700;
+      color: #475569;
+      letter-spacing: 0.06em;
+    }
+
+    /* RTÜK Akıllı İşaretler (Smart Symbols) Cluster */
+    .rtuk-symbols {
+      position: absolute;
+      display: none;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 10px;
+      background: rgba(11, 14, 20, 0.72);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      border-radius: 8px;
+      backdrop-filter: blur(6px);
+      z-index: 35;
+    }
+    .rtuk-symbols.active { display: flex; }
+    .rtuk-symbols.pos-top-right { top: 118px; right: 56px; transform-origin: top right; }
+    .rtuk-symbols.pos-top-left { top: 118px; left: 56px; transform-origin: top left; }
+    .rtuk-symbols.pos-bottom-right { bottom: 68px; right: 56px; transform-origin: bottom right; }
+    .rtuk-symbols.pos-bottom-left { bottom: 68px; left: 56px; transform-origin: bottom left; }
+    .rtuk-sym-item {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 3px;
+    }
+    .rtuk-sym-label {
+      font-size: 9px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      color: #E2E8F0;
+      white-space: nowrap;
+    }
+
+    /* Clock Bug */
+    .clock-box {
+      position: absolute;
+      top: 44px;
+      left: 56px;
+      height: 46px;
+      padding: 0 16px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      background: rgba(11, 14, 20, 0.86);
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      border-radius: 6px;
+      font-family: 'JetBrains Mono', monospace;
+      font-variant-numeric: tabular-nums;
+      font-size: 19px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      transform-origin: top left;
+    }
+    .clock-date {
+      font-size: 12px;
+      font-weight: 500;
+      color: #94A3B8;
+      border-left: 1px solid rgba(255, 255, 255, 0.18);
+      padding-left: 10px;
+    }
+
+    /* Weather Widget */
+    .weather-box {
+      position: absolute;
+      top: 44px;
+      left: 204px;
+      height: 46px;
+      padding: 0 16px;
+      background: rgba(15, 23, 42, 0.86);
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      border-radius: 6px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 15px;
+      transform-origin: top left;
+    }
+    .weather-temp {
+      font-family: 'JetBrains Mono', monospace;
+      font-variant-numeric: tabular-nums;
+      font-weight: 700;
+      font-size: 18px;
+      color: #FBBF24;
+    }
+    .weather-meta {
+      font-size: 11px;
+      color: #CBD5E1;
+    }
+
+    /* Lower Third */
+    .lower-third {
+      position: absolute;
+      left: 56px;
+      bottom: 76px;
+      max-width: 860px;
+      min-width: 420px;
+      display: flex;
+      align-items: stretch;
+      border-radius: 6px;
+      overflow: hidden;
+      box-shadow: 0 14px 32px rgba(0, 0, 0, 0.48);
+      transform-origin: bottom left;
+      transform: translateY(20px);
+      opacity: 0;
+      transition: transform 260ms cubic-bezier(0.16, 1, 0.3, 1), opacity 220ms ease;
+    }
+    .lower-third.active { transform: translateY(0); opacity: 1; }
+    .lt-bar { width: 7px; flex-shrink: 0; }
+    .lt-body {
+      padding: 13px 22px;
+      flex: 1;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-left: none;
+    }
+    .lt-title { font-weight: 800; font-size: 23px; line-height: 1.18; letter-spacing: 0.01em; }
+    .lt-subtitle { font-weight: 500; font-size: 15px; line-height: 1.3; opacity: 0.9; margin-top: 3px; }
+
+    /* Closed Captions / Subtitles */
+    .captions-box {
+      position: absolute;
+      left: 50%;
+      transform: translateX(-50%);
+      max-width: 1280px;
+      padding: 10px 26px;
+      border-radius: 6px;
+      text-align: center;
+      font-weight: 600;
+      line-height: 1.35;
+      color: #FFFFFF;
+      text-shadow: 0 2px 6px rgba(0, 0, 0, 0.75);
+      display: none;
+      z-index: 30;
+    }
+    .captions-box.active { display: block; }
+    .captions-box.pos-bottom { bottom: 68px; }
+    .captions-box.pos-top { top: 108px; }
+
+    /* Ticker Crawl */
+    .ticker-wrap {
+      position: absolute;
+      left: 0;
+      right: 0;
+      height: 44px;
+      display: flex;
+      align-items: center;
+      overflow: hidden;
+      border-top: 1px solid rgba(255, 255, 255, 0.14);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+    }
+    .ticker-wrap.bottom { bottom: 0; }
+    .ticker-wrap.top { top: 0; }
+    .ticker-label {
+      flex-shrink: 0;
+      height: 100%;
+      padding: 0 22px;
+      display: flex;
+      align-items: center;
+      background: #F59E0B;
+      color: #090D16;
+      font-weight: 800;
+      font-size: 14px;
+      letter-spacing: 0.05em;
+      transition: background-color 220ms ease, color 220ms ease;
+    }
+    .ticker-label.is-weather {
+      background: #0284C7;
+      color: #FFFFFF;
+    }
+    .ticker-viewport { flex: 1; overflow: hidden; white-space: nowrap; position: relative; }
+    .ticker-track {
+      display: inline-block;
+      padding-left: 100%;
+      font-size: 17px;
+      font-weight: 600;
+      will-change: transform;
+    }
+    .ticker-track.loop-infinite { animation: ticker-scroll 28s linear infinite; }
+    .ticker-track.loop-once { animation: ticker-scroll 28s linear 1 forwards; }
+    @keyframes ticker-scroll {
+      0% { transform: translateX(0); }
+      100% { transform: translateX(-100%); }
+    }
+
+    /* Emergency Banner */
+    .emergency-bar {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      padding: 12px 28px;
+      background: #B91C1C;
+      color: #FFFFFF;
+      font-weight: 800;
+      font-size: 21px;
+      letter-spacing: 0.04em;
+      text-align: center;
+      box-shadow: 0 8px 28px rgba(185, 28, 28, 0.55);
+      display: none;
+    }
+    .emergency-bar.active { display: block; }
+
+    /* SCTE-35 Cue Preview Toast */
+    .scte-cue {
+      position: absolute;
+      top: 44px;
+      left: 50%;
+      transform: translateX(-50%);
+      padding: 10px 22px;
+      background: rgba(11, 14, 20, 0.92);
+      border: 2px solid #F59E0B;
+      border-radius: 6px;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 16px;
+      font-weight: 700;
+      color: #FDE68A;
+      display: none;
+      z-index: 60;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+    }
+    .scte-cue.active { display: block; }
+  </style>
+</head>
+<body>
+  <div class="stage-scaler" id="stage">
+    <div class="layer" id="layer-logo">
+      <div class="logo-box pos-top-right" id="logo-box">
+        <div class="logo-accent" id="logo-accent"></div>
+        <div id="logo-text-wrap">
+          <div class="logo-brand" id="logo-brand">BIO TV</div>
+          <div class="logo-sub" id="logo-sub">HD YAYIN</div>
+        </div>
+        <img id="logo-img" alt="Kanal Logosu" style="display:none" />
+      </div>
+    </div>
+
+    <div class="layer" id="layer-clock">
+      <div class="clock-box" id="clock-box">
+        <span id="clock-time">--:--:--</span>
+        <span class="clock-date" id="clock-date" style="display:none"></span>
+      </div>
+    </div>
+
+    <div class="layer" id="layer-weather">
+      <div class="weather-box" id="weather-box">
+        <div>
+          <div id="w-city" style="font-weight:700">İstanbul</div>
+          <div class="weather-meta" id="w-cond">Yükleniyor</div>
+        </div>
+        <div class="weather-temp" id="w-temp">--°C</div>
+      </div>
+    </div>
+
+    <!-- RTÜK Mandatory Priority Broadcast Badge (Öncelikli Yayın) -->
+    <div class="rtuk-priority-badge" id="rtuk-priority-badge">
+      <div class="rtuk-priority-mark">Ö</div>
+      <div class="rtuk-priority-text">
+        <span class="rtuk-priority-main" id="rtuk-priority-main">ÖNCELİKLİ YAYIN</span>
+        <span class="rtuk-priority-sub">RTÜK · KAMU SPOTU</span>
+      </div>
+    </div>
+
+    <!-- RTÜK Akıllı İşaretler (Smart Symbols) -->
+    <div class="rtuk-symbols pos-top-right" id="rtuk-symbols"></div>
+
+    <!-- Live Closed Captions -->
+    <div class="captions-box pos-bottom" id="captions-box"></div>
+
+    <div class="layer" id="layer-lower_third">
+      <div class="lower-third" id="lower-third">
+        <div class="lt-bar" id="lt-bar"></div>
+        <div class="lt-body" id="lt-body">
+          <div class="lt-title" id="lt-title"></div>
+          <div class="lt-subtitle" id="lt-subtitle"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="layer" id="layer-ticker">
+      <div class="ticker-wrap bottom" id="ticker-wrap">
+        <div class="ticker-label" id="ticker-label">SON DAKİKA</div>
+        <div class="ticker-viewport" id="ticker-viewport">
+          <div class="ticker-track" id="ticker-track"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="layer" id="layer-emergency">
+      <div class="emergency-bar" id="emergency-bar">ACİL DURUM YAYINI</div>
+    </div>
+
+    <div class="scte-cue" id="scte-cue"></div>
+  </div>
+
+  <script>
+    let canvasW = 1920;
+    let canvasH = 1080;
+    let lastSnap = null;
+    let studioSettings = {
+      brand_title: 'BIO TV',
+      brand_subtitle: 'HD YAYIN',
+      accent_color: '#F59E0B',
+      custom_logo_url: '',
+      logo_x: 56,
+      logo_y: 44,
+      clock_timezone: 'Europe/Istanbul',
+      clock_format: '24h',
+      show_date_in_clock: false,
+      overlay_theme: 'broadcast_dark',
+      rtuk_symbols: {
+        enabled: true,
+        mode: 'auto',
+        position: 'top-right',
+        age_rating: 'genel',
+        violence: false,
+        sexuality: false,
+        negative: false,
+        priority_badge_mode: 'auto',
+        priority_badge_label: 'ÖNCELİKLİ YAYIN',
+        priority_badge_position: 'top-left',
+      },
+      captions: {
+        enabled: false,
+        text: '',
+        bg_opacity: 0.78,
+        font_size: 28,
+        position: 'bottom',
+      },
+      scte_preview_badge: true,
+    };
+
+    const tickerState = {
+      mode: '',
+      phase: 'news',
+      activeText: '',
+      speed: 75,
+      fallbackTimer: null,
+    };
+
+    function fitStage() {
+      const stage = document.getElementById('stage');
+      stage.style.width = canvasW + 'px';
+      stage.style.height = canvasH + 'px';
+      const scale = Math.min(window.innerWidth / canvasW, window.innerHeight / canvasH);
+      stage.style.transform = `scale(${scale})`;
+    }
+    window.addEventListener('resize', fitStage);
+    fitStage();
+
+    const layerEls = {
+      logo: document.getElementById('layer-logo'),
+      clock: document.getElementById('layer-clock'),
+      weather: document.getElementById('layer-weather'),
+      lower_third: document.getElementById('layer-lower_third'),
+      ticker: document.getElementById('layer-ticker'),
+      emergency: document.getElementById('layer-emergency'),
+    };
+
+    // Theme presets
+    function getThemeColors() {
+      const t = studioSettings.overlay_theme;
+      if (t === 'news_crimson') {
+        return { bg: 'rgba(24, 9, 13, 0.90)', tickerBg: '#16070B', accent: '#DC2626', text: '#FFFFFF' };
+      }
+      if (t === 'clean_glass') {
+        return { bg: 'rgba(15, 23, 42, 0.72)', tickerBg: 'rgba(15, 23, 42, 0.78)', accent: studioSettings.accent_color || '#F59E0B', text: '#F8FAFC' };
+      }
+      return { bg: 'rgba(11, 14, 20, 0.88)', tickerBg: '#0B1220', accent: studioSettings.accent_color || '#F59E0B', text: '#F8FAFC' };
+    }
+
+    function updateClock() {
+      const tz = studioSettings.clock_timezone || lastSnap?.overlays?.clock?.timezone || 'Europe/Istanbul';
+      const hour12 = studioSettings.clock_format === '12h';
+      const now = new Date();
+      const timeEl = document.getElementById('clock-time');
+      const dateEl = document.getElementById('clock-date');
+      try {
+        timeEl.textContent = now.toLocaleTimeString('tr-TR', {
+          timeZone: tz,
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          hour12,
+        });
+        if (studioSettings.show_date_in_clock) {
+          dateEl.style.display = 'inline';
+          dateEl.textContent = now.toLocaleDateString('tr-TR', {
+            timeZone: tz,
+            day: '2-digit',
+            month: 'short',
+          });
+        } else {
+          dateEl.style.display = 'none';
+        }
+      } catch {
+        timeEl.textContent = now.toTimeString().slice(0, 8);
+      }
+    }
+    setInterval(updateClock, 500);
+    updateClock();
+
+    // RTÜK Akıllı İşaretler SVG builders
+    function svgAgeSymbol(kind) {
+      const bg = kind === '18+' ? '#B91C1C' : kind === '13+' ? '#D97706' : kind === '7+' ? '#2563EB' : '#15803D';
+      const label = kind === 'genel' ? 'Genel' : kind;
+      const text = kind === 'genel'
+        ? `<circle cx="24" cy="24" r="22" fill="${bg}" stroke="#fff" stroke-width="2.5"/>
+           <circle cx="17" cy="18" r="3.5" fill="#fff"/><path d="M12 32v-6a5 5 0 0 1 10 0v6" fill="#fff"/>
+           <circle cx="30" cy="16" r="4" fill="#fff"/><path d="M24 32v-7a6 6 0 0 1 12 0v7" fill="#fff"/>`
+        : `<circle cx="24" cy="24" r="22" fill="${bg}" stroke="#fff" stroke-width="2.5"/>
+           <text x="24" y="30" text-anchor="middle" fill="#fff" font-family="Manrope, sans-serif" font-weight="800" font-size="${kind === '7+' ? '19' : '16'}">${kind}</text>`;
+      return `<div class="rtuk-sym-item"><svg width="48" height="48" viewBox="0 0 48 48">${text}</svg><span class="rtuk-sym-label">${label}</span></div>`;
+    }
+
+    function svgWarningSymbol(kind) {
+      const map = {
+        violence: { label: 'Şiddet', body: '<path d="M24 6L44 41H4Z" fill="#0F172A" stroke="#F8FAFC" stroke-width="2.5"/><path d="M22 18h4l-1 13h-2zM22 33h4v4h-4z" fill="#F59E0B"/>' },
+        sexuality: { label: 'Cinsellik', body: '<circle cx="24" cy="24" r="22" fill="#0F172A" stroke="#F8FAFC" stroke-width="2.5"/><text x="24" y="31" text-anchor="middle" fill="#F87171" font-family="Manrope, sans-serif" font-weight="800" font-size="22">C</text>' },
+        negative: { label: 'Olumsuz', body: '<circle cx="24" cy="24" r="22" fill="#0F172A" stroke="#F8FAFC" stroke-width="2.5"/><path d="M15 24h18" stroke="#F59E0B" stroke-width="5" stroke-linecap="round"/>' },
+      };
+      const s = map[kind];
+      if (!s) return '';
+      return `<div class="rtuk-sym-item"><svg width="48" height="48" viewBox="0 0 48 48">${s.body}</svg><span class="rtuk-sym-label">${s.label}</span></div>`;
+    }
+
+    function renderStudioLayers() {
+      const theme = getThemeColors();
+      const gScale = Math.max(0.5, Math.min(1.8, lastSnap?.overlays?.global_scale || 1.0));
+
+      // Branding & Custom Logo
+      const logoImg = document.getElementById('logo-img');
+      const logoTextWrap = document.getElementById('logo-text-wrap');
+      const logoAccent = document.getElementById('logo-accent');
+      const logoBox = document.getElementById('logo-box');
+      logoAccent.style.backgroundColor = theme.accent;
+      document.getElementById('logo-brand').textContent = studioSettings.brand_title || 'BIO TV';
+      document.getElementById('logo-sub').textContent = studioSettings.brand_subtitle || '';
+
+      if (studioSettings.custom_logo_url) {
+        logoImg.src = studioSettings.custom_logo_url;
+        logoImg.style.display = 'block';
+        logoTextWrap.style.display = 'none';
+        logoAccent.style.display = 'none';
+        logoBox.classList.add('is-image');
+      } else {
+        logoImg.style.display = 'none';
+        logoTextWrap.style.display = 'block';
+        logoAccent.style.display = 'block';
+        logoBox.classList.remove('is-image');
+      }
+
+      // RTÜK Priority Broadcast Badge (Öncelikli Yayın)
+      const rs = studioSettings.rtuk_symbols || {};
+      const curItem = lastSnap?.current_item;
+      const isPSAAiring = !!(
+        curItem &&
+        (curItem.media_type === 'psa' ||
+          String(curItem.category || '').toLowerCase().includes('kamu') ||
+          String(curItem.category || '').toLowerCase().includes('öncelikli'))
+      );
+      const showPriority = rs.priority_badge_mode === 'on' || (rs.priority_badge_mode !== 'off' && isPSAAiring);
+      const pBadge = document.getElementById('rtuk-priority-badge');
+      document.getElementById('rtuk-priority-main').textContent = rs.priority_badge_label || 'ÖNCELİKLİ YAYIN';
+      pBadge.style.left = rs.priority_badge_position === 'top-right' ? 'auto' : '86px';
+      pBadge.style.right = rs.priority_badge_position === 'top-right' ? '86px' : 'auto';
+      pBadge.style.transform = `scale(${gScale})`;
+      pBadge.classList.toggle('active', showPriority);
+
+      // RTÜK Akıllı İşaretler
+      const symWrap = document.getElementById('rtuk-symbols');
+      let showSyms = rs.enabled && rs.mode !== 'off';
+      if (rs.mode === 'auto') {
+        const hiddenTypes = ['ad', 'psa', 'bumper'];
+        if (curItem && hiddenTypes.includes(curItem.media_type)) showSyms = false;
+      }
+      const parts = [];
+      if (rs.age_rating && rs.age_rating !== 'none') parts.push(svgAgeSymbol(rs.age_rating));
+      if (rs.violence) parts.push(svgWarningSymbol('violence'));
+      if (rs.sexuality) parts.push(svgWarningSymbol('sexuality'));
+      if (rs.negative) parts.push(svgWarningSymbol('negative'));
+      symWrap.className = `rtuk-symbols pos-${rs.position || 'top-right'}`;
+      symWrap.style.transform = `scale(${gScale})`;
+      if (showSyms && parts.length > 0) {
+        symWrap.innerHTML = parts.join('');
+        symWrap.classList.add('active');
+      } else {
+        symWrap.classList.remove('active');
+      }
+
+      // Live Closed Captions
+      const cap = studioSettings.captions || {};
+      const capEl = document.getElementById('captions-box');
+      if (cap.enabled && cap.text && cap.text.trim()) {
+        capEl.textContent = cap.text;
+        capEl.className = `captions-box active pos-${cap.position === 'top' ? 'top' : 'bottom'}`;
+        capEl.style.fontSize = `${Math.round((cap.font_size || 28) * gScale)}px`;
+        capEl.style.backgroundColor = `rgba(9, 12, 18, ${cap.bg_opacity ?? 0.78})`;
+      } else {
+        capEl.classList.remove('active');
+      }
+
+      updateClock();
+      if (lastSnap) {
+        const tLabel = document.getElementById('ticker-label');
+        if (!tLabel.classList.contains('is-weather')) {
+          tLabel.style.backgroundColor = theme.accent;
+        }
+      }
+    }
+
+    function buildNewsText(tc) {
+      const news = (tc.news_items || []).filter(Boolean);
+      const manual = (tc.items || []).filter(Boolean);
+      if (news.length > 0) return news.join('   •   ');
+      if (manual.length > 0) return manual.join('   •   ');
+      return '';
+    }
+
+    function buildWeatherText(snap) {
+      const cities = snap.weather_cities && snap.weather_cities.length > 0
+        ? snap.weather_cities
+        : snap.weather ? [snap.weather] : [];
+      if (!cities.length) return '';
+      return cities.map((w) => {
+        const name = w.district ? `${w.city} / ${w.district}` : w.city;
+        return `${name}: ${Math.round(w.temp_c)}°C (${w.condition}, Nem %${w.humidity}, Rüzgar ${Math.round(w.wind_kmh)} km/s)`;
+      }).join('   •   ');
+    }
+
+    function runTickerPass(label, isWeather, text, speed, singlePass) {
+      const lbl = document.getElementById('ticker-label');
+      const track = document.getElementById('ticker-track');
+      const viewport = document.getElementById('ticker-viewport');
+      const theme = getThemeColors();
+
+      lbl.textContent = label;
+      lbl.classList.toggle('is-weather', !!isWeather);
+      lbl.style.backgroundColor = isWeather ? '#0284C7' : theme.accent;
+      lbl.style.color = isWeather ? '#FFFFFF' : '#090D16';
+
+      clearTimeout(tickerState.fallbackTimer);
+      tickerState.activeText = text;
+
+      track.textContent = text;
+      track.classList.remove('loop-infinite', 'loop-once');
+      track.style.animation = 'none';
+      void track.offsetWidth;
+
+      const pxSpeed = Math.max(30, speed || 75);
+      const totalDistance = (track.scrollWidth || 1800) + (viewport.clientWidth || 1600);
+      const durationSec = Math.max(8, Number((totalDistance / pxSpeed).toFixed(1)));
+
+      track.style.animation = '';
+      track.style.animationDuration = durationSec + 's';
+      track.classList.add(singlePass ? 'loop-once' : 'loop-infinite');
+
+      if (singlePass) {
+        tickerState.fallbackTimer = setTimeout(() => {
+          advanceLoopPhase();
+        }, Math.round((durationSec + 0.6) * 1000));
+      }
+    }
+
+    function effectiveTickerVisible(ov) {
+      if (!ov) return false;
+      if (ov.ticker_epoch_unix > 0) return !!ov.effective_ticker_show;
+      return !!ov.ticker?.visible;
+    }
+
+    function effectiveWeatherVisible(ov) {
+      if (!ov) return false;
+      if (ov.ticker_epoch_unix > 0) return !!ov.effective_weather_show;
+      return !!ov.weather?.visible;
+    }
+
+    function advanceLoopPhase() {
+      if (!lastSnap || !effectiveTickerVisible(lastSnap.overlays)) return;
+      const tc = lastSnap.overlays.ticker;
+      if (tc.mode !== 'news_weather_loop') return;
+
+      const newsText = buildNewsText(tc);
+      const weatherText = buildWeatherText(lastSnap);
+
+      if (tickerState.phase === 'news' && weatherText) {
+        tickerState.phase = 'weather';
+        runTickerPass('HAVA DURUMU', true, weatherText, tc.speed, true);
+      } else {
+        tickerState.phase = 'news';
+        const fallbackText = newsText || weatherText;
+        const isW = !newsText && !!weatherText;
+        if (fallbackText) {
+          runTickerPass(isW ? 'HAVA DURUMU' : 'HABERLER', isW, fallbackText, tc.speed, true);
+        }
+      }
+    }
+
+    document.getElementById('ticker-track').addEventListener('animationend', () => {
+      if (tickerState.mode === 'news_weather_loop') advanceLoopPhase();
+    });
+
+    function syncTicker(snap) {
+      const tWrap = document.getElementById('ticker-wrap');
+      const tc = snap.overlays.ticker || {};
+      const theme = getThemeColors();
+      const gScale = Math.max(0.5, Math.min(1.8, snap.overlays.global_scale || 1.0));
+      const mode = tc.mode || 'manual';
+
+      const newsText = buildNewsText(tc);
+      const manualText = (tc.items || []).filter(Boolean).join('   •   ');
+      const weatherText = buildWeatherText(snap);
+
+      let hasContent = false;
+      if (mode === 'manual') hasContent = !!manualText;
+      else if (mode === 'news_only') hasContent = !!newsText;
+      else hasContent = !!(newsText || weatherText);
+
+      if (!effectiveTickerVisible(snap.overlays) || !hasContent) {
+        tWrap.style.display = 'none';
+        clearTimeout(tickerState.fallbackTimer);
+        tickerState.mode = mode;
+        tickerState.activeText = '';
+        return;
+      }
+
+      tWrap.style.display = 'flex';
+      tWrap.className = 'ticker-wrap ' + (tc.position === 'top' ? 'top' : 'bottom');
+      tWrap.style.backgroundColor = theme.tickerBg;
+      tWrap.style.color = tc.text_color || theme.text;
+      tWrap.style.height = Math.round(44 * gScale) + 'px';
+      document.getElementById('ticker-track').style.fontSize = Math.round(17 * gScale) + 'px';
+
+      const speedChanged = Math.abs((tickerState.speed || 75) - (tc.speed || 75)) > 1;
+      const modeChanged = tickerState.mode !== mode;
+      tickerState.speed = tc.speed || 75;
+
+      if (mode === 'manual') {
+        tickerState.mode = mode;
+        if (modeChanged || speedChanged || tickerState.activeText !== manualText) {
+          runTickerPass('SON DAKİKA', false, manualText, tc.speed, false);
+        }
+        return;
+      }
+
+      if (mode === 'news_only') {
+        tickerState.mode = mode;
+        if (modeChanged || speedChanged || tickerState.activeText !== newsText) {
+          runTickerPass('HABERLER', false, newsText, tc.speed, false);
+        }
+        return;
+      }
+
+      tickerState.mode = mode;
+      const desiredText = tickerState.phase === 'weather' ? (weatherText || newsText) : (newsText || weatherText);
+      const isWeatherPhase = tickerState.phase === 'weather' && !!weatherText;
+
+      if (modeChanged || !tickerState.activeText) {
+        tickerState.phase = newsText ? 'news' : 'weather';
+        const firstText = tickerState.phase === 'news' ? newsText : weatherText;
+        runTickerPass(tickerState.phase === 'weather' ? 'HAVA DURUMU' : 'HABERLER', tickerState.phase === 'weather', firstText, tc.speed, true);
+      } else if (speedChanged || tickerState.activeText !== desiredText) {
+        runTickerPass(isWeatherPhase ? 'HAVA DURUMU' : 'HABERLER', isWeatherPhase, desiredText, tc.speed, true);
+      }
+    }
+
+    function applyState(snap) {
+      if (!snap || !snap.overlays) return;
+      lastSnap = snap;
+      const ov = snap.overlays;
+      const theme = getThemeColors();
+
+      if (snap.video_profile?.resolution) {
+        const parts = snap.video_profile.resolution.toLowerCase().split('x');
+        const rw = parseInt(parts[0], 10);
+        const rh = parseInt(parts[1], 10);
+        if (rw >= 320 && rh >= 240) {
+          if (rw >= rh) {
+            canvasW = 1920;
+            canvasH = Math.round((1920 * rh) / rw);
+          } else {
+            canvasH = 1920;
+            canvasW = Math.round((1920 * rw) / rh);
+          }
+          fitStage();
+        }
+      }
+
+      const gScale = Math.max(0.5, Math.min(1.8, ov.global_scale || 1.0));
+
+      (ov.layers || []).forEach((l) => {
+        const el = layerEls[l.id];
+        if (!el) return;
+        el.style.zIndex = String(l.z_index || 1);
+        let vis = l.visible;
+        if (l.id === 'weather' && ov.ticker_epoch_unix > 0) vis = !!ov.effective_weather_show;
+        if (l.id === 'ticker' && ov.ticker_epoch_unix > 0) vis = !!ov.effective_ticker_show;
+        el.style.opacity = vis ? String(l.opacity ?? 1) : '0';
+      });
+
+      const logoBox = document.getElementById('logo-box');
+      logoBox.className = 'logo-box' + (studioSettings.custom_logo_url ? ' is-image' : '');
+      const pos = ov.logo?.position || 'top-right';
+      if (pos === 'custom') {
+        logoBox.style.left = (studioSettings.logo_x ?? ov.logo.x ?? 56) + 'px';
+        logoBox.style.top = (studioSettings.logo_y ?? ov.logo.y ?? 44) + 'px';
+        logoBox.style.right = 'auto';
+        logoBox.style.bottom = 'auto';
+      } else {
+        logoBox.style.left = '';
+        logoBox.style.top = '';
+        logoBox.style.right = '';
+        logoBox.style.bottom = '';
+        logoBox.classList.add('pos-' + pos);
+      }
+      const logoScale = Math.max(0.5, Math.min(2.2, ((ov.logo?.scale || 0.10) / 0.10) * gScale));
+      logoBox.style.transform = `scale(${logoScale})`;
+      logoBox.style.opacity = ov.effective_logo_show ? String(ov.logo?.opacity ?? 0.92) : '0';
+
+      const clockEl = document.getElementById('clock-box');
+      clockEl.style.display = ov.clock?.visible ? 'flex' : 'none';
+      clockEl.style.transform = `scale(${gScale})`;
+
+      const wBox = document.getElementById('weather-box');
+      if (effectiveWeatherVisible(ov) && snap.weather) {
+        wBox.style.display = 'flex';
+        wBox.style.transform = `scale(${gScale})`;
+        const clockWidth = studioSettings.show_date_in_clock ? 210 : 148;
+        wBox.style.left = ov.clock?.visible ? 56 + Math.round(clockWidth * gScale) + 'px' : '56px';
+        const cityLabel = snap.weather.district ? `${snap.weather.city} / ${snap.weather.district}` : snap.weather.city;
+        document.getElementById('w-city').textContent = cityLabel;
+        document.getElementById('w-cond').textContent = snap.weather.condition + (snap.weather.is_stale ? ' (Önbellek)' : '');
+        document.getElementById('w-temp').textContent = `${Math.round(snap.weather.temp_c)}°C`;
+      } else {
+        wBox.style.display = 'none';
+      }
+
+      const ltEl = document.getElementById('lower-third');
+      const lt = ov.lower_third || {};
+      if (lt.visible) {
+        ltEl.classList.add('active');
+        ltEl.style.transform = `translateY(0) scale(${gScale})`;
+        document.getElementById('lt-title').textContent = lt.title || '';
+        document.getElementById('lt-subtitle').textContent = lt.subtitle || '';
+        document.getElementById('lt-bar').style.backgroundColor = lt.accent_color || theme.accent;
+        document.getElementById('lt-body').style.backgroundColor = lt.bg_color || theme.bg;
+        document.getElementById('lt-body').style.color = lt.text_color || theme.text;
+      } else {
+        ltEl.classList.remove('active');
+        ltEl.style.transform = `translateY(20px) scale(${gScale})`;
+      }
+
+      syncTicker(snap);
+      renderStudioLayers();
+
+      const em = document.getElementById('emergency-bar');
+      if (ov.emergency_active) {
+        em.classList.add('active');
+        em.textContent = ov.emergency_banner || 'ACİL DURUM YAYINI';
+      } else {
+        em.classList.remove('active');
+      }
+    }
+
+    function showScteCue(cue) {
+      if (!studioSettings.scte_preview_badge) return;
+      const el = document.getElementById('scte-cue');
+      el.textContent = `SCTE-35 · ${cue.label} (ID: ${cue.splice_id} · ${cue.duration_sec} sn)`;
+      el.classList.add('active');
+      clearTimeout(window.__scteTimer);
+      window.__scteTimer = setTimeout(() => el.classList.remove('active'), 4500);
+    }
+
+    async function bootstrap() {
+      try {
+        const [stRes, setRes] = await Promise.all([fetch('/api/state'), fetch('/api/studio/settings')]);
+        if (setRes.ok) studioSettings = await setRes.json();
+        renderStudioLayers();
+        if (stRes.ok) applyState(await stRes.json());
+      } catch {}
+    }
+
+    function connectWS() {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${location.host}/ws`);
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.payload) applyState(msg.payload);
+        } catch {}
+      };
+      ws.onclose = () => setTimeout(connectWS, 1500);
+    }
+
+    function connectStudioEvents() {
+      if (!window.EventSource) return;
+      const es = new EventSource('/api/studio/events');
+      es.addEventListener('settings', (ev) => {
+        try {
+          studioSettings = JSON.parse(ev.data);
+          renderStudioLayers();
+          if (lastSnap) applyState(lastSnap);
+        } catch {}
+      });
+      es.addEventListener('scte_cue', (ev) => {
+        try { showScteCue(JSON.parse(ev.data)); } catch {}
+      });
+    }
+
+    bootstrap();
+    connectWS();
+    connectStudioEvents();
+  </script>
+</body>
+</html>

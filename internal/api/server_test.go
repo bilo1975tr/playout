@@ -1,0 +1,309 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"bioplayout-go/internal/ai"
+	"bioplayout-go/internal/config"
+	"bioplayout-go/internal/domain"
+	"bioplayout-go/internal/library"
+	"bioplayout-go/internal/media"
+	"bioplayout-go/internal/overlay"
+	"bioplayout-go/internal/psa"
+	"bioplayout-go/internal/scheduler"
+	"bioplayout-go/internal/ticker"
+	"bioplayout-go/internal/weather"
+)
+
+func TestAPIEndpointsEndToEnd(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Default()
+	cfg.Media.DryRunFFmpeg = true
+	cfg.Media.HLSDir = filepath.Join(tmp, "hls")
+	cfg.Storage.PlaylistFile = filepath.Join(tmp, "playlist.json")
+	cfg.Storage.PSACampaignFile = filepath.Join(tmp, "psa.json")
+	cfg.Storage.AsRunFile = filepath.Join(tmp, "asrun.json")
+	cfg.Weather.CacheFile = filepath.Join(tmp, "weather.json")
+
+	ff := media.NewFFmpegEngine(cfg.Media)
+	ov := overlay.NewManager(cfg.Overlay)
+	psaSvc, err := psa.NewService(cfg.PSA, cfg.Storage.PSACampaignFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wSvc := weather.NewService(cfg.Weather, weather.NewMockProvider())
+	tSvc := ticker.NewService(cfg.Overlay.NewsFeeds, 10, filepath.Join(tmp, "news.json"))
+	libSvc, err := library.NewService(filepath.Join(tmp, "library.json"), filepath.Join(tmp, "folders.json"), filepath.Join(tmp, "uploads"), "ffprobe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	libSvc.SetProber(func(_ context.Context, _ string) library.ProbeResult {
+		return library.ProbeResult{
+			Healthy:     true,
+			DurationSec: 5400,
+			Resolution:  "1920x1080",
+			VideoCodec:  "h264",
+			AudioCodec:  "aac",
+			HasAudio:    true,
+			InfoSummary: "h264 1920x1080 · Sesli · 5400s",
+		}
+	})
+	aiSvc := ai.NewService()
+
+	sched, err := scheduler.NewEngine(cfg, ff, ov, psaSvc, wSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sched.AttachLibraryAndAI(libSvc, aiSvc)
+
+	srv := NewServer(cfg, sched, ov, psaSvc, wSvc, tSvc)
+	srv.AttachLibraryAndAI(libSvc, aiSvc)
+	h := srv.Handler()
+
+	// 1. Add playlist item
+	body := bytes.NewBufferString(`{"title":"Haber Bülteni","source":"lavfi://bars","duration_sec":25,"media_type":"program","category":"Haber"}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/playlist", body)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 on POST /api/playlist, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Reject invalid RTÜK lower_third > 10s, accept 90s video_audio spot
+	badPSA := bytes.NewBufferString(`{"law_no":4207,"institution":"Bakanlık","title":"Uzun Alt Bant","media_type":"lower_third","lower_third_text":"Test","duration_sec":15,"start_date":"2026-01-01T00:00:00Z","end_date":"2027-01-01T00:00:00Z","active":true}`)
+	req = httptest.NewRequest(http.MethodPost, "/api/psa", badPSA)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 on >10s lower_third PSA, got %d", rec.Code)
+	}
+
+	longPSA := bytes.NewBufferString(`{"law_no":6112,"institution":"Bakanlık","title":"90sn Spot","media_type":"video_audio","source_path":"a.mp4","duration_sec":90,"start_date":"2026-01-01T00:00:00Z","end_date":"2027-01-01T00:00:00Z","active":true}`)
+	req = httptest.NewRequest(http.MethodPost, "/api/psa", longPSA)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 on 90s video_audio PSA, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Trigger lower third
+	ltReq := httptest.NewRequest(http.MethodPost, "/api/overlays/lower-third", bytes.NewBufferString(`{"visible":true,"title":"SON DAKİKA","subtitle":"Test","duration_sec":0}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, ltReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on lower-third trigger, got %d", rec.Code)
+	}
+	var ovResp domain.OverlayConfig
+	if err := json.Unmarshal(rec.Body.Bytes(), &ovResp); err != nil {
+		t.Fatal(err)
+	}
+	if !ovResp.LowerThird.Visible || ovResp.LowerThird.Title != "SON DAKİKA" {
+		t.Fatalf("unexpected lower third state: %+v", ovResp.LowerThird)
+	}
+
+	// 4. Update Video Profile (Resolution / FPS) and Multi-Output Simulcast
+	profReq := httptest.NewRequest(http.MethodPut, "/api/media/profile", bytes.NewBufferString(`{"resolution":"3840x2160","fps":50,"video_bitrate":"12000k","audio_bitrate":"320k","aspect_mode":"fill"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, profReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "3840x2160") {
+		t.Fatalf("expected 200 with 3840x2160 profile, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	outReq := httptest.NewRequest(http.MethodPut, "/api/media/outputs", bytes.NewBufferString(`{"outputs":[{"id":"hls","name":"HLS","type":"hls","enabled":true,"url":"data/hls/live.m3u8"},{"id":"fb","name":"Facebook","type":"facebook","enabled":true,"url":"rtmps://live-api-s.facebook.com:443/rtmp","stream_key":"KEY"}]}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, outReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Facebook") {
+		t.Fatalf("expected 200 with multi-output targets, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 5. Verify Web UI, HTML5 Overlay, and Browser Player routes serve HTML
+	for _, path := range []string{"/", "/overlay", "/player"} {
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "<!DOCTYPE html>") {
+			t.Errorf("expected HTML 200 for %s, got %d", path, w.Code)
+		}
+	}
+
+	// 5b. Verify watch endpoint & M3U playlist generator for UDP MPEG-TS
+	watchReq := httptest.NewRequest(http.MethodPost, "/api/media/outputs/watch", bytes.NewBufferString(`{"id":"udp","name":"UDP MPEG-TS","type":"udp","enabled":true,"url":"udp://239.0.0.1:1234"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, watchReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"udp://@239.0.0.1:1234"`) {
+		t.Fatalf("expected 200 watch info for UDP output, got %d: %s", rec.Code, rec.Body.String())
+	}
+	m3uReq := httptest.NewRequest(http.MethodGet, "/api/media/outputs/watch.m3u?url=udp%3A%2F%2F%40239.0.0.1%3A1234&name=UDP", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, m3uReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "#EXTM3U") || !strings.Contains(rec.Body.String(), "udp://@239.0.0.1:1234") {
+		t.Fatalf("expected 200 M3U playlist, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 6. Verify Ticker mode & feeds endpoints + RTÜK report CSV
+	tickReq := httptest.NewRequest(http.MethodPut, "/api/overlays/ticker", bytes.NewBufferString(`{"visible":true,"mode":"news_weather_loop","items":["Duyuru"],"speed":80,"position":"bottom"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, tickReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "news_weather_loop") {
+		t.Fatalf("expected 200 with news_weather_loop ticker mode, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	repReq := httptest.NewRequest(http.MethodGet, "/api/asrun/rtuk-report", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, repReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "KanunNo,Kurum,SpotBasligi") {
+		t.Fatalf("expected 200 RTÜK report CSV, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 7. Verify 81-province weather catalog & builtin geocode
+	catReq := httptest.NewRequest(http.MethodGet, "/api/weather/catalog", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, catReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Tekirdağ") || !strings.Contains(rec.Body.String(), "Çorlu") {
+		t.Fatalf("expected 200 Turkey catalog, got %d", rec.Code)
+	}
+
+	geoReq := httptest.NewRequest(http.MethodGet, "/api/weather/geocode?city=Bursa&district=Nil%C3%BCfer", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, geoReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"latitude"`) {
+		t.Fatalf("expected 200 geocode result, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 8. Reject untrusted non-rtuk.gov.tr URL on POST /api/psa/import and check sync status endpoint
+	badImport := httptest.NewRequest(http.MethodPost, "/api/psa/import", bytes.NewBufferString(`{"download_url":"https://evil.example/spot.rar","title":"Fake"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, badImport)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting non-rtuk.gov.tr import URL, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	syncStatusReq := httptest.NewRequest(http.MethodGet, "/api/psa/sync/status", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, syncStatusReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"running"`) {
+		t.Fatalf("expected 200 on GET /api/psa/sync/status, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 9. Verify Playout Policy GET/PUT
+	polReq := httptest.NewRequest(http.MethodPut, "/api/policy", bytes.NewBufferString(`{"playlist_loop_enabled":false,"end_of_list_mode":"filler","fill_gaps_with_filler":true,"interrupt_long_programs_for_psa":true,"long_program_min_sec":2400,"psa_interval_min":45,"show_weather_on_filler":true,"stall_timeout_sec":12}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, polReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"playlist_loop_enabled":false`) || !strings.Contains(rec.Body.String(), `"show_weather_on_filler":true`) {
+		t.Fatalf("expected 200 updating policy, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 10. Verify Library URL add & Multipart File Upload & AI/Rule 24h Schedule Build
+	urlReq := httptest.NewRequest(http.MethodPost, "/api/library/url", bytes.NewBufferString(`{"title":"Dolgu Video","source":"lavfi://bars","media_type":"filler","category":"Dolgu","duration_sec":60}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, urlReq)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 on POST /api/library/url, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var mpBuf bytes.Buffer
+	mw := multipart.NewWriter(&mpBuf)
+	_ = mw.WriteField("title", "Uzun Sinema Filmi")
+	_ = mw.WriteField("media_type", "film")
+	_ = mw.WriteField("category", "Sinema Filmi")
+	fw, err := mw.CreateFormFile("file", "uzun_film.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fw.Write([]byte("fake-mp4-stream-payload"))
+	_ = mw.Close()
+
+	upReq := httptest.NewRequest(http.MethodPost, "/api/library/upload", &mpBuf)
+	upReq.Header.Set("Content-Type", mw.FormDataContentType())
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, upReq)
+	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), "Uzun Sinema Filmi") {
+		t.Fatalf("expected 201 on POST /api/library/upload, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	libGet := httptest.NewRequest(http.MethodGet, "/api/library", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, libGet)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"total":2`) {
+		t.Fatalf("expected 200 with 2 library items, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	schedReq := httptest.NewRequest(http.MethodPost, "/api/ai/schedule-24h", bytes.NewBufferString(`{"use_ai":false}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, schedReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Uzun Sinema Filmi") {
+		t.Fatalf("expected 200 building 24h schedule, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 11. Verify Playlist Reorder, Split PSA Break, Bulk PSA Approve/Queue, and Clear
+	plGet := httptest.NewRequest(http.MethodGet, "/api/playlist", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, plGet)
+	var pl []domain.PlaylistItem
+	if err := json.Unmarshal(rec.Body.Bytes(), &pl); err != nil || len(pl) < 2 {
+		t.Fatalf("expected populated playlist after 24h build, got %d items: %v", len(pl), err)
+	}
+
+	// Split the film item with a mid-movie PSA break
+	var filmID string
+	for _, item := range pl {
+		if item.MediaType == domain.MediaTypeFilm {
+			filmID = item.ID
+			break
+		}
+	}
+	if filmID != "" {
+		splitReq := httptest.NewRequest(http.MethodPost, "/api/playlist/split-psa-break/"+filmID, bytes.NewBufferString(`{}`))
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, splitReq)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"split_part_label"`) || !strings.Contains(rec.Body.String(), "Devam") {
+			t.Fatalf("expected 200 splitting film for PSA break, got %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+
+	// Reorder reversed
+	plGet = httptest.NewRequest(http.MethodGet, "/api/playlist", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, plGet)
+	_ = json.Unmarshal(rec.Body.Bytes(), &pl)
+	if len(pl) >= 2 {
+		order := []string{pl[1].ID, pl[0].ID}
+		b, _ := json.Marshal(map[string]any{"order": order})
+		reReq := httptest.NewRequest(http.MethodPut, "/api/playlist/reorder", bytes.NewReader(b))
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, reReq)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 on reorder, got %d", rec.Code)
+		}
+	}
+
+	// Approve-all & Queue-approved PSA
+	appReq := httptest.NewRequest(http.MethodPost, "/api/psa/approve-all", bytes.NewBufferString(`{}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, appReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on approve-all, got %d", rec.Code)
+	}
+	qReq := httptest.NewRequest(http.MethodPost, "/api/psa/queue-approved", bytes.NewBufferString(`{}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, qReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on queue-approved, got %d", rec.Code)
+	}
+
+	// Clear playlist
+	clrReq := httptest.NewRequest(http.MethodDelete, "/api/playlist", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, clrReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"cleared":true`) {
+		t.Fatalf("expected 200 on DELETE /api/playlist, got %d: %s", rec.Code, rec.Body.String())
+	}
+}

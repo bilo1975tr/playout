@@ -1,0 +1,2845 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BIO Playout — Yayın Otomasyon ve Kontrol Merkezi</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.15/dist/hls.min.js"></script>
+  <style>
+    :root {
+      --bg-canvas: #0B0E14;
+      --bg-surface: #121620;
+      --bg-subtle: #181D2A;
+      --border-hairline: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.14);
+      --accent: #F59E0B;
+      --text-primary: #F1F5F9;
+      --text-muted: #94A3B8;
+    }
+    html, body {
+      font-family: 'Manrope', sans-serif;
+      background: var(--bg-canvas);
+      color: var(--text-primary);
+      -webkit-font-smoothing: antialiased;
+    }
+    .mono {
+      font-family: 'JetBrains Mono', monospace;
+      font-variant-numeric: tabular-nums;
+    }
+    .surface {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-hairline);
+      border-radius: 10px;
+    }
+    .divider-b { border-bottom: 1px solid var(--border-hairline); }
+    .divider-t { border-top: 1px solid var(--border-hairline); }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 8px 14px;
+      border-radius: 6px;
+      font-size: 13px;
+      font-weight: 600;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
+      cursor: pointer;
+    }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible, a:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .btn-primary { background: #F59E0B; color: #0B0E14; border: 1px solid transparent; }
+    .btn-primary:hover:not(:disabled) { background: #FBBF24; }
+    .btn-neutral { background: #1B2130; color: #E2E8F0; border: 1px solid var(--border-hairline); }
+    .btn-neutral:hover:not(:disabled) { background: #242C3F; border-color: var(--border-strong); }
+    .btn-danger { background: #991B1B; color: #FFFFFF; border: 1px solid rgba(255,255,255,0.08); }
+    .btn-danger:hover:not(:disabled) { background: #B91C1C; }
+    .btn-ghost { background: transparent; color: #CBD5E1; border: 1px solid transparent; padding: 6px 10px; }
+    .btn-ghost:hover:not(:disabled) { color: #FFFFFF; background: rgba(255,255,255,0.05); }
+    .btn-sm { padding: 5px 10px; font-size: 12px; }
+    .field {
+      width: 100%;
+      background: var(--bg-canvas);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 6px;
+      padding: 8px 11px;
+      font-size: 13px;
+      color: #F8FAFC;
+    }
+    .field:disabled { opacity: 0.5; }
+    .nav-link {
+      font-size: 14px;
+      font-weight: 600;
+      color: #94A3B8;
+      padding: 6px 2px;
+      border-bottom: 2px solid transparent;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: color 140ms ease, border-color 140ms ease;
+      cursor: pointer;
+    }
+    .nav-link:hover { color: #F1F5F9; }
+    .nav-link.active { color: #FFFFFF; border-bottom-color: #F59E0B; }
+    .subtab-btn {
+      padding: 6px 12px;
+      font-size: 13px;
+      font-weight: 600;
+      border-radius: 6px;
+      white-space: nowrap;
+      color: #94A3B8;
+      transition: background-color 140ms ease, color 140ms ease;
+      cursor: pointer;
+    }
+    .subtab-btn:hover { color: #FFFFFF; background: rgba(255,255,255,0.04); }
+    .subtab-btn.active { color: #0B0E14; background: #F59E0B; }
+    .drag-over td { border-top: 2px solid #F59E0B; }
+    .safe-guide-action { position: absolute; inset: 3.5%; border: 1px dashed rgba(245, 158, 11, 0.65); pointer-events: none; }
+    .safe-guide-title { position: absolute; inset: 5%; border: 1px solid rgba(56, 189, 248, 0.72); pointer-events: none; }
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(0, 0, 0, 0.68); backdrop-filter: blur(3px);
+      display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 60;
+    }
+    .modal-backdrop.hidden { display: none; }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition: none !important; animation: none !important; }
+    }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col">
+
+  <!-- Top Bar Contract: Brand · 5 single-line nav links · 1 primary CTA -->
+  <header class="bg-[#0B0E14] divider-b sticky top-0 z-40">
+    <div class="w-full max-w-[1440px] mx-auto px-5 h-16 flex items-center justify-between gap-8">
+      <a href="/" class="text-lg font-extrabold tracking-tight text-white whitespace-nowrap shrink-0">BIO Playout</a>
+
+      <nav class="hidden md:flex items-center gap-7" aria-label="Ana navigasyon">
+        <button type="button" data-nav="playout" class="nav-link active">Yayın Masası</button>
+        <button type="button" data-nav="library" class="nav-link">Kütüphane</button>
+        <button type="button" data-nav="graphics" class="nav-link">Grafik ve RTÜK</button>
+        <button type="button" data-nav="outputs" class="nav-link">Çıkışlar</button>
+        <button type="button" data-nav="reports" class="nav-link">Raporlar</button>
+      </nav>
+
+      <div class="flex items-center gap-3 shrink-0">
+        <button type="button" id="mobile-menu-btn" class="md:hidden btn btn-neutral btn-sm" aria-label="Menüyü aç">Menü</button>
+        <a href="/overlay" target="_blank" rel="noopener noreferrer" class="btn btn-primary">Canlı Overlay</a>
+      </div>
+    </div>
+
+    <!-- Mobile Navigation Drawer -->
+    <div id="mobile-nav" class="hidden md:hidden px-5 py-3 divider-t bg-[#0E121A] flex flex-col gap-1">
+      <button type="button" data-nav="playout" class="text-left py-2 text-sm font-semibold text-white">Yayın Masası</button>
+      <button type="button" data-nav="library" class="text-left py-2 text-sm font-semibold text-slate-300">Kütüphane</button>
+      <button type="button" data-nav="graphics" class="text-left py-2 text-sm font-semibold text-slate-300">Grafik ve RTÜK</button>
+      <button type="button" data-nav="outputs" class="text-left py-2 text-sm font-semibold text-slate-300">Çıkışlar</button>
+      <button type="button" data-nav="reports" class="text-left py-2 text-sm font-semibold text-slate-300">Raporlar</button>
+    </div>
+  </header>
+
+  <div id="toast" role="status" aria-live="polite" class="hidden fixed bottom-5 right-5 z-50 px-4 py-3 rounded-md text-sm font-medium bg-[#1B2130] border border-white/15 text-white shadow-2xl max-w-md"></div>
+
+  <!-- Main Workspace -->
+  <main class="flex-1 w-full max-w-[1440px] mx-auto px-5 py-6 grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+
+    <!-- LEFT RAIL: Master Broadcast Monitor & Transport -->
+    <aside class="xl:col-span-5 flex flex-col gap-5 xl:sticky xl:top-[84px]">
+      <div class="surface overflow-hidden">
+        <!-- Monitor Header -->
+        <div class="px-4 py-3 divider-b flex items-center justify-between gap-3">
+          <div class="text-sm font-bold text-white truncate" id="channel-label">BIO TV HD</div>
+          <div class="flex items-center gap-2 text-xs mono text-slate-400 shrink-0">
+            <span id="state-text" class="font-bold text-slate-300">HAZIR</span>
+            <span aria-hidden="true">·</span>
+            <span id="profile-label">1920x1080</span>
+            <span aria-hidden="true">·</span>
+            <span id="istanbul-clock">--:--:--</span>
+          </div>
+        </div>
+
+        <!-- Program Monitor -->
+        <div class="relative aspect-video bg-black overflow-hidden">
+          <video id="hls-video" class="w-full h-full object-contain" muted autoplay playsinline crossorigin="anonymous"></video>
+          <div id="hls-fallback" class="absolute inset-0 flex flex-col items-center justify-center bg-[#090C12] text-center px-6 pointer-events-none">
+            <div class="text-xs text-slate-400 mb-1.5">Canlı Yayın Önizlemesi</div>
+            <div id="fallback-title" class="text-base font-bold text-white max-w-md">Hazır</div>
+            <div id="fallback-source" class="text-xs text-slate-400 mt-1 max-w-md">Oynat tuşuna basıldığında canlı görüntü burada açılır.</div>
+          </div>
+          <iframe id="hls-html-overlay" src="/overlay" title="Canlı HTML5 Grafik Katmanı" class="absolute inset-0 w-full h-full border-0 pointer-events-none"></iframe>
+          <div id="monitor-safe-guides" class="hidden absolute inset-0 pointer-events-none">
+            <div class="safe-guide-action"></div>
+            <div class="safe-guide-title"></div>
+          </div>
+        </div>
+
+        <!-- Monitor Utility Strip -->
+        <div class="px-4 py-2 divider-t flex items-center justify-between gap-2 text-xs text-slate-400">
+          <div class="flex items-center gap-3 min-w-0">
+            <span id="ws-status" class="mono shrink-0">Bağlanıyor</span>
+            <span aria-hidden="true">·</span>
+            <span id="vu-wrap" class="flex items-center gap-2 shrink-0">
+              <span>VU</span>
+              <span class="w-20 h-1.5 bg-[#0B0E14] rounded overflow-hidden inline-block">
+                <span id="vu-bar" class="block h-full bg-emerald-500 transition-[width] duration-75" style="width:0%"></span>
+              </span>
+            </span>
+          </div>
+          <div class="flex items-center gap-1 shrink-0">
+            <button type="button" id="btn-safe-toggle" class="btn-ghost text-xs rounded">Güvenli Alan</button>
+            <a href="/player" target="_blank" rel="noopener noreferrer" class="btn-ghost text-xs rounded">Ayrı Pencere</a>
+            <button type="button" id="btn-shortcuts" class="btn-ghost text-xs rounded" title="Klavye Kısayolları">Kısayollar</button>
+          </div>
+        </div>
+
+        <!-- Current Program & SMPTE Countdown -->
+        <div class="p-4 flex flex-col gap-3 divider-t">
+          <div class="flex items-start justify-between gap-4">
+            <div class="min-w-0">
+              <div class="text-xs text-slate-400 truncate">
+                <span id="cur-category">-</span>
+                <span aria-hidden="true"> · </span>
+                <span id="cur-type">-</span>
+                <span aria-hidden="true"> · </span>
+                <span id="cur-overlay-summary">Logo Açık</span>
+              </div>
+              <h1 id="cur-title" class="text-base font-bold text-white truncate mt-0.5">Öğe seçilmedi</h1>
+            </div>
+            <div class="text-right shrink-0">
+              <div class="text-xs text-slate-400">Kalan</div>
+              <div id="cur-remaining" class="text-lg font-bold mono text-amber-400">00:00:00:00</div>
+            </div>
+          </div>
+
+          <div class="w-full h-1.5 bg-[#0B0E14] rounded overflow-hidden">
+            <div id="progress-bar" class="h-full bg-amber-500 transition-all duration-300" style="width:0%"></div>
+          </div>
+
+          <div class="flex items-center justify-between text-xs text-slate-400 mono">
+            <span>Geçen: <strong id="cur-elapsed" class="text-slate-200">00:00:00</strong></span>
+            <span id="next-item-label" class="truncate max-w-[240px]">Sıradaki: -</span>
+          </div>
+
+          <!-- Transport Controls -->
+          <div class="grid grid-cols-3 sm:grid-cols-6 gap-2 pt-2">
+            <button type="button" data-transport="play" class="btn btn-primary">Oynat</button>
+            <button type="button" data-transport="pause" class="btn btn-neutral">Duraklat</button>
+            <button type="button" data-transport="stop" class="btn btn-neutral">Durdur</button>
+            <button type="button" data-transport="prev" class="btn btn-neutral">Önceki</button>
+            <button type="button" data-transport="next" class="btn btn-neutral">Sonraki</button>
+            <button type="button" id="btn-mute" class="btn btn-neutral">Sesi Aç</button>
+          </div>
+
+          <!-- Emergency Override -->
+          <div class="pt-3 divider-t flex flex-wrap items-center gap-2">
+            <input id="emergency-text" type="text" class="field flex-1 min-w-[170px]" placeholder="Acil durum duyuru metni..." value="ACİL DURUM YAYINI — CANLI BAĞLANTI" />
+            <button type="button" id="btn-emergency" class="btn btn-danger">Acil Yayın</button>
+            <button type="button" data-transport="restore" class="btn btn-neutral">Normal Akış</button>
+          </div>
+
+          <div id="failover-alert" class="hidden px-3 py-2 rounded bg-red-950/70 border border-red-700/50 text-xs text-red-200"></div>
+        </div>
+      </div>
+
+      <!-- Compact Summary Strip (Single Elevation) -->
+      <div class="surface p-4 grid grid-cols-2 sm:grid-cols-4 gap-4">
+        <div>
+          <div class="text-xs text-slate-400">Akış Öğesi</div>
+          <div id="kpi-playlist" class="text-xl font-bold mono text-white mt-0.5">0</div>
+        </div>
+        <div>
+          <div class="text-xs text-slate-400">Toplam Süre</div>
+          <div id="kpi-total-dur" class="text-xl font-bold mono text-white mt-0.5">00:00</div>
+        </div>
+        <div>
+          <div class="text-xs text-slate-400">Aktif Çıkış</div>
+          <div id="kpi-outputs" class="text-xl font-bold mono text-white mt-0.5">1</div>
+        </div>
+        <div>
+          <div class="text-xs text-slate-400">Hava Durumu</div>
+          <div id="kpi-weather" class="text-xl font-bold mono text-white mt-0.5">--°C</div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- RIGHT WORKSPACE -->
+    <section class="xl:col-span-7 surface overflow-hidden">
+
+      <!-- SECTION 1: PLAYOUT & TIMELINE -->
+      <div id="sec-playout" class="p-6 flex flex-col gap-6">
+        <div class="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <h2 class="text-lg font-bold text-white">Yayın Akışı ve Otomasyon</h2>
+            <p class="text-xs text-slate-400 mt-0.5">Sırayı sürükleyip bırakarak düzenleyin; saat çakışmaları ve toplam süre otomatik hesaplanır.</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" id="btn-gen-pattern" class="btn btn-neutral btn-sm">Test Videosu Üret</button>
+            <button type="button" id="btn-open-templates" class="btn btn-neutral btn-sm">Şablonlar / Aktar</button>
+            <button type="button" id="btn-build-24h" class="btn btn-primary btn-sm">24s Akış Kur</button>
+            <button type="button" id="btn-clear-playlist" class="btn btn-neutral btn-sm">Temizle</button>
+          </div>
+        </div>
+
+        <!-- Automation Policy Strip (no nested borders; clean hairline top/bottom) -->
+        <div class="py-3.5 divider-t divider-b grid grid-cols-1 sm:grid-cols-12 gap-3 items-center text-xs">
+          <label class="sm:col-span-3 flex items-center gap-2 text-slate-200 cursor-pointer">
+            <input id="pol-loop" type="checkbox" />
+            <span>Liste Döngüsü</span>
+          </label>
+          <div class="sm:col-span-3 flex items-center gap-2">
+            <span class="text-slate-400 shrink-0">Bitince:</span>
+            <select id="pol-endoflist" class="field py-1.5 text-xs">
+              <option value="filler">Dolguya Geç</option>
+              <option value="stop">Durdur</option>
+              <option value="next_block">Yeni 24s Kur</option>
+            </select>
+          </div>
+          <label class="sm:col-span-3 flex items-center gap-2 text-slate-200 cursor-pointer">
+            <input id="pol-weather-filler" type="checkbox" />
+            <span>Dolguda Hava Durumu</span>
+          </label>
+          <label class="sm:col-span-3 flex items-center gap-2 text-slate-200 cursor-pointer">
+            <input id="pol-psa-interrupt" type="checkbox" />
+            <span>Spot Arası Kesme</span>
+          </label>
+        </div>
+
+        <!-- Visual Rundown Timeline Bar + Conflict Alert -->
+        <div class="flex flex-col gap-2">
+          <div class="flex items-center justify-between text-xs text-slate-400">
+            <span>Görsel Yayın Zaman Çizelgesi</span>
+            <span id="timeline-meta" class="mono">0 öğe · 00:00:00</span>
+          </div>
+          <div id="timeline-bar" class="w-full h-5 bg-[#0B0E14] rounded overflow-hidden flex gap-px"></div>
+          <div id="conflict-alert" class="hidden text-xs text-amber-300 pt-1"></div>
+        </div>
+
+        <!-- Playlist Table (Drag & Drop) -->
+        <div class="overflow-x-auto">
+          <table class="w-full text-left text-sm">
+            <thead>
+              <tr class="text-xs text-slate-400 divider-b">
+                <th class="py-2 pr-2 font-medium w-10">#</th>
+                <th class="py-2 pr-3 font-medium">Başlangıç</th>
+                <th class="py-2 pr-3 font-medium">Başlık ve Kaynak</th>
+                <th class="py-2 pr-3 font-medium">Tür</th>
+                <th class="py-2 pr-3 font-medium text-right">Süre</th>
+                <th class="py-2 text-right font-medium">İşlem</th>
+              </tr>
+            </thead>
+            <tbody id="playlist-body" class="divide-y divide-white/5"></tbody>
+          </table>
+        </div>
+
+        <!-- Add Item Form -->
+        <form id="form-add-item" class="pt-5 divider-t grid grid-cols-1 sm:grid-cols-12 gap-3">
+          <div class="sm:col-span-12 flex flex-wrap items-center justify-between gap-2">
+            <span class="text-sm font-bold text-white">Yeni Yayın Kaynağı Ekle</span>
+            <span class="text-xs text-slate-400">MP4/MKV · RTMP · NDI · YouTube · SRT/UDP · HLS</span>
+          </div>
+          <div class="sm:col-span-4">
+            <label class="block text-xs text-slate-400 mb-1">Protokol</label>
+            <select id="pl-ingest-kind" class="field">
+              <option value="file">Yerel Dosya</option>
+              <option value="rtmp">RTMP / RTMPS</option>
+              <option value="ndi">NDI Kaynağı</option>
+              <option value="youtube">YouTube / Twitch</option>
+              <option value="srt">SRT / UDP / RTSP</option>
+              <option value="hls">HLS (.m3u8)</option>
+            </select>
+          </div>
+          <div class="sm:col-span-5">
+            <label class="block text-xs text-slate-400 mb-1">Başlık</label>
+            <input id="pl-title" required class="field" placeholder="Örn: Ana Haber Bülteni" />
+          </div>
+          <div class="sm:col-span-3">
+            <label class="block text-xs text-slate-400 mb-1">Süre (sn)</label>
+            <input id="pl-dur" type="number" min="1" value="30" class="field mono" />
+          </div>
+          <div class="sm:col-span-12">
+            <label class="block text-xs text-slate-400 mb-1">Kaynak Adresi / Dosya Yolu</label>
+            <input id="pl-source" required class="field mono" placeholder="/medya/program.mp4 veya rtmp://... / https://..." />
+          </div>
+          <div class="sm:col-span-3">
+            <label class="block text-xs text-slate-400 mb-1">Tür</label>
+            <select id="pl-type" class="field">
+              <option value="film">Sinema Filmi</option>
+              <option value="series">Dizi</option>
+              <option value="documentary">Belgesel</option>
+              <option value="news">Haber</option>
+              <option value="program" selected>Program</option>
+              <option value="filler">Dolgu</option>
+              <option value="bumper">Jenerik</option>
+              <option value="ad">Reklam</option>
+              <option value="live">Canlı Akış</option>
+            </select>
+          </div>
+          <div class="sm:col-span-3">
+            <label class="block text-xs text-slate-400 mb-1">Kategori</label>
+            <input id="pl-cat" class="field" placeholder="Örn: Haber, Sinema" />
+          </div>
+          <div class="sm:col-span-3">
+            <label class="block text-xs text-slate-400 mb-1">Zamanlama</label>
+            <select id="pl-mode" class="field">
+              <option value="sequential">Sıralı</option>
+              <option value="hard_time">Kesin Saat (Hard)</option>
+              <option value="soft_time">Esnek Saat (Soft)</option>
+            </select>
+          </div>
+          <div class="sm:col-span-3">
+            <label class="block text-xs text-slate-400 mb-1">Hedef Saat</label>
+            <input id="pl-time" type="datetime-local" class="field mono" disabled />
+          </div>
+          <div class="sm:col-span-12 flex justify-end">
+            <button type="submit" class="btn btn-primary">Listeye Ekle</button>
+          </div>
+        </form>
+      </div>
+
+      <!-- SECTION 2: MEDIA LIBRARY & AI -->
+      <div id="sec-library" class="hidden p-6 flex flex-col gap-6">
+        <div class="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <h2 class="text-lg font-bold text-white">Medya Kütüphanesi ve AI Planlama</h2>
+            <p id="ai-status-text" class="text-xs text-slate-400 mt-0.5">AI durumu kontrol ediliyor...</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" id="btn-ai-classify" class="btn btn-neutral btn-sm">AI ile Sınıflandır</button>
+            <button type="button" id="btn-ai-sched" class="btn btn-primary btn-sm">24s AI Akış Kur</button>
+            <button type="button" id="btn-rule-sched" class="btn btn-neutral btn-sm">Kural Tabanlı 24s</button>
+          </div>
+        </div>
+
+        <!-- Folder Scan -->
+        <div class="py-4 divider-t divider-b flex flex-col gap-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div class="text-sm font-semibold text-white">Klasör Tarama (FFprobe Doğrulama)</div>
+              <div id="lib-scan-status" class="text-xs mono text-slate-400">Tarama hazır</div>
+            </div>
+            <button type="button" id="btn-scan-all" class="btn btn-neutral btn-sm">Tüm Klasörleri Tara</button>
+          </div>
+          <form id="form-lib-folder" class="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+            <div class="sm:col-span-3">
+              <label class="block text-xs text-slate-400 mb-1">Etiket</label>
+              <input id="lib-folder-name" class="field text-xs" placeholder="Sinema Arşivi" />
+            </div>
+            <div class="sm:col-span-4">
+              <label class="block text-xs text-slate-400 mb-1">Klasör Yolu</label>
+              <input id="lib-folder-path" required class="field mono text-xs" placeholder="/medya/filmler" />
+            </div>
+            <div class="sm:col-span-3">
+              <label class="block text-xs text-slate-400 mb-1">Varsayılan Tür</label>
+              <select id="lib-folder-type" class="field text-xs">
+                <option value="film">Sinema Filmi</option>
+                <option value="series">Dizi</option>
+                <option value="documentary">Belgesel</option>
+                <option value="news">Haber</option>
+                <option value="filler">Dolgu</option>
+                <option value="bumper">Jenerik</option>
+                <option value="ad">Reklam</option>
+                <option value="program">Program</option>
+              </select>
+            </div>
+            <div class="sm:col-span-2">
+              <button type="submit" class="btn btn-primary w-full text-xs">Ekle</button>
+            </div>
+            <label class="sm:col-span-12 inline-flex items-center gap-2 text-xs text-slate-400 cursor-pointer">
+              <input id="lib-folder-rec" type="checkbox" checked /> Alt klasörleri de tara
+            </label>
+          </form>
+          <div id="lib-folders-list" class="flex flex-col gap-2"></div>
+        </div>
+
+        <!-- URL & Upload -->
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-6 pb-4 divider-b">
+          <form id="form-lib-url" class="flex flex-col gap-2.5">
+            <div class="text-sm font-semibold text-white">Harici URL / Akış Ekle</div>
+            <input id="lib-url-title" required class="field text-xs" placeholder="Başlık" />
+            <input id="lib-url-src" required class="field mono text-xs" placeholder="https://.../stream.m3u8 veya rtmp://..." />
+            <div class="grid grid-cols-2 gap-2">
+              <select id="lib-url-type" class="field text-xs">
+                <option value="film">Sinema Filmi</option>
+                <option value="series">Dizi</option>
+                <option value="documentary">Belgesel</option>
+                <option value="news">Haber</option>
+                <option value="filler">Dolgu</option>
+                <option value="live">Canlı Akış</option>
+                <option value="program">Program</option>
+              </select>
+              <input id="lib-url-dur" type="number" min="1" value="1800" class="field mono text-xs" placeholder="Süre (sn)" />
+            </div>
+            <button type="submit" class="btn btn-neutral btn-sm w-full">URL Ekle</button>
+          </form>
+
+          <form id="form-lib-upload" class="flex flex-col gap-2.5">
+            <div class="text-sm font-semibold text-white">Dosya Yükle</div>
+            <input id="lib-up-file" type="file" accept="video/*,audio/*,.mp4,.mkv,.mov,.ts,.mxf,.avi,.webm" required class="field text-xs py-1.5" />
+            <input id="lib-up-title" class="field text-xs" placeholder="Özel başlık (opsiyonel)" />
+            <select id="lib-up-type" class="field text-xs">
+              <option value="film">Sinema Filmi</option>
+              <option value="series">Dizi</option>
+              <option value="documentary">Belgesel</option>
+              <option value="news">Haber</option>
+              <option value="filler">Dolgu</option>
+              <option value="ad">Reklam</option>
+              <option value="program" selected>Program</option>
+            </select>
+            <button type="submit" id="btn-lib-upload" class="btn btn-neutral btn-sm w-full">Yükle ve Doğrula</button>
+          </form>
+        </div>
+
+        <!-- Catalog Filter & Table -->
+        <div class="flex flex-col gap-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div id="lib-counts-summary" class="text-xs mono text-slate-400">Toplam: 0 · Sağlam: 0 · Arızalı: 0</div>
+            <div class="flex flex-wrap items-center gap-2">
+              <select id="lib-filter-cat" class="field text-xs w-36 py-1.5">
+                <option value="all">Tüm Türler</option>
+                <option value="film">Sinema Filmi</option>
+                <option value="series">Dizi</option>
+                <option value="documentary">Belgesel</option>
+                <option value="news">Haber</option>
+                <option value="filler">Dolgu</option>
+                <option value="bumper">Jenerik</option>
+                <option value="ad">Reklam</option>
+                <option value="program">Program</option>
+                <option value="corrupt">Arızalılar</option>
+              </select>
+              <input id="lib-search" type="text" class="field text-xs w-44 py-1.5" placeholder="Kütüphanede ara..." />
+            </div>
+          </div>
+
+          <div class="overflow-x-auto max-h-[420px]">
+            <table class="w-full text-left text-xs">
+              <thead class="sticky top-0 bg-[#121620]">
+                <tr class="text-slate-400 divider-b">
+                  <th class="py-2 pr-3 font-medium">Başlık ve Kaynak</th>
+                  <th class="py-2 pr-2 font-medium">Tür</th>
+                  <th class="py-2 pr-2 font-medium text-right">Süre</th>
+                  <th class="py-2 pr-2 font-medium">Durum</th>
+                  <th class="py-2 text-right font-medium">İşlem</th>
+                </tr>
+              </thead>
+              <tbody id="library-body" class="divide-y divide-white/5"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- SECTION 3: GRAPHICS, BRANDING, CAPTIONS & RTÜK -->
+      <div id="sec-graphics" class="hidden p-6 flex flex-col gap-6">
+        <div class="flex flex-wrap items-center justify-between gap-3 divider-b pb-4">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button type="button" data-gsub="branding" class="subtab-btn active">Marka ve Katmanlar</button>
+            <button type="button" data-gsub="lowerthird" class="subtab-btn">Alt Bant ve Altyazı</button>
+            <button type="button" data-gsub="ticker" class="subtab-btn">Kayan Yazı ve RSS</button>
+            <button type="button" data-gsub="rtuk" class="subtab-btn">RTÜK ve Akıllı İşaretler</button>
+          </div>
+        </div>
+
+        <!-- Subtab: Branding & Layers -->
+        <div id="gsub-branding" class="flex flex-col gap-6">
+          <form id="form-branding" class="grid grid-cols-1 sm:grid-cols-12 gap-3 pb-5 divider-b">
+            <div class="sm:col-span-12 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 class="text-sm font-bold text-white">Kanal Kimliği ve Görünüm</h3>
+                <p class="text-xs text-slate-400">Canlı HTML5 yayın katmanındaki logo, başlık, tema ve saat dilimini özelleştirin.</p>
+              </div>
+              <button type="submit" class="btn btn-primary btn-sm">Ayarları Kaydet</button>
+            </div>
+            <div class="sm:col-span-4">
+              <label class="block text-xs text-slate-400 mb-1">Kanal Başlığı</label>
+              <input id="st-brand-title" class="field" placeholder="BIO TV" />
+            </div>
+            <div class="sm:col-span-4">
+              <label class="block text-xs text-slate-400 mb-1">Alt Başlık</label>
+              <input id="st-brand-sub" class="field" placeholder="HD YAYIN" />
+            </div>
+            <div class="sm:col-span-4">
+              <label class="block text-xs text-slate-400 mb-1">Overlay Teması</label>
+              <select id="st-theme" class="field">
+                <option value="broadcast_dark">Koyu Yayın (Standart)</option>
+                <option value="news_crimson">Haber Bülteni (Kırmızı)</option>
+                <option value="clean_glass">Şeffaf Cam (Minimal)</option>
+              </select>
+            </div>
+            <div class="sm:col-span-3">
+              <label class="block text-xs text-slate-400 mb-1">Vurgu Rengi</label>
+              <input id="st-accent" type="color" class="field h-9 p-1 cursor-pointer" value="#F59E0B" />
+            </div>
+            <div class="sm:col-span-4">
+              <label class="block text-xs text-slate-400 mb-1">Saat Dilimi</label>
+              <select id="st-tz" class="field">
+                <option value="Europe/Istanbul">İstanbul (UTC+3)</option>
+                <option value="Europe/Berlin">Berlin (CET)</option>
+                <option value="Europe/London">Londra (GMT/BST)</option>
+                <option value="UTC">UTC</option>
+                <option value="America/New_York">New York (EST/EDT)</option>
+              </select>
+            </div>
+            <div class="sm:col-span-2">
+              <label class="block text-xs text-slate-400 mb-1">Saat Formatı</label>
+              <select id="st-clock-fmt" class="field">
+                <option value="24h">24 Saat</option>
+                <option value="12h">12 Saat</option>
+              </select>
+            </div>
+            <div class="sm:col-span-3 flex items-end pb-2">
+              <label class="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                <input id="st-clock-date" type="checkbox" /> Saatte Tarih Göster
+              </label>
+            </div>
+
+            <!-- Custom Logo Upload -->
+            <div class="sm:col-span-12 pt-3 divider-t flex flex-wrap items-center justify-between gap-3">
+              <div class="flex items-center gap-3 min-w-0">
+                <img id="st-logo-preview" alt="Logo önizleme" class="hidden h-10 w-auto object-contain rounded bg-black/40 p-1" />
+                <div>
+                  <div class="text-xs font-semibold text-white">Özel Kanal Logosu (PNG / JPG / WebP)</div>
+                  <div id="st-logo-hint" class="text-xs text-slate-400">Özel logo yüklenmedi; metin logosu kullanılıyor.</div>
+                </div>
+              </div>
+              <div class="flex items-center gap-2">
+                <input id="st-logo-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" class="hidden" />
+                <button type="button" id="btn-upload-logo" class="btn btn-neutral btn-sm">Logo Yükle</button>
+                <button type="button" id="btn-remove-logo" class="btn btn-ghost btn-sm text-slate-400 hover:text-red-400">Kaldır</button>
+              </div>
+            </div>
+          </form>
+
+          <!-- Go Engine Logo & Position -->
+          <form id="form-logo" class="grid grid-cols-1 sm:grid-cols-12 gap-3 pb-5 divider-b">
+            <div class="sm:col-span-12 flex items-center justify-between">
+              <h3 class="text-sm font-bold text-white">Logo Konumu ve Otomatik Gizleme</h3>
+              <label class="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                <input type="checkbox" id="logo-enabled" checked /> Logo Aktif
+              </label>
+            </div>
+            <div class="sm:col-span-3">
+              <label class="block text-xs text-slate-400 mb-1">Konum</label>
+              <select id="logo-pos" class="field">
+                <option value="top-right">Sağ Üst</option>
+                <option value="top-left">Sol Üst</option>
+                <option value="bottom-right">Sağ Alt</option>
+                <option value="bottom-left">Sol Alt</option>
+                <option value="custom">Özel X/Y</option>
+              </select>
+            </div>
+            <div class="sm:col-span-2">
+              <label class="block text-xs text-slate-400 mb-1">X (px)</label>
+              <input id="logo-x" type="number" min="0" max="1880" value="56" class="field mono" />
+            </div>
+            <div class="sm:col-span-2">
+              <label class="block text-xs text-slate-400 mb-1">Y (px)</label>
+              <input id="logo-y" type="number" min="0" max="1040" value="44" class="field mono" />
+            </div>
+            <div class="sm:col-span-2">
+              <label class="block text-xs text-slate-400 mb-1">Ölçek</label>
+              <input id="logo-scale" type="number" step="0.01" min="0.05" max="0.25" value="0.10" class="field mono" />
+            </div>
+            <div class="sm:col-span-3">
+              <label class="block text-xs text-slate-400 mb-1">Opaklık (0.1–1.0)</label>
+              <input id="logo-opacity" type="number" step="0.05" min="0.1" max="1" value="0.92" class="field mono" />
+            </div>
+            <div class="sm:col-span-9">
+              <label class="block text-xs text-slate-400 mb-1">Gizlenecek Kategoriler (virgülle)</label>
+              <input id="logo-hidden-cats" class="field" value="Reklam, Kamu Spotu" />
+            </div>
+            <div class="sm:col-span-3 flex items-end">
+              <button type="submit" class="btn btn-primary w-full">Logoyu Kaydet</button>
+            </div>
+            <input id="logo-path" type="hidden" value="data/media/channel_logo.png" />
+          </form>
+
+          <!-- Global Scale & Z-Order Layers -->
+          <div class="flex flex-col gap-3">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 class="text-sm font-bold text-white">Katman Sırası (Z-Index) ve Genel Ölçek</h3>
+                <div id="ov-effective-status" class="text-xs text-slate-400">Katman durumları yükleniyor...</div>
+              </div>
+              <div class="flex items-center gap-3">
+                <input id="ov-global-scale" type="range" min="0.5" max="1.5" step="0.05" value="1.0" class="w-28" />
+                <span id="ov-global-scale-label" class="text-xs mono text-amber-400 w-10">1.00x</span>
+              </div>
+            </div>
+            <div id="layers-list" class="divide-y divide-white/5 divider-t divider-b"></div>
+          </div>
+        </div>
+
+        <!-- Subtab: Lower Third & Captions -->
+        <div id="gsub-lowerthird" class="hidden flex flex-col gap-6">
+          <form id="form-lt" class="grid grid-cols-1 sm:grid-cols-12 gap-3 pb-5 divider-b">
+            <div class="sm:col-span-12 text-sm font-bold text-white">Alt Bant (Lower Third)</div>
+            <div class="sm:col-span-4">
+              <label class="block text-xs text-slate-400 mb-1">Ana Başlık</label>
+              <input id="lt-title" class="field" placeholder="CANLI BAĞLANTI" />
+            </div>
+            <div class="sm:col-span-5">
+              <label class="block text-xs text-slate-400 mb-1">Alt Metin</label>
+              <input id="lt-sub" class="field" placeholder="Açıklama metni..." />
+            </div>
+            <div class="sm:col-span-3">
+              <label class="block text-xs text-slate-400 mb-1">Süre (sn, 0=süresiz)</label>
+              <input id="lt-dur" type="number" min="0" value="10" class="field mono" />
+            </div>
+            <div class="sm:col-span-12 flex flex-wrap justify-between gap-2">
+              <button type="button" id="btn-save-preset" class="btn btn-neutral btn-sm">Şablon Olarak Kaydet</button>
+              <div class="flex gap-2">
+                <button type="button" id="btn-hide-lt" class="btn btn-neutral">Kapat</button>
+                <button type="submit" class="btn btn-primary">Yayına Ver</button>
+              </div>
+            </div>
+          </form>
+
+          <!-- Saved Presets -->
+          <div class="pb-5 divider-b">
+            <h3 class="text-sm font-bold text-white mb-2.5">Kayıtlı Alt Bant Şablonları</h3>
+            <div id="presets-list" class="divide-y divide-white/5"></div>
+          </div>
+
+          <!-- Live Closed Captions -->
+          <form id="form-captions" class="grid grid-cols-1 sm:grid-cols-12 gap-3">
+            <div class="sm:col-span-12 flex items-center justify-between">
+              <div>
+                <h3 class="text-sm font-bold text-white">Canlı Altyazı (Closed Captions)</h3>
+                <p class="text-xs text-slate-400">Canlı HTML5 overlay üzerinde alt güvenli alanda altyazı metni gösterir.</p>
+              </div>
+              <label class="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                <input id="cap-enabled" type="checkbox" /> Altyazı Açık
+              </label>
+            </div>
+            <div class="sm:col-span-12">
+              <textarea id="cap-text" rows="2" class="field" placeholder="Yayınlanacak altyazı satırı..."></textarea>
+            </div>
+            <div class="sm:col-span-4">
+              <label class="block text-xs text-slate-400 mb-1">Konum</label>
+              <select id="cap-pos" class="field">
+                <option value="bottom">Alt</option>
+                <option value="top">Üst</option>
+              </select>
+            </div>
+            <div class="sm:col-span-4">
+              <label class="block text-xs text-slate-400 mb-1">Yazı Boyutu (px)</label>
+              <input id="cap-size" type="number" min="18" max="48" value="28" class="field mono" />
+            </div>
+            <div class="sm:col-span-4 flex items-end">
+              <button type="submit" class="btn btn-primary w-full">Altyazıyı Güncelle</button>
+            </div>
+          </form>
+        </div>
+
+        <!-- Subtab: Ticker & RSS -->
+        <div id="gsub-ticker" class="hidden flex flex-col gap-5">
+          <form id="form-ticker" class="grid grid-cols-1 sm:grid-cols-12 gap-3">
+            <div class="sm:col-span-12 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 class="text-sm font-bold text-white">Kayan Yazı (Ticker) ve RSS Haberleri</h3>
+                <p class="text-xs text-slate-400">Reklam, Kamu Spotu ve Jeneriklerde otomatik gizlenir.</p>
+              </div>
+              <label class="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                <input type="checkbox" id="ticker-visible" checked /> Kayan Yazı Açık
+              </label>
+            </div>
+            <div class="sm:col-span-4">
+              <label class="block text-xs text-slate-400 mb-1">Yayın Modu</label>
+              <select id="ticker-mode" class="field">
+                <option value="news_weather_loop">Haberler → Hava → Haberler</option>
+                <option value="news_only">Sadece RSS Haberleri</option>
+                <option value="manual">Manuel Duyuru</option>
+              </select>
+            </div>
+            <div class="sm:col-span-4">
+              <label class="block text-xs text-slate-400 mb-1">Hız (px/sn)</label>
+              <input id="ticker-speed" type="number" min="25" max="250" value="75" class="field mono" />
+            </div>
+            <div class="sm:col-span-4">
+              <label class="block text-xs text-slate-400 mb-1">Konum</label>
+              <select id="ticker-pos" class="field">
+                <option value="bottom">Alt</option>
+                <option value="top">Üst</option>
+              </select>
+            </div>
+            <div class="sm:col-span-12">
+              <label class="block text-xs text-slate-400 mb-1">Manuel Duyuru Satırları</label>
+              <textarea id="ticker-items" rows="2" class="field"></textarea>
+            </div>
+            <div class="sm:col-span-12 flex justify-end">
+              <button type="submit" class="btn btn-primary">Kayan Yazıyı Kaydet</button>
+            </div>
+          </form>
+
+          <div class="pt-4 divider-t flex flex-col gap-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 class="text-sm font-bold text-white">RSS / Atom Haber Kaynakları</h3>
+                <div id="news-sync-meta" class="text-xs mono text-slate-400">Senkron bekleniyor...</div>
+              </div>
+              <button type="button" id="btn-refresh-news" class="btn btn-neutral btn-sm">Haberleri Yenile</button>
+            </div>
+            <div id="news-feeds-list" class="grid grid-cols-1 sm:grid-cols-2 gap-2"></div>
+            <div class="grid grid-cols-1 sm:grid-cols-12 gap-2">
+              <input id="new-feed-name" class="sm:col-span-4 field text-xs" placeholder="Site Adı (Örn: AA)" />
+              <input id="new-feed-url" class="sm:col-span-6 field mono text-xs" placeholder="https://.../rss.xml" />
+              <button type="button" id="btn-add-feed" class="sm:col-span-2 btn btn-neutral btn-sm">Ekle</button>
+            </div>
+            <div id="news-preview-box" class="text-xs text-slate-400 max-h-28 overflow-y-auto pt-2 divider-t space-y-1"></div>
+          </div>
+        </div>
+
+        <!-- Subtab: RTÜK Smart Symbols & PSA Compliance -->
+        <div id="gsub-rtuk" class="hidden flex flex-col gap-6">
+          <!-- RTÜK Smart Symbols & Priority Badge Control -->
+          <form id="form-rtuk-symbols" class="pb-5 divider-b flex flex-col gap-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 class="text-sm font-bold text-white">RTÜK Akıllı İşaretler ve Öncelikli Yayın Logosu</h3>
+                <p class="text-xs text-slate-400">Mevzuat gereği “Öncelikli Yayın” logosu şeffaf olmayan sabit biçimde %5 ekran yüksekliğinde gösterilir.</p>
+              </div>
+              <button type="submit" class="btn btn-primary btn-sm">Ekran İşaretlerini Uygula</button>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-12 gap-3 text-xs">
+              <div class="sm:col-span-4">
+                <label class="block text-slate-400 mb-1">Akıllı İşaret Modu</label>
+                <select id="rtuk-sym-mode" class="field">
+                  <option value="auto">Otomatik (Reklam/Spot hariç)</option>
+                  <option value="manual">Her Zaman Göster</option>
+                  <option value="off">Kapalı</option>
+                </select>
+              </div>
+              <div class="sm:col-span-4">
+                <label class="block text-slate-400 mb-1">Yaş Sınırı</label>
+                <select id="rtuk-age" class="field">
+                  <option value="genel">Genel İzleyici</option>
+                  <option value="7+">7+</option>
+                  <option value="13+">13+</option>
+                  <option value="18+">18+</option>
+                  <option value="none">Gizle</option>
+                </select>
+              </div>
+              <div class="sm:col-span-4">
+                <label class="block text-slate-400 mb-1">Köşe Konumu</label>
+                <select id="rtuk-sym-pos" class="field">
+                  <option value="top-right">Sağ Üst</option>
+                  <option value="top-left">Sol Üst</option>
+                  <option value="bottom-right">Sağ Alt</option>
+                  <option value="bottom-left">Sol Alt</option>
+                </select>
+              </div>
+
+              <div class="sm:col-span-12 flex flex-wrap gap-5 pt-1">
+                <label class="inline-flex items-center gap-2 text-slate-200 cursor-pointer"><input id="rtuk-violence" type="checkbox" /> Şiddet / Korku</label>
+                <label class="inline-flex items-center gap-2 text-slate-200 cursor-pointer"><input id="rtuk-sexuality" type="checkbox" /> Cinsellik</label>
+                <label class="inline-flex items-center gap-2 text-slate-200 cursor-pointer"><input id="rtuk-negative" type="checkbox" /> Olumsuz Örnek</label>
+              </div>
+
+              <div class="sm:col-span-4 pt-2 divider-t">
+                <label class="block text-slate-400 mb-1">Öncelikli Yayın Logosu</label>
+                <select id="rtuk-prio-mode" class="field">
+                  <option value="auto">Otomatik (Kamu Spotunda)</option>
+                  <option value="on">Manuel Açık (Test)</option>
+                  <option value="off">Kapalı</option>
+                </select>
+              </div>
+              <div class="sm:col-span-4 pt-2 divider-t">
+                <label class="block text-slate-400 mb-1">Logo Metni</label>
+                <input id="rtuk-prio-label" class="field" value="ÖNCELİKLİ YAYIN" />
+              </div>
+              <div class="sm:col-span-4 pt-2 divider-t">
+                <label class="block text-slate-400 mb-1">Logo Konumu</label>
+                <select id="rtuk-prio-pos" class="field">
+                  <option value="top-left">Sol Üst</option>
+                  <option value="top-right">Sağ Üst</option>
+                </select>
+              </div>
+            </div>
+          </form>
+
+          <!-- Monthly Compliance Summary -->
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-4 pb-5 divider-b">
+            <div>
+              <div class="text-xs text-slate-400">Aktif Kampanya</div>
+              <div id="rtuk-sum-active" class="text-xl font-bold mono text-white mt-0.5">0</div>
+            </div>
+            <div>
+              <div class="text-xs text-slate-400">Onay Bekleyen</div>
+              <div id="rtuk-sum-pending" class="text-xl font-bold mono text-amber-400 mt-0.5">0</div>
+            </div>
+            <div>
+              <div class="text-xs text-slate-400">4207 S. Kanun (Hedef 90 dk)</div>
+              <div id="rtuk-sum-4207" class="text-xl font-bold mono text-white mt-0.5">0 / 90 dk</div>
+            </div>
+            <div>
+              <div class="text-xs text-slate-400">Prime-Time (17–22)</div>
+              <div id="rtuk-sum-prime" class="text-xl font-bold mono text-white mt-0.5">0 sn</div>
+            </div>
+          </div>
+
+          <!-- Official RTÜK Sync Actions -->
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <button type="button" id="btn-psa-catalog" class="btn btn-neutral btn-sm">Resmi Katalog</button>
+              <select id="psa-sync-limit" class="field text-xs w-auto py-1.5">
+                <option value="0">Tümü</option>
+                <option value="10">10 Spot</option>
+                <option value="25">25 Spot</option>
+              </select>
+              <button type="button" id="btn-psa-sync" class="btn btn-primary btn-sm">Toplu Çek</button>
+              <button type="button" id="btn-psa-approve-all" class="btn btn-neutral btn-sm">Tümünü Onayla</button>
+              <button type="button" id="btn-psa-queue" class="btn btn-neutral btn-sm">Sıraya Ekle</button>
+              <button type="button" id="btn-psa-sweep" class="btn btn-neutral btn-sm">Süresi Dolanlar</button>
+            </div>
+            <div class="flex items-center gap-2">
+              <a href="/api/studio/rtuk/report-html" target="_blank" rel="noopener noreferrer" class="btn btn-neutral btn-sm">Yazdırılabilir Rapor</a>
+              <a href="/api/asrun/rtuk-report" class="btn btn-neutral btn-sm">CSV</a>
+            </div>
+          </div>
+
+          <div id="rtuk-catalog-box" class="hidden py-3 divider-t divider-b flex flex-col gap-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-xs font-semibold text-white">rtuk.gov.tr Resmi Katalog (<span id="rtuk-catalog-count">0</span>)</span>
+              <input id="rtuk-catalog-search" type="text" class="field text-xs w-52 py-1.5" placeholder="Kurum, konu veya kanun..." />
+            </div>
+            <div id="rtuk-catalog-list" class="max-h-64 overflow-y-auto divide-y divide-white/5"></div>
+          </div>
+
+          <div id="psa-list" class="flex flex-col divide-y divide-white/5"></div>
+
+          <form id="form-psa-create" class="pt-4 divider-t grid grid-cols-1 sm:grid-cols-12 gap-3">
+            <div class="sm:col-span-12 text-sm font-bold text-white">Manuel Kamu Spotu Tanımla</div>
+            <div class="sm:col-span-2">
+              <label class="block text-xs text-slate-400 mb-1">Kanun No</label>
+              <input id="psa-law" type="number" required placeholder="4207" class="field mono" />
+            </div>
+            <div class="sm:col-span-4">
+              <label class="block text-xs text-slate-400 mb-1">Kurum</label>
+              <input id="psa-inst" required class="field" placeholder="T.C. Sağlık Bakanlığı" />
+            </div>
+            <div class="sm:col-span-6">
+              <label class="block text-xs text-slate-400 mb-1">Başlık</label>
+              <input id="psa-title" required class="field" placeholder="Resmi spot başlığı" />
+            </div>
+            <div class="sm:col-span-3">
+              <label class="block text-xs text-slate-400 mb-1">Tür</label>
+              <select id="psa-type" class="field">
+                <option value="video_audio">Film / Ses</option>
+                <option value="lower_third">Alt Bant (Max 10 sn)</option>
+              </select>
+            </div>
+            <div class="sm:col-span-3">
+              <label class="block text-xs text-slate-400 mb-1">Süre (sn)</label>
+              <input id="psa-dur" type="number" min="1" value="30" class="field mono" />
+            </div>
+            <div class="sm:col-span-6">
+              <label class="block text-xs text-slate-400 mb-1">Dosya Yolu veya Alt Bant Metni</label>
+              <input id="psa-src" required class="field mono" placeholder="/medya/spot.mp4 veya alt bant metni" />
+            </div>
+            <div class="sm:col-span-4">
+              <label class="block text-xs text-slate-400 mb-1">Başlangıç</label>
+              <input id="psa-start" type="date" class="field mono" />
+            </div>
+            <div class="sm:col-span-4">
+              <label class="block text-xs text-slate-400 mb-1">Bitiş</label>
+              <input id="psa-end" type="date" class="field mono" />
+            </div>
+            <div class="sm:col-span-4">
+              <label class="block text-xs text-slate-400 mb-1">Aylık Kota (sn)</label>
+              <input id="psa-quota" type="number" min="60" value="5400" class="field mono" />
+            </div>
+            <div class="sm:col-span-12 flex justify-end">
+              <button type="submit" class="btn btn-primary">Kampanyayı Kaydet</button>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <!-- SECTION 4: OUTPUTS, SCTE-35 & WEATHER -->
+      <div id="sec-outputs" class="hidden p-6 flex flex-col gap-6">
+        <div id="caps-banner" class="text-xs text-slate-300 flex flex-wrap items-center gap-x-5 gap-y-1 pb-4 divider-b">
+          <span>Sunucu yetenekleri yükleniyor...</span>
+        </div>
+
+        <!-- Video Profile -->
+        <form id="form-video-profile" class="grid grid-cols-1 sm:grid-cols-12 gap-3 pb-5 divider-b">
+          <div class="sm:col-span-12 text-sm font-bold text-white">Yayın Çözünürlüğü ve Kodlama Profili</div>
+          <div class="sm:col-span-4">
+            <label class="block text-xs text-slate-400 mb-1">Önayar</label>
+            <select id="prof-res-preset" class="field">
+              <option value="1920x1080">1920x1080 (Full HD)</option>
+              <option value="1280x720">1280x720 (HD 720p)</option>
+              <option value="3840x2160">3840x2160 (4K UHD)</option>
+              <option value="1080x1920">1080x1920 (Dikey 9:16)</option>
+              <option value="854x480">854x480 (SD 480p)</option>
+              <option value="custom">Özel</option>
+            </select>
+          </div>
+          <div class="sm:col-span-4">
+            <label class="block text-xs text-slate-400 mb-1">Çözünürlük</label>
+            <input id="prof-res" class="field mono" value="1920x1080" />
+          </div>
+          <div class="sm:col-span-4">
+            <label class="block text-xs text-slate-400 mb-1">FPS</label>
+            <select id="prof-fps" class="field mono">
+              <option value="25">25 fps (PAL)</option>
+              <option value="30">30 fps</option>
+              <option value="50">50 fps</option>
+              <option value="60">60 fps</option>
+            </select>
+          </div>
+          <div class="sm:col-span-3">
+            <label class="block text-xs text-slate-400 mb-1">Video Bitrate</label>
+            <input id="prof-vbit" class="field mono" value="4500k" />
+          </div>
+          <div class="sm:col-span-3">
+            <label class="block text-xs text-slate-400 mb-1">Ses Bitrate</label>
+            <input id="prof-abit" class="field mono" value="192k" />
+          </div>
+          <div class="sm:col-span-3">
+            <label class="block text-xs text-slate-400 mb-1">Ölçekleme</label>
+            <select id="prof-aspect" class="field">
+              <option value="fit">Sığdır (Pad)</option>
+              <option value="fill">Doldur (Crop)</option>
+              <option value="stretch">Esnet</option>
+            </select>
+          </div>
+          <div class="sm:col-span-3 flex items-end">
+            <button type="submit" class="btn btn-primary w-full">Profili Uygula</button>
+          </div>
+        </form>
+
+        <!-- Multi-Output Targets -->
+        <div class="pb-5 divider-b flex flex-col gap-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 class="text-sm font-bold text-white">Çoklu Eşzamanlı Çıkışlar (Simulcast)</h3>
+              <p id="outputs-dirty-note" class="text-xs text-slate-400">HLS, YouTube, Facebook, Twitch, NDI, SRT ve UDP eşzamanlı çalışır.</p>
+            </div>
+            <button type="button" id="btn-save-outputs" class="btn btn-primary btn-sm">Çıkışları Uygula</button>
+          </div>
+          <div id="outputs-list" class="flex flex-col divide-y divide-white/5"></div>
+          <form id="form-add-output" class="pt-3 divider-t grid grid-cols-1 sm:grid-cols-12 gap-2">
+            <select id="new-out-type" class="sm:col-span-3 field text-xs">
+              <option value="rtmp">Özel RTMP</option>
+              <option value="facebook">Facebook Live</option>
+              <option value="youtube">YouTube Live</option>
+              <option value="twitch">Twitch</option>
+              <option value="ndi">NDI</option>
+              <option value="srt">SRT</option>
+              <option value="udp">UDP MPEG-TS</option>
+            </select>
+            <input id="new-out-name" required class="sm:col-span-3 field text-xs" placeholder="Çıkış Adı" />
+            <input id="new-out-url" required class="sm:col-span-4 field mono text-xs" placeholder="rtmp://... veya srt://..." />
+            <button type="submit" class="sm:col-span-2 btn btn-neutral btn-sm">Hedef Ekle</button>
+          </form>
+        </div>
+
+        <!-- SCTE-35 Ad-Break / Cue Markers -->
+        <div class="pb-5 divider-b flex flex-col gap-3">
+          <div>
+            <h3 class="text-sm font-bold text-white">SCTE-35 / Reklam Kuşağı İşaretçileri</h3>
+            <p class="text-xs text-slate-400">Canlı reklam veya program geçiş tetikleyicilerini tanımlayın ve anlık gönderin.</p>
+          </div>
+          <form id="form-scte" class="grid grid-cols-1 sm:grid-cols-12 gap-2">
+            <input id="scte-label" required class="sm:col-span-4 field text-xs" placeholder="Örn: Ana Haber Reklam Arası" />
+            <select id="scte-type" class="sm:col-span-3 field text-xs">
+              <option value="splice_insert_ad">Reklam Girişi (Splice)</option>
+              <option value="psa_break">Kamu Spotu Arası</option>
+              <option value="program_start">Program Başlangıç</option>
+              <option value="program_end">Program Bitiş</option>
+              <option value="time_signal">Time Signal</option>
+            </select>
+            <input id="scte-dur" type="number" min="0" value="60" class="sm:col-span-2 field mono text-xs" placeholder="sn" />
+            <button type="submit" class="sm:col-span-3 btn btn-neutral btn-sm">İşaretçi Ekle</button>
+          </form>
+          <div id="scte-list" class="divide-y divide-white/5"></div>
+        </div>
+
+        <!-- Weather Cities -->
+        <div class="flex flex-col gap-3">
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="text-sm font-bold text-white">Hava Durumu İstasyonları (Open-Meteo)</h3>
+            <button type="button" id="btn-refresh-weather" class="btn btn-neutral btn-sm">API Yenile</button>
+          </div>
+          <div id="weather-grid" class="grid grid-cols-1 sm:grid-cols-2 gap-3"></div>
+          <form id="form-weather-loc" class="pt-3 divider-t grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+            <div class="sm:col-span-4">
+              <label class="block text-xs text-slate-400 mb-1">İl (81 İl)</label>
+              <select id="w-sel-city" class="field text-xs"></select>
+              <input id="w-in-city" class="field text-xs mt-1.5 hidden" placeholder="İl adı..." />
+            </div>
+            <div class="sm:col-span-4">
+              <label class="block text-xs text-slate-400 mb-1">İlçe</label>
+              <select id="w-sel-dist" class="field text-xs"></select>
+              <div id="w-custom-dist-wrap" class="hidden mt-1.5 flex gap-1.5">
+                <input id="w-in-dist" class="field text-xs" placeholder="İlçe..." />
+                <button type="button" id="btn-geo-lookup" class="btn btn-neutral btn-sm">Bul</button>
+              </div>
+            </div>
+            <div class="sm:col-span-2">
+              <label class="block text-xs text-slate-400 mb-1">Enlem</label>
+              <input id="w-in-lat" type="number" step="0.0001" required class="field mono text-xs" />
+            </div>
+            <div class="sm:col-span-2">
+              <label class="block text-xs text-slate-400 mb-1">Boylam</label>
+              <input id="w-in-lon" type="number" step="0.0001" required class="field mono text-xs" />
+            </div>
+            <div class="sm:col-span-12 flex items-center justify-between gap-2">
+              <span id="w-geo-hint" class="text-xs text-slate-400">İl/ilçe seçildiğinde koordinatlar otomatik dolar.</span>
+              <button type="submit" class="btn btn-primary btn-sm">İstasyon Ekle</button>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <!-- SECTION 5: REPORTS, FFMPEG & DIAGNOSTICS -->
+      <div id="sec-reports" class="hidden p-6 flex flex-col gap-6">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <h2 class="text-lg font-bold text-white">As-Run Kayıtları ve Sistem Durumu</h2>
+          <div class="flex flex-wrap items-center gap-2">
+            <a href="/api/studio/rtuk/report-html" target="_blank" rel="noopener noreferrer" class="btn btn-neutral btn-sm">RTÜK PDF/Yazdır</a>
+            <a href="/api/asrun/rtuk-report" class="btn btn-neutral btn-sm">RTÜK CSV</a>
+            <a href="/api/asrun/export?format=json" class="btn btn-neutral btn-sm">As-Run JSON</a>
+            <a href="/api/asrun/export?format=csv" class="btn btn-primary btn-sm">As-Run CSV</a>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <input id="asrun-search" type="text" class="field text-xs flex-1 min-w-[180px]" placeholder="As-Run kayıtlarında ara..." />
+          <select id="asrun-filter" class="field text-xs w-40">
+            <option value="all">Tüm Durumlar</option>
+            <option value="COMPLETED">COMPLETED</option>
+            <option value="FAILOVER">FAILOVER</option>
+            <option value="STARTED">STARTED</option>
+            <option value="SKIPPED">SKIPPED</option>
+          </select>
+        </div>
+
+        <div class="overflow-x-auto max-h-72 pb-4 divider-b">
+          <table class="w-full text-left text-xs">
+            <thead class="sticky top-0 bg-[#121620]">
+              <tr class="text-slate-400 divider-b">
+                <th class="py-2 pr-3 font-medium">Başlangıç</th>
+                <th class="py-2 pr-3 font-medium">Başlık</th>
+                <th class="py-2 pr-3 font-medium">Durum</th>
+                <th class="py-2 pr-3 font-medium text-right">Süre</th>
+                <th class="py-2 font-medium">Not</th>
+              </tr>
+            </thead>
+            <tbody id="asrun-body" class="divide-y divide-white/5 mono"></tbody>
+          </table>
+        </div>
+
+        <!-- System Diagnostics Grid -->
+        <div class="pb-4 divider-b flex flex-col gap-3">
+          <div class="flex items-center justify-between">
+            <h3 class="text-sm font-bold text-white">Sistem ve Motor Tanılama</h3>
+            <button type="button" id="btn-refresh-diag" class="btn btn-neutral btn-sm">Yenile</button>
+          </div>
+          <div id="diag-grid" class="grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs"></div>
+        </div>
+
+        <!-- FFmpeg Console -->
+        <div class="flex flex-col gap-2">
+          <div class="flex items-center justify-between text-xs text-slate-400">
+            <span class="text-sm font-bold text-white">FFmpeg Komut ve Günlük</span>
+            <span id="ff-meta" class="mono">-</span>
+          </div>
+          <div id="ff-warnings" class="hidden p-2.5 rounded bg-amber-950/60 border border-amber-600/40 text-xs text-amber-200"></div>
+          <pre id="ff-command" class="p-3 rounded bg-[#080B10] border border-white/10 text-xs mono text-amber-200 overflow-x-auto whitespace-pre-wrap break-all"></pre>
+          <pre id="ff-stderr" class="p-3 rounded bg-[#080B10] border border-white/10 text-xs mono text-slate-400 max-h-44 overflow-y-auto whitespace-pre-wrap"></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- MODAL: Edit Playlist Item -->
+  <div id="modal-edit" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-edit-title">
+    <form id="form-edit-item" class="surface w-full max-w-lg p-6 flex flex-col gap-4">
+      <div class="flex items-center justify-between">
+        <h3 id="modal-edit-title" class="text-base font-bold text-white">Yayın Öğesini Düzenle</h3>
+        <button type="button" data-close="modal-edit" class="btn-ghost text-xs rounded">Kapat</button>
+      </div>
+      <input type="hidden" id="edit-id" />
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div class="sm:col-span-2">
+          <label class="block text-xs text-slate-400 mb-1">Başlık</label>
+          <input id="edit-title" required class="field" />
+        </div>
+        <div class="sm:col-span-2">
+          <label class="block text-xs text-slate-400 mb-1">Kaynak</label>
+          <input id="edit-source" required class="field mono text-xs" />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Tür</label>
+          <select id="edit-type" class="field">
+            <option value="film">Sinema Filmi</option>
+            <option value="series">Dizi</option>
+            <option value="documentary">Belgesel</option>
+            <option value="news">Haber</option>
+            <option value="program">Program</option>
+            <option value="filler">Dolgu</option>
+            <option value="bumper">Jenerik</option>
+            <option value="ad">Reklam</option>
+            <option value="psa">Kamu Spotu</option>
+            <option value="live">Canlı Akış</option>
+          </select>
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Süre (sn)</label>
+          <input id="edit-dur" type="number" min="1" required class="field mono" />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Kategori</label>
+          <input id="edit-cat" class="field" />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Zamanlama</label>
+          <select id="edit-mode" class="field">
+            <option value="sequential">Sıralı</option>
+            <option value="hard_time">Kesin Saat (Hard)</option>
+            <option value="soft_time">Esnek Saat (Soft)</option>
+          </select>
+        </div>
+      </div>
+      <div class="flex justify-end gap-2 pt-2">
+        <button type="button" data-close="modal-edit" class="btn btn-neutral">Vazgeç</button>
+        <button type="submit" class="btn btn-primary">Kaydet</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- MODAL: Templates & JSON/M3U Import/Export -->
+  <div id="modal-templates" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="surface w-full max-w-xl p-6 flex flex-col gap-5 max-h-[85vh] overflow-y-auto">
+      <div class="flex items-center justify-between">
+        <h3 class="text-base font-bold text-white">Akış Şablonları ve İçe/Dışa Aktarım</h3>
+        <button type="button" data-close="modal-templates" class="btn-ghost text-xs rounded">Kapat</button>
+      </div>
+
+      <form id="form-save-template" class="flex gap-2">
+        <input id="tpl-name" required class="field flex-1" placeholder="Mevcut listeyi şablon olarak kaydet..." />
+        <button type="submit" class="btn btn-primary">Kaydet</button>
+      </form>
+
+      <div id="templates-list" class="divide-y divide-white/5 divider-t divider-b"></div>
+
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="text-xs font-semibold text-white">Dışa Aktar</span>
+        <div class="flex gap-2">
+          <a href="/api/studio/playlist/export?format=json" class="btn btn-neutral btn-sm">JSON İndir</a>
+          <a href="/api/studio/playlist/export?format=m3u8" class="btn btn-neutral btn-sm">M3U8 İndir</a>
+        </div>
+      </div>
+
+      <form id="form-import-playlist" class="flex flex-col gap-2 pt-3 divider-t">
+        <label class="text-xs font-semibold text-white">JSON veya M3U/M3U8 İçe Aktar</label>
+        <textarea id="import-text" rows="4" class="field mono text-xs" placeholder="#EXTM3U&#10;#EXTINF:30,Program Adı&#10;/medya/dosya.mp4"></textarea>
+        <div class="flex items-center justify-between gap-2">
+          <label class="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+            <input id="import-replace" type="checkbox" /> Mevcut listenin yerine yaz
+          </label>
+          <button type="submit" class="btn btn-primary btn-sm">İçe Aktar</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: EBU R128 Loudness Result -->
+  <div id="modal-loudness" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="surface w-full max-w-md p-6 flex flex-col gap-4">
+      <div class="flex items-center justify-between">
+        <h3 class="text-base font-bold text-white">EBU R128 Ses Seviyesi Analizi</h3>
+        <button type="button" data-close="modal-loudness" class="btn-ghost text-xs rounded">Kapat</button>
+      </div>
+      <div id="loudness-body" class="text-sm text-slate-300 space-y-2"></div>
+    </div>
+  </div>
+
+  <!-- MODAL: Keyboard Shortcuts -->
+  <div id="modal-shortcuts" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="surface w-full max-w-md p-6 flex flex-col gap-4">
+      <div class="flex items-center justify-between">
+        <h3 class="text-base font-bold text-white">Klavye Kısayolları</h3>
+        <button type="button" data-close="modal-shortcuts" class="btn-ghost text-xs rounded">Kapat</button>
+      </div>
+      <div class="divide-y divide-white/5 text-sm">
+        <div class="py-2 flex justify-between"><span class="text-slate-300">Oynat / Duraklat</span><kbd class="mono text-xs text-amber-400">Space</kbd></div>
+        <div class="py-2 flex justify-between"><span class="text-slate-300">Sonraki Öğe</span><kbd class="mono text-xs text-amber-400">N</kbd></div>
+        <div class="py-2 flex justify-between"><span class="text-slate-300">Önceki Öğe</span><kbd class="mono text-xs text-amber-400">P</kbd></div>
+        <div class="py-2 flex justify-between"><span class="text-slate-300">Sesi Aç / Kapat</span><kbd class="mono text-xs text-amber-400">M</kbd></div>
+        <div class="py-2 flex justify-between"><span class="text-slate-300">Güvenli Alan Rehberi</span><kbd class="mono text-xs text-amber-400">G</kbd></div>
+        <div class="py-2 flex justify-between"><span class="text-slate-300">Kısayol Penceresi</span><kbd class="mono text-xs text-amber-400">?</kbd></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // -----------------------------------------------------------------------
+    // State
+    // -----------------------------------------------------------------------
+    let latestState = null;
+    let studioSettings = null;
+    let libraryCache = { items: [], folders: [], scan: {}, counts: { total: 0, healthy: 0, corrupt: 0 } };
+    let psaCache = [];
+    let rtukCatalogCache = [];
+    let outputsDraft = [];
+    let outputsDirty = false;
+    let feedsDraft = [];
+    let presetsCache = [];
+    let scteCache = [];
+    let templatesCache = [];
+    let turkeyCatalog = [];
+
+    let activeSection = 'playout';
+    let hlsInstance = null;
+    let lastHLSNudgeAt = 0;
+    let hlsWarmupToken = 0;
+    let hlsWarmupActive = false;
+    let rtukSyncTimer = null;
+    let rtukLastImportedCount = -1;
+    let libraryScanTimer = null;
+
+    let overlaySyncedOnce = false;
+    let profileSyncedOnce = false;
+    let outputsSyncedOnce = false;
+    let policyLastSyncedSig = '';
+    let layersLastSig = '';
+    let feedsLastSig = '';
+    let playlistDragId = null;
+    let audioCtx = null;
+
+    // -----------------------------------------------------------------------
+    // Utilities
+    // -----------------------------------------------------------------------
+    const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
+
+    function showToast(msg, isErr = false) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.className = `fixed bottom-5 right-5 z-50 px-4 py-3 rounded-md text-sm font-medium shadow-2xl max-w-md border ${
+        isErr ? 'bg-red-950 border-red-600 text-red-100' : 'bg-[#1B2130] border-white/15 text-white'
+      }`;
+      clearTimeout(window.__toastTimer);
+      window.__toastTimer = setTimeout(() => el.classList.add('hidden'), 3600);
+    }
+
+    async function apiCall(url, method = 'GET', body = null) {
+      const opts = { method, headers: { 'Content-Type': 'application/json' } };
+      if (body !== null) opts.body = JSON.stringify(body);
+      const res = await fetch(url, opts);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    }
+
+    function fmtSec(sec) {
+      const s = Math.max(0, Math.floor(sec || 0));
+      const h = Math.floor(s / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      const r = s % 60;
+      if (h > 0) return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+      return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+    }
+
+    function fmtSMPTE(sec, fps = 25) {
+      const total = Math.max(0, Number(sec || 0));
+      const whole = Math.floor(total);
+      const f = Math.min(fps - 1, Math.floor((total - whole) * fps));
+      const h = Math.floor(whole / 3600);
+      const m = Math.floor((whole % 3600) / 60);
+      const s = whole % 60;
+      return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}:${String(f).padStart(2, '0')}`;
+    }
+
+    function mediaTypeLabel(mt) {
+      const map = {
+        film: 'Sinema', series: 'Dizi', documentary: 'Belgesel', news: 'Haber',
+        filler: 'Dolgu', bumper: 'Jenerik', ad: 'Reklam', psa: 'Kamu Spotu',
+        live: 'Canlı', program: 'Program', emergency: 'Acil',
+      };
+      return map[mt] || mt || 'Program';
+    }
+
+    function timelineColor(mt) {
+      const map = {
+        film: '#3B82F6', series: '#6366F1', documentary: '#0EA5E9', news: '#EF4444',
+        ad: '#F59E0B', psa: '#10B981', bumper: '#8B5CF6', filler: '#475569', live: '#DC2626',
+      };
+      return map[mt] || '#64748B';
+    }
+
+    function openModal(id) { document.getElementById(id)?.classList.remove('hidden'); }
+    function closeModal(id) { document.getElementById(id)?.classList.add('hidden'); }
+
+    // -----------------------------------------------------------------------
+    // Navigation
+    // -----------------------------------------------------------------------
+    function switchSection(sec) {
+      activeSection = sec;
+      ['playout', 'library', 'graphics', 'outputs', 'reports'].forEach((s) => {
+        document.getElementById(`sec-${s}`)?.classList.toggle('hidden', s !== sec);
+      });
+      document.querySelectorAll('[data-nav]').forEach((el) => {
+        if (el.classList.contains('nav-link')) {
+          el.classList.toggle('active', el.dataset.nav === sec);
+        } else {
+          el.classList.toggle('text-white', el.dataset.nav === sec);
+          el.classList.toggle('text-slate-300', el.dataset.nav !== sec);
+        }
+      });
+      document.getElementById('mobile-nav')?.classList.add('hidden');
+      if (sec === 'library') { loadLibrary(); loadAIStatus(); }
+      if (sec === 'graphics') { loadPSA(); loadRTUKSummary(); loadPresets(); }
+      if (sec === 'outputs') { loadSCTE(); }
+      if (sec === 'reports') { loadDiagnostics(); }
+    }
+
+    function switchGSub(sub) {
+      ['branding', 'lowerthird', 'ticker', 'rtuk'].forEach((k) => {
+        document.getElementById(`gsub-${k}`)?.classList.toggle('hidden', k !== sub);
+      });
+      document.querySelectorAll('[data-gsub]').forEach((b) => {
+        b.classList.toggle('active', b.dataset.gsub === sub);
+      });
+      if (sub === 'rtuk') { loadPSA(); loadRTUKSummary(); }
+      if (sub === 'lowerthird') loadPresets();
+    }
+
+    // -----------------------------------------------------------------------
+    // HLS & Real Web Audio VU Meter
+    // -----------------------------------------------------------------------
+    function initAudioMeter() {
+      if (audioCtx) return;
+      try {
+        const video = document.getElementById('hls-video');
+        const AC = window.AudioContext || window.webkitAudioContext;
+        audioCtx = new AC();
+        const src = audioCtx.createMediaElementSource(video);
+        const analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 256;
+        src.connect(analyser);
+        analyser.connect(audioCtx.destination);
+        const buf = new Uint8Array(analyser.frequencyBinCount);
+        const loop = () => {
+          analyser.getByteTimeDomainData(buf);
+          let sum = 0;
+          for (let i = 0; i < buf.length; i++) {
+            const v = (buf[i] - 128) / 128;
+            sum += v * v;
+          }
+          const rms = Math.sqrt(sum / buf.length);
+          const db = rms > 0.0001 ? 20 * Math.log10(rms) : -60;
+          const pct = Math.max(0, Math.min(100, ((db + 60) / 60) * 100));
+          const bar = document.getElementById('vu-bar');
+          if (bar) {
+            bar.style.width = `${pct.toFixed(1)}%`;
+            bar.className = `block h-full transition-[width] duration-75 ${db > -3 ? 'bg-red-500' : db > -12 ? 'bg-amber-500' : 'bg-emerald-500'}`;
+          }
+          requestAnimationFrame(loop);
+        };
+        loop();
+      } catch {}
+    }
+
+    function initHLS() {
+      const video = document.getElementById('hls-video');
+      const fallback = document.getElementById('hls-fallback');
+      const htmlOverlay = document.getElementById('hls-html-overlay');
+      const src = '/hls/live.m3u8';
+
+      video.addEventListener('playing', () => {
+        fallback.classList.add('hidden');
+        htmlOverlay.classList.add('hidden');
+        initAudioMeter();
+      });
+      video.addEventListener('canplay', () => {
+        if (!video.paused) {
+          fallback.classList.add('hidden');
+          htmlOverlay.classList.add('hidden');
+        }
+      });
+      video.addEventListener('error', () => {
+        fallback.classList.remove('hidden');
+        htmlOverlay.classList.remove('hidden');
+      });
+
+      if (window.Hls && Hls.isSupported()) {
+        hlsInstance = new Hls({
+          liveDurationInfinity: true,
+          lowLatencyMode: false,
+          liveSyncDurationCount: 3,
+          liveMaxLatencyDurationCount: 6,
+          maxBufferLength: 6,
+          maxMaxBufferLength: 12,
+          manifestLoadingTimeOut: 6000,
+          manifestLoadingMaxRetry: 12,
+          manifestLoadingRetryDelay: 350,
+        });
+        hlsInstance.loadSource(src);
+        hlsInstance.attachMedia(video);
+        hlsInstance.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}));
+        hlsInstance.on(Hls.Events.ERROR, (_, data) => {
+          if (data.fatal && !hlsWarmupActive) {
+            setTimeout(() => { if (hlsInstance && !hlsWarmupActive) hlsInstance.loadSource(src); }, 350);
+          }
+        });
+      } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+        video.src = src;
+      }
+    }
+
+    function nudgeHLS(force) {
+      if (hlsWarmupActive && !force) return;
+      const now = Date.now();
+      if (!force && now - lastHLSNudgeAt < 4500) return;
+      lastHLSNudgeAt = now;
+      if (hlsInstance) {
+        try { hlsInstance.loadSource('/hls/live.m3u8?v=' + now); } catch {}
+      }
+    }
+
+    async function waitForHLSManifestAndPlay() {
+      const token = ++hlsWarmupToken;
+      hlsWarmupActive = true;
+      const video = document.getElementById('hls-video');
+      try {
+        for (let attempt = 0; attempt < 30; attempt++) {
+          if (token !== hlsWarmupToken) return;
+          try {
+            const res = await fetch('/hls/live.m3u8', { method: 'HEAD', cache: 'no-store' });
+            if (res.ok) {
+              const bustUrl = '/hls/live.m3u8?v=' + Date.now();
+              lastHLSNudgeAt = Date.now();
+              if (hlsInstance) hlsInstance.loadSource(bustUrl);
+              else video.src = bustUrl;
+              video.play().catch(() => {});
+              return;
+            }
+          } catch {}
+          await new Promise((r) => setTimeout(r, 180));
+        }
+      } finally {
+        if (token === hlsWarmupToken) hlsWarmupActive = false;
+      }
+    }
+
+    function toggleMuted() {
+      const v = document.getElementById('hls-video');
+      v.muted = !v.muted;
+      if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+      document.getElementById('btn-mute').textContent = v.muted ? 'Sesi Aç' : 'Sesi Kapat';
+    }
+
+    function toggleSafeGuides() {
+      const el = document.getElementById('monitor-safe-guides');
+      const hidden = el.classList.toggle('hidden');
+      document.getElementById('btn-safe-toggle').textContent = hidden ? 'Güvenli Alan' : 'Güvenli Alan: Açık';
+    }
+
+    // -----------------------------------------------------------------------
+    // Transport & Policy
+    // -----------------------------------------------------------------------
+    async function sendTransport(action) {
+      try {
+        await apiCall(`/api/transport/${action}`, 'POST', {});
+        if (['play', 'resume', 'next', 'prev'].includes(action)) waitForHLSManifestAndPlay();
+      } catch (err) { showToast(err.message, true); }
+    }
+
+    async function updatePolicyFromUI() {
+      try {
+        const base = latestState?.policy || {};
+        await apiCall('/api/policy', 'PUT', {
+          ...base,
+          playlist_loop_enabled: document.getElementById('pol-loop').checked,
+          end_of_list_mode: document.getElementById('pol-endoflist').value || 'filler',
+          show_weather_on_filler: document.getElementById('pol-weather-filler').checked,
+          interrupt_long_programs_for_psa: document.getElementById('pol-psa-interrupt').checked,
+        });
+        showToast('Otomasyon kuralları güncellendi.');
+      } catch (err) { showToast(err.message, true); }
+    }
+
+    // -----------------------------------------------------------------------
+    // Playlist Rendering (Timeline + Conflict Detection + Drag-and-Drop)
+    // -----------------------------------------------------------------------
+    function renderPlaylist(s) {
+      const list = s.playlist || [];
+      const totalSec = list.reduce((acc, it) => acc + (Number(it.duration_sec) || 0), 0);
+      document.getElementById('kpi-playlist').textContent = String(list.length);
+      document.getElementById('kpi-total-dur').textContent = fmtSec(totalSec);
+      document.getElementById('timeline-meta').textContent = `${list.length} öğe · ${fmtSec(totalSec)}`;
+
+      // Visual timeline bar
+      const bar = document.getElementById('timeline-bar');
+      if (totalSec > 0) {
+        bar.innerHTML = list.map((it) => {
+          const pct = Math.max(1.5, ((Number(it.duration_sec) || 1) / totalSec) * 100);
+          return `<div title="${esc(it.title)} (${fmtSec(it.duration_sec)})" style="width:${pct}%;background:${timelineColor(it.media_type)}" class="h-full shrink-0"></div>`;
+        }).join('');
+      } else {
+        bar.innerHTML = '<div class="w-full h-full bg-[#181D2A]"></div>';
+      }
+
+      // Compute projected wall-clock start times & hard-time conflicts
+      let cursor = Date.now() - Math.max(0, (s.elapsed_sec || 0)) * 1000;
+      const conflicts = [];
+      let prevEnd = cursor;
+      const rows = list.map((it, idx) => {
+        const durMs = (Number(it.duration_sec) || 0) * 1000;
+        let startMs = idx === 0 ? cursor : prevEnd;
+        if (it.scheduled_at && it.schedule_mode !== 'sequential') {
+          const targetMs = new Date(it.scheduled_at).getTime();
+          if (idx > 0 && it.schedule_mode === 'hard_time' && targetMs < prevEnd - 5000) {
+            conflicts.push(`"${it.title}" (${new Date(targetMs).toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' })}) önceki yayınla çakışıyor.`);
+          }
+          startMs = targetMs;
+        }
+        prevEnd = startMs + durMs;
+        const startLabel = new Date(startMs).toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' });
+        const active = idx === s.current_index;
+        const canBreak = (it.duration_sec || 0) >= 60 && !['psa', 'ad', 'bumper', 'filler'].includes(it.media_type);
+        const notes = [
+          it.split_part_label ? esc(it.split_part_label) : '',
+          it.health_status === 'corrupt' ? '<span class="text-red-400">ARIZALI</span>' : '',
+          it.schedule_mode === 'hard_time' ? '<span class="text-amber-400">Hard</span>' : '',
+        ].filter(Boolean).join(' · ');
+
+        return `
+          <tr draggable="true" data-drag-id="${esc(it.id)}" class="${active ? 'bg-amber-500/10' : 'hover:bg-white/[0.02]'} cursor-grab">
+            <td class="py-2.5 pr-2 mono text-xs ${active ? 'text-amber-400 font-bold' : 'text-slate-400'}">${idx + 1}</td>
+            <td class="py-2.5 pr-3 mono text-xs text-slate-300 whitespace-nowrap">${startLabel}</td>
+            <td class="py-2.5 pr-3 min-w-[160px]">
+              <div class="font-semibold text-white text-xs sm:text-sm">${esc(it.title)}${notes ? ` <span class="text-xs font-normal text-slate-400">· ${notes}</span>` : ''}</div>
+              <div class="text-[11px] mono text-slate-400 truncate max-w-[230px]">${esc(it.source)}</div>
+            </td>
+            <td class="py-2.5 pr-3 text-xs text-slate-300 whitespace-nowrap">${esc(mediaTypeLabel(it.media_type))}</td>
+            <td class="py-2.5 pr-3 text-right mono text-xs text-slate-300 whitespace-nowrap">${fmtSec(it.duration_sec)}</td>
+            <td class="py-2.5 text-right whitespace-nowrap text-xs">
+              ${canBreak ? `<button type="button" data-pl-action="break" data-id="${esc(it.id)}" class="text-slate-300 hover:text-amber-300 mr-2">Spot</button>` : ''}
+              <button type="button" data-pl-action="play" data-id="${esc(it.id)}" class="font-semibold text-amber-400 hover:text-amber-300 mr-2">Oynat</button>
+              <button type="button" data-pl-action="edit" data-id="${esc(it.id)}" class="text-slate-300 hover:text-white mr-2">Düzenle</button>
+              <button type="button" data-pl-action="dup" data-id="${esc(it.id)}" class="text-slate-400 hover:text-white mr-2">Kopya</button>
+              <button type="button" data-pl-action="del" data-id="${esc(it.id)}" class="text-slate-400 hover:text-red-400">Sil</button>
+            </td>
+          </tr>`;
+      }).join('');
+
+      document.getElementById('playlist-body').innerHTML = rows ||
+        '<tr><td colspan="6" class="py-8 text-center text-xs text-slate-400">Yayın akışı boş. Aşağıdaki formdan kaynak ekleyin, şablon yükleyin veya "Test Videosu Üret" düğmesiyle hemen deneyin.</td></tr>';
+
+      const cBox = document.getElementById('conflict-alert');
+      if (conflicts.length > 0) {
+        cBox.textContent = `Zamanlama Uyarısı: ${conflicts.join(' ')}`;
+        cBox.classList.remove('hidden');
+      } else {
+        cBox.classList.add('hidden');
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Studio Settings, Branding, Captions & RTÜK Smart Symbols
+    // -----------------------------------------------------------------------
+    async function loadStudioSettings() {
+      try {
+        studioSettings = await apiCall('/api/studio/settings');
+        syncStudioForm();
+      } catch {}
+    }
+
+    function syncStudioForm() {
+      if (!studioSettings) return;
+      document.getElementById('st-brand-title').value = studioSettings.brand_title || 'BIO TV';
+      document.getElementById('st-brand-sub').value = studioSettings.brand_subtitle || '';
+      document.getElementById('st-theme').value = studioSettings.overlay_theme || 'broadcast_dark';
+      document.getElementById('st-accent').value = studioSettings.accent_color || '#F59E0B';
+      document.getElementById('st-tz').value = studioSettings.clock_timezone || 'Europe/Istanbul';
+      document.getElementById('st-clock-fmt').value = studioSettings.clock_format || '24h';
+      document.getElementById('st-clock-date').checked = !!studioSettings.show_date_in_clock;
+      document.getElementById('logo-x').value = studioSettings.logo_x ?? 56;
+      document.getElementById('logo-y').value = studioSettings.logo_y ?? 44;
+
+      const prev = document.getElementById('st-logo-preview');
+      const hint = document.getElementById('st-logo-hint');
+      if (studioSettings.custom_logo_url) {
+        prev.src = studioSettings.custom_logo_url;
+        prev.classList.remove('hidden');
+        hint.textContent = 'Özel logo aktif.';
+      } else {
+        prev.classList.add('hidden');
+        hint.textContent = 'Özel logo yüklenmedi; metin logosu kullanılıyor.';
+      }
+
+      const rs = studioSettings.rtuk_symbols || {};
+      document.getElementById('rtuk-sym-mode').value = rs.mode || 'auto';
+      document.getElementById('rtuk-age').value = rs.age_rating || 'genel';
+      document.getElementById('rtuk-sym-pos').value = rs.position || 'top-right';
+      document.getElementById('rtuk-violence').checked = !!rs.violence;
+      document.getElementById('rtuk-sexuality').checked = !!rs.sexuality;
+      document.getElementById('rtuk-negative').checked = !!rs.negative;
+      document.getElementById('rtuk-prio-mode').value = rs.priority_badge_mode || 'auto';
+      document.getElementById('rtuk-prio-label').value = rs.priority_badge_label || 'ÖNCELİKLİ YAYIN';
+      document.getElementById('rtuk-prio-pos').value = rs.priority_badge_position || 'top-left';
+
+      const cap = studioSettings.captions || {};
+      document.getElementById('cap-enabled').checked = !!cap.enabled;
+      document.getElementById('cap-text').value = cap.text || '';
+      document.getElementById('cap-pos').value = cap.position || 'bottom';
+      document.getElementById('cap-size').value = cap.font_size || 28;
+    }
+
+    // -----------------------------------------------------------------------
+    // Render State (WebSocket tick handler with smart dirty guards)
+    // -----------------------------------------------------------------------
+    function renderState(s) {
+      latestState = s;
+      const fps = s.video_profile?.fps || 25;
+
+      document.getElementById('channel-label').textContent = s.channel_name || 'BIO TV HD';
+      document.getElementById('profile-label').textContent = s.video_profile ? `${s.video_profile.resolution} · ${fps}fps` : '1920x1080';
+
+      const stEl = document.getElementById('state-text');
+      stEl.textContent = s.state;
+      stEl.className = 'font-bold ' + (
+        s.state === 'PLAYING' ? 'text-emerald-400' :
+        s.state === 'FAILOVER' || s.state === 'EMERGENCY' ? 'text-red-400' :
+        s.state === 'PAUSED' ? 'text-amber-400' : 'text-slate-300'
+      );
+
+      const cur = s.current_item;
+      document.getElementById('cur-title').textContent = cur ? cur.title : 'Oynatma listesi boş';
+      document.getElementById('cur-category').textContent = cur ? cur.category : '-';
+      document.getElementById('cur-type').textContent = cur ? mediaTypeLabel(cur.media_type) : '-';
+      const logoStr = s.overlays?.effective_logo_show ? 'Logo Açık' : 'Logo Gizli';
+      const tickerStr = s.overlays?.effective_ticker_show ? 'Kayan Yazı Açık' : 'Kayan Yazı Gizli';
+      document.getElementById('cur-overlay-summary').textContent = `${logoStr} · ${tickerStr}`;
+      document.getElementById('ov-effective-status').textContent = `${logoStr} · ${tickerStr} · Hava Durumu ${s.overlays?.effective_weather_show ? 'Açık' : 'Kapalı'}`;
+
+      document.getElementById('fallback-title').textContent = cur ? cur.title : 'Hazır';
+      document.getElementById('fallback-source').textContent =
+        s.state === 'PLAYING' ? 'Canlı yayın sinyali hazırlanıyor...' :
+        s.state === 'FAILOVER' ? 'Yedek yayın (Failover) devrede.' :
+        s.state === 'EMERGENCY' ? 'Acil durum yayını yürütülüyor.' :
+        s.state === 'PAUSED' ? 'Yayın duraklatıldı.' : 'Oynatıcı durduruldu.';
+
+      const video = document.getElementById('hls-video');
+      const fallback = document.getElementById('hls-fallback');
+      const htmlOverlay = document.getElementById('hls-html-overlay');
+      const activeStream = ['PLAYING', 'FAILOVER', 'EMERGENCY'].includes(s.state);
+      if (!activeStream) {
+        fallback.classList.remove('hidden');
+        htmlOverlay.classList.remove('hidden');
+      } else if (s.media_health?.running) {
+        if (!video.paused && video.readyState >= 2) {
+          fallback.classList.add('hidden');
+          htmlOverlay.classList.add('hidden');
+        } else if (video.readyState === 0 || video.error) {
+          nudgeHLS(false);
+        }
+      }
+
+      document.getElementById('cur-elapsed').textContent = fmtSec(s.elapsed_sec);
+      document.getElementById('cur-remaining').textContent = fmtSMPTE(s.remaining_sec, fps);
+      document.getElementById('next-item-label').textContent = s.next_item ? `Sıradaki: ${s.next_item.title}` : 'Sıradaki: -';
+      const pct = cur && cur.duration_sec > 0 ? Math.min(100, (s.elapsed_sec / cur.duration_sec) * 100) : 0;
+      document.getElementById('progress-bar').style.width = `${pct.toFixed(1)}%`;
+
+      const fAlert = document.getElementById('failover-alert');
+      if (s.failover_active) {
+        fAlert.textContent = `FAILOVER AKTİF: ${s.failover_reason || 'Kaynak hatası.'}`;
+        fAlert.classList.remove('hidden');
+      } else {
+        fAlert.classList.add('hidden');
+      }
+
+      // Smart guard: only update policy inputs when server value actually changes
+      if (s.policy) {
+        const sig = JSON.stringify([s.policy.playlist_loop_enabled, s.policy.end_of_list_mode, s.policy.show_weather_on_filler, s.policy.interrupt_long_programs_for_psa]);
+        if (sig !== policyLastSyncedSig) {
+          policyLastSyncedSig = sig;
+          document.getElementById('pol-loop').checked = !!s.policy.playlist_loop_enabled;
+          document.getElementById('pol-endoflist').value = s.policy.end_of_list_mode || 'filler';
+          document.getElementById('pol-weather-filler').checked = !!s.policy.show_weather_on_filler;
+          document.getElementById('pol-psa-interrupt').checked = !!s.policy.interrupt_long_programs_for_psa;
+        }
+      }
+
+      document.getElementById('kpi-outputs').textContent = String((s.outputs || []).filter((o) => o.enabled).length);
+      document.getElementById('kpi-weather').textContent = s.weather ? `${Math.round(s.weather.temp_c)}°C` : '--°C';
+
+      renderPlaylist(s);
+
+      // Capabilities
+      const caps = s.media_health?.capabilities || {};
+      document.getElementById('caps-banner').innerHTML = `
+        <span>FFmpeg: <strong class="${caps.ffmpeg_available ? 'text-emerald-400' : 'text-red-400'}">${caps.ffmpeg_available ? 'Hazır' : 'Yok'}</strong></span>
+        <span>Multi-Output Tee: <strong class="${caps.has_tee_muxer ? 'text-emerald-400' : 'text-amber-400'}">${caps.has_tee_muxer ? 'Aktif' : 'Yok'}</strong></span>
+        <span>NDI SDK: <strong class="${caps.has_ndi ? 'text-emerald-400' : 'text-amber-400'}">${caps.has_ndi ? 'Kurulu' : 'Bridge'}</strong></span>
+        <span>YouTube (yt-dlp): <strong class="${caps.has_yt_dlp ? 'text-emerald-400' : 'text-amber-400'}">${caps.has_yt_dlp ? 'Kurulu' : 'Yok'}</strong></span>`;
+
+      if (!profileSyncedOnce && s.video_profile) {
+        profileSyncedOnce = true;
+        document.getElementById('prof-res').value = s.video_profile.resolution || '1920x1080';
+        const sel = document.getElementById('prof-res-preset');
+        sel.value = [...sel.options].some((o) => o.value === s.video_profile.resolution) ? s.video_profile.resolution : 'custom';
+        document.getElementById('prof-fps').value = String(s.video_profile.fps || 25);
+        document.getElementById('prof-vbit').value = s.video_profile.video_bitrate || '4500k';
+        document.getElementById('prof-abit').value = s.video_profile.audio_bitrate || '192k';
+        document.getElementById('prof-aspect').value = s.video_profile.aspect_mode || 'fit';
+      }
+
+      if (!outputsSyncedOnce && s.outputs) {
+        outputsSyncedOnce = true;
+        outputsDraft = JSON.parse(JSON.stringify(s.outputs));
+        renderOutputsList();
+      }
+
+      // Smart guard: only re-render layer list when layer visibility/order changed
+      const layers = [...(s.overlays?.layers || [])].sort((a, b) => b.z_index - a.z_index);
+      const lSig = JSON.stringify(layers);
+      if (lSig !== layersLastSig) {
+        layersLastSig = lSig;
+        document.getElementById('layers-list').innerHTML = layers.map((l) => `
+          <div class="py-2.5 flex items-center justify-between gap-3">
+            <label class="flex items-center gap-2.5 text-sm text-white cursor-pointer">
+              <input type="checkbox" data-layer-toggle="${esc(l.id)}" ${l.visible ? 'checked' : ''} />
+              <span>${esc(l.name)}</span>
+              <span class="text-xs mono text-slate-400">Z:${l.z_index}</span>
+            </label>
+            <div class="flex items-center gap-1">
+              <button type="button" data-layer-move="${esc(l.id)}" data-dir="1" class="btn btn-neutral btn-sm">Yukarı</button>
+              <button type="button" data-layer-move="${esc(l.id)}" data-dir="-1" class="btn btn-neutral btn-sm">Aşağı</button>
+            </div>
+          </div>`).join('');
+      }
+
+      if (!overlaySyncedOnce && s.overlays) {
+        overlaySyncedOnce = true;
+        const gs = s.overlays.global_scale || 1.0;
+        document.getElementById('ov-global-scale').value = gs;
+        document.getElementById('ov-global-scale-label').textContent = gs.toFixed(2) + 'x';
+        document.getElementById('logo-enabled').checked = !!s.overlays.logo.enabled;
+        document.getElementById('logo-path').value = s.overlays.logo.path || '';
+        document.getElementById('logo-pos').value = s.overlays.logo.position || 'top-right';
+        document.getElementById('logo-scale').value = s.overlays.logo.scale || 0.10;
+        document.getElementById('logo-opacity').value = s.overlays.logo.opacity || 0.92;
+        document.getElementById('logo-hidden-cats').value = (s.overlays.logo.hidden_categories || []).join(', ');
+        document.getElementById('ticker-visible').checked = !!s.overlays.ticker.visible;
+        document.getElementById('ticker-mode').value = s.overlays.ticker.mode || 'news_weather_loop';
+        document.getElementById('ticker-items').value = (s.overlays.ticker.items || []).join('\n');
+        document.getElementById('ticker-speed').value = s.overlays.ticker.speed || 75;
+        document.getElementById('ticker-pos').value = s.overlays.ticker.position || 'bottom';
+        feedsDraft = JSON.parse(JSON.stringify(s.overlays.ticker.feeds || []));
+      }
+      if (s.overlays?.ticker) {
+        const fSig = JSON.stringify([feedsDraft, s.overlays.ticker.last_news_sync, (s.overlays.ticker.news_items || []).length]);
+        if (fSig !== feedsLastSig) {
+          feedsLastSig = fSig;
+          renderNewsFeedsList(s.overlays.ticker.news_items, s.overlays.ticker.last_news_sync);
+        }
+      }
+
+      // Weather grid
+      document.getElementById('weather-grid').innerHTML = (s.weather_cities || []).map((w) => `
+        <div class="py-3 px-1 divider-b flex items-center justify-between gap-4">
+          <div>
+            <div class="text-sm font-semibold text-white">${esc(w.city)}${w.district ? ' / ' + esc(w.district) : ''}</div>
+            <div class="text-xs text-slate-400 mt-0.5">${esc(w.condition)} · Nem %${w.humidity} · Rüzgar ${Math.round(w.wind_kmh)} km/s</div>
+          </div>
+          <div class="text-xl font-bold mono text-amber-400">${Math.round(w.temp_c)}°C</div>
+        </div>`).join('');
+
+      renderAsRun();
+
+      const mh = s.media_health || {};
+      document.getElementById('ff-meta').textContent = `PID: ${mh.running ? (mh.pid || 'DRY') : 'DURDU'} · Restart: ${mh.restart_count || 0} · Failover: ${mh.failover_count || 0}`;
+      const wb = document.getElementById('ff-warnings');
+      if (mh.warnings && mh.warnings.length) { wb.textContent = mh.warnings.join(' | '); wb.classList.remove('hidden'); }
+      else wb.classList.add('hidden');
+      document.getElementById('ff-command').textContent = mh.last_command || 'Komut bekleniyor';
+      document.getElementById('ff-stderr').textContent = (mh.recent_stderr || []).join('\n') || 'Hata veya uyarı yok.';
+    }
+
+    function renderAsRun() {
+      const q = (document.getElementById('asrun-search').value || '').trim().toLowerCase();
+      const flt = document.getElementById('asrun-filter').value;
+      const rows = (latestState?.recent_asrun || []).filter((r) => {
+        if (flt !== 'all' && r.status !== flt) return false;
+        if (q && !`${r.title} ${r.notes || ''} ${r.status}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      document.getElementById('asrun-body').innerHTML = rows.map((r) => `
+        <tr>
+          <td class="py-2 pr-3 text-slate-400">${new Date(r.actual_start).toLocaleTimeString('tr-TR')}</td>
+          <td class="py-2 pr-3 text-white">${esc(r.title)}</td>
+          <td class="py-2 pr-3 ${r.status === 'COMPLETED' ? 'text-emerald-400' : r.status === 'FAILOVER' ? 'text-red-400' : 'text-amber-400'}">${esc(r.status)}</td>
+          <td class="py-2 pr-3 text-right text-slate-300">${Number(r.actual_duration_sec || 0).toFixed(1)}s</td>
+          <td class="py-2 text-slate-400">${esc(r.notes || '-')}</td>
+        </tr>`).join('') || '<tr><td colspan="5" class="py-5 text-slate-500 text-center">Eşleşen As-Run kaydı yok.</td></tr>';
+    }
+
+    // -----------------------------------------------------------------------
+    // Library
+    // -----------------------------------------------------------------------
+    async function loadAIStatus() {
+      try {
+        const st = await apiCall('/api/ai/status');
+        document.getElementById('ai-status-text').textContent = st.configured
+          ? 'Yapay zeka sınıflandırma ve 24s akış planlama hazır.'
+          : 'Kural tabanlı 24s yayın planlayıcı aktif (AI anahtarı tanımlı değil).';
+      } catch {}
+    }
+
+    async function loadLibrary() {
+      try {
+        libraryCache = await apiCall('/api/library');
+        renderLibrary();
+        if (libraryCache.scan?.running) startLibraryScanPolling();
+      } catch {}
+    }
+
+    function startLibraryScanPolling() {
+      clearInterval(libraryScanTimer);
+      libraryScanTimer = setInterval(async () => {
+        try {
+          const scan = await apiCall('/api/library/scan/status');
+          libraryCache.scan = scan;
+          document.getElementById('lib-scan-status').textContent = scan.running
+            ? `Taranıyor: ${scan.scanned || 0}/${scan.total || 0}`
+            : `Tamamlandı: ${scan.added || 0} eklendi · ${scan.corrupt || 0} arızalı`;
+          if (!scan.running) {
+            clearInterval(libraryScanTimer);
+            loadLibrary();
+          }
+        } catch {}
+      }, 1200);
+    }
+
+    function renderLibrary() {
+      const c = libraryCache.counts || { total: 0, healthy: 0, corrupt: 0 };
+      document.getElementById('lib-counts-summary').textContent = `Toplam: ${c.total} · Sağlam: ${c.healthy} · Arızalı: ${c.corrupt}`;
+      document.getElementById('lib-folders-list').innerHTML = (libraryCache.folders || []).map((f) => `
+        <div class="py-2 flex items-center justify-between gap-2 text-xs">
+          <div class="min-w-0">
+            <span class="font-semibold text-white">${esc(f.name || f.path)}</span>
+            <span class="text-slate-400"> · ${esc(mediaTypeLabel(f.default_media_type))} · ${f.item_count || 0} öğe</span>
+            <div class="mono text-[11px] text-slate-400 truncate max-w-md">${esc(f.path)}</div>
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <button type="button" data-folder-scan="${esc(f.id)}" class="btn btn-neutral btn-sm">Tara</button>
+            <button type="button" data-folder-del="${esc(f.id)}" class="text-slate-400 hover:text-red-400">Sil</button>
+          </div>
+        </div>`).join('');
+      renderLibraryItems();
+    }
+
+    function renderLibraryItems() {
+      const cat = document.getElementById('lib-filter-cat').value;
+      const q = (document.getElementById('lib-search').value || '').trim().toLowerCase();
+      const types = ['film', 'series', 'documentary', 'news', 'filler', 'bumper', 'ad', 'live', 'program'];
+      const items = (libraryCache.items || []).filter((it) => {
+        if (cat === 'corrupt' && it.health !== 'corrupt') return false;
+        if (cat !== 'all' && cat !== 'corrupt' && it.media_type !== cat) return false;
+        if (q && !`${it.title} ${it.source} ${it.category}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      document.getElementById('library-body').innerHTML = items.map((it) => `
+        <tr>
+          <td class="py-2 pr-3">
+            <div class="font-semibold text-white">${esc(it.title)}</div>
+            <div class="mono text-[11px] text-slate-400 truncate max-w-xs">${esc(it.ffprobe_info || it.source)}</div>
+          </td>
+          <td class="py-2 pr-2">
+            <select data-lib-type="${esc(it.id)}" class="field py-1 px-1.5 text-[11px] w-28">
+              ${types.map((t) => `<option value="${t}" ${it.media_type === t ? 'selected' : ''}>${mediaTypeLabel(t)}</option>`).join('')}
+            </select>
+          </td>
+          <td class="py-2 pr-2 text-right mono text-slate-300">${fmtSec(it.duration_sec)}</td>
+          <td class="py-2 pr-2 ${it.health === 'corrupt' ? 'text-red-400' : 'text-emerald-400'} font-semibold">${it.health === 'corrupt' ? 'Arızalı' : 'Sağlam'}</td>
+          <td class="py-2 text-right whitespace-nowrap">
+            <button type="button" data-lib-loudness="${esc(it.source)}" class="text-slate-300 hover:text-white mr-2">LUFS</button>
+            <button type="button" data-lib-add="${esc(it.id)}" class="font-semibold text-amber-400 hover:text-amber-300 mr-2">Ekle</button>
+            <button type="button" data-lib-del="${esc(it.id)}" class="text-slate-400 hover:text-red-400">Sil</button>
+          </td>
+        </tr>`).join('') || '<tr><td colspan="5" class="py-8 text-center text-xs text-slate-400">Kütüphanede eşleşen medya yok.</td></tr>';
+    }
+
+    async function runLoudnessCheck(source) {
+      document.getElementById('loudness-body').innerHTML = '<div class="text-xs text-slate-400">FFmpeg EBU R128 ses analizi çalıştırılıyor...</div>';
+      openModal('modal-loudness');
+      try {
+        const r = await apiCall('/api/studio/tools/loudness', 'POST', { source });
+        document.getElementById('loudness-body').innerHTML = `
+          <div class="text-xs mono text-slate-400 truncate">${esc(r.source)}</div>
+          <div class="grid grid-cols-3 gap-3 py-3 divider-t divider-b">
+            <div><div class="text-xs text-slate-400">Entegre</div><div class="text-lg font-bold mono text-white">${r.integrated_lufs} LUFS</div></div>
+            <div><div class="text-xs text-slate-400">LRA</div><div class="text-lg font-bold mono text-white">${r.lra_lu} LU</div></div>
+            <div><div class="text-xs text-slate-400">True Peak</div><div class="text-lg font-bold mono text-white">${r.true_peak_db ?? '-'} dB</div></div>
+          </div>
+          <div class="text-sm font-semibold ${r.compliant ? 'text-emerald-400' : 'text-amber-400'}">${esc(r.verdict)}</div>`;
+      } catch (err) {
+        document.getElementById('loudness-body').innerHTML = `<div class="text-sm text-red-400">${esc(err.message)}</div>`;
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Outputs, SCTE-35, Presets, Templates, Feeds, RTÜK, Weather, Diagnostics
+    // -----------------------------------------------------------------------
+    function renderOutputsList() {
+      const note = document.getElementById('outputs-dirty-note');
+      note.textContent = outputsDirty ? 'Kaydedilmemiş değişiklikler var — "Çıkışları Uygula"ya basın.' : 'HLS, YouTube, Facebook, Twitch, NDI, SRT ve UDP eşzamanlı çalışır.';
+      note.className = outputsDirty ? 'text-xs text-amber-400 font-semibold' : 'text-xs text-slate-400';
+
+      document.getElementById('outputs-list').innerHTML = outputsDraft.map((o, idx) => `
+        <div class="py-3 grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+          <label class="sm:col-span-3 flex items-center gap-2 min-w-0 cursor-pointer">
+            <input type="checkbox" data-out-toggle="${idx}" ${o.enabled ? 'checked' : ''} />
+            <span class="min-w-0">
+              <span class="block text-xs font-semibold text-white truncate">${esc(o.name)}</span>
+              <span class="block text-[11px] mono text-slate-400">${esc((o.type || '').toUpperCase())}</span>
+            </span>
+          </label>
+          <input data-out-url="${idx}" class="sm:col-span-4 field mono text-xs" value="${esc(o.url || '')}" placeholder="Hedef URL" />
+          ${o.type === 'ndi'
+            ? `<input data-out-bridge="${idx}" class="sm:col-span-3 field mono text-xs" value="${esc(o.bridge_url || '')}" placeholder="Bridge URL" />`
+            : `<input data-out-key="${idx}" type="password" class="sm:col-span-3 field mono text-xs" value="${esc(o.stream_key || '')}" placeholder="Stream Key" ${['hls', 'srt', 'udp'].includes(o.type) ? 'disabled' : ''} />`}
+          <div class="sm:col-span-2 flex items-center justify-end gap-2">
+            ${o.type === 'hls' && o.enabled ? '<a href="/player" target="_blank" rel="noopener noreferrer" class="btn btn-neutral btn-sm">İzle</a>' : ''}
+            <button type="button" data-out-del="${idx}" class="text-xs text-slate-400 hover:text-red-400">Sil</button>
+          </div>
+        </div>`).join('');
+    }
+
+    function renderNewsFeedsList(newsItems, lastSync) {
+      document.getElementById('news-feeds-list').innerHTML = feedsDraft.map((f, idx) => `
+        <div class="py-2 px-1 divider-b flex items-center justify-between gap-2 text-xs">
+          <label class="flex items-center gap-2 min-w-0 cursor-pointer">
+            <input type="checkbox" data-feed-toggle="${idx}" ${f.enabled ? 'checked' : ''} />
+            <span class="font-semibold text-white truncate">${esc(f.name)}</span>
+          </label>
+          <button type="button" data-feed-del="${idx}" class="text-slate-400 hover:text-red-400">Sil</button>
+        </div>`).join('');
+      const count = (newsItems || []).length;
+      document.getElementById('news-sync-meta').textContent = lastSync
+        ? `${count} başlık · ${new Date(lastSync).toLocaleTimeString('tr-TR')}`
+        : `${count} başlık hazır`;
+      document.getElementById('news-preview-box').innerHTML = count > 0
+        ? newsItems.slice(0, 8).map((t) => `<div class="truncate">• ${esc(t)}</div>`).join('')
+        : '<span>Henüz haber başlığı çekilmedi.</span>';
+    }
+
+    async function loadPresets() {
+      try {
+        presetsCache = await apiCall('/api/studio/presets');
+        document.getElementById('presets-list').innerHTML = presetsCache.map((p) => `
+          <div class="py-2.5 flex items-center justify-between gap-3 text-xs">
+            <div class="min-w-0">
+              <div class="font-semibold text-white">${esc(p.name)} <span class="text-slate-400 font-normal">· ${p.duration_sec} sn</span></div>
+              <div class="text-slate-400 truncate">${esc(p.title)} — ${esc(p.subtitle)}</div>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <button type="button" data-preset-fire="${esc(p.id)}" class="btn btn-primary btn-sm">Yayınla</button>
+              <button type="button" data-preset-del="${esc(p.id)}" class="text-slate-400 hover:text-red-400">Sil</button>
+            </div>
+          </div>`).join('') || '<div class="py-4 text-xs text-slate-400">Kayıtlı şablon yok.</div>';
+      } catch {}
+    }
+
+    async function loadSCTE() {
+      try {
+        scteCache = await apiCall('/api/studio/scte');
+        document.getElementById('scte-list').innerHTML = scteCache.map((m) => `
+          <div class="py-2.5 flex items-center justify-between gap-3 text-xs">
+            <div>
+              <div class="font-semibold text-white">${esc(m.label)}</div>
+              <div class="mono text-slate-400">ID:${m.splice_id} · ${esc(m.event_type)} · ${m.duration_sec} sn · ${m.trigger_count || 0}x tetiklendi</div>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <button type="button" data-scte-fire="${esc(m.id)}" class="btn btn-primary btn-sm">Tetikle</button>
+              <button type="button" data-scte-del="${esc(m.id)}" class="text-slate-400 hover:text-red-400">Sil</button>
+            </div>
+          </div>`).join('') || '<div class="py-3 text-xs text-slate-400">Henüz SCTE-35 işaretçisi tanımlanmadı.</div>';
+      } catch {}
+    }
+
+    async function loadTemplates() {
+      try {
+        templatesCache = await apiCall('/api/studio/templates');
+        document.getElementById('templates-list').innerHTML = templatesCache.map((t) => `
+          <div class="py-2.5 flex items-center justify-between gap-2 text-xs">
+            <div>
+              <div class="font-semibold text-white">${esc(t.name)}</div>
+              <div class="mono text-slate-400">${t.item_count} öğe · ${fmtSec(t.total_sec)}</div>
+            </div>
+            <div class="flex items-center gap-2">
+              <button type="button" data-tpl-load="${esc(t.id)}" class="btn btn-primary btn-sm">Yükle</button>
+              <button type="button" data-tpl-del="${esc(t.id)}" class="text-slate-400 hover:text-red-400">Sil</button>
+            </div>
+          </div>`).join('') || '<div class="py-3 text-xs text-slate-400">Kayıtlı şablon bulunmuyor.</div>';
+      } catch {}
+    }
+
+    async function loadPSA() {
+      try {
+        psaCache = await apiCall('/api/psa');
+        document.getElementById('psa-list').innerHTML = psaCache.map((c) => {
+          const pct = c.monthly_quota_sec > 0 ? Math.min(100, Math.round((c.played_total_sec / c.monthly_quota_sec) * 100)) : 0;
+          const st = c.status || (c.active ? 'approved' : 'expired');
+          const stTxt = st === 'pending_review' ? '<span class="text-amber-400">Onay Bekliyor</span>'
+            : st === 'rejected' ? '<span class="text-red-400">Reddedildi</span>'
+            : c.active ? '<span class="text-emerald-400">Aktif</span>' : '<span class="text-slate-400">Pasif</span>';
+          return `
+            <div class="py-3.5 flex flex-col gap-2">
+              <div class="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <div class="text-xs text-slate-400">${c.law_no} Sayılı Kanun · ${esc(c.institution)} · ${c.duration_sec} sn · ${stTxt}</div>
+                  <div class="text-sm font-semibold text-white mt-0.5">${esc(c.title)}</div>
+                </div>
+                <div class="flex items-center gap-2">
+                  ${st === 'pending_review'
+                    ? `<button type="button" data-psa-approve="${esc(c.id)}" class="btn btn-primary btn-sm">Onayla</button><button type="button" data-psa-reject="${esc(c.id)}" class="btn btn-danger btn-sm">Reddet</button>`
+                    : `<button type="button" data-psa-queue="${esc(c.id)}" class="btn btn-neutral btn-sm">Sıraya</button><button type="button" data-psa-now="${esc(c.id)}" class="btn btn-primary btn-sm">Şimdi</button>`}
+                </div>
+              </div>
+              <div class="flex items-center gap-3 text-xs mono text-slate-400">
+                <div class="flex-1 h-1.5 bg-[#0B0E14] rounded overflow-hidden"><div class="h-full bg-amber-500" style="width:${pct}%"></div></div>
+                <span>${c.played_total_sec} / ${c.monthly_quota_sec} sn (%${pct})</span>
+              </div>
+            </div>`;
+        }).join('') || '<div class="py-5 text-xs text-slate-400">Kayıtlı kamu spotu bulunmuyor.</div>';
+      } catch {}
+    }
+
+    async function loadRTUKSummary() {
+      try {
+        const s = await apiCall('/api/studio/rtuk/summary');
+        document.getElementById('rtuk-sum-active').textContent = String(s.active_campaigns || 0);
+        document.getElementById('rtuk-sum-pending').textContent = String(s.pending_review || 0);
+        document.getElementById('rtuk-sum-4207').textContent = `${Math.round((s.law_4207_played_sec || 0) / 60)} / 90 dk`;
+        document.getElementById('rtuk-sum-prime').textContent = `${s.prime_played_sec || 0} sn`;
+      } catch {}
+    }
+
+    function renderRTUKCatalog() {
+      const q = (document.getElementById('rtuk-catalog-search').value || '').trim().toLowerCase();
+      const filtered = rtukCatalogCache.map((it, idx) => ({ it, idx })).filter(({ it }) =>
+        !q || `${it.law_no} ${it.institution} ${it.title}`.toLowerCase().includes(q)
+      );
+      document.getElementById('rtuk-catalog-list').innerHTML = filtered.map(({ it, idx }) => `
+        <div class="py-2 flex items-center justify-between gap-2 text-xs">
+          <div class="min-w-0">
+            <div class="text-slate-400">${it.law_no} S. Kanun · ${esc(it.institution)}</div>
+            <div class="font-medium text-white truncate">${esc(it.title)}</div>
+          </div>
+          ${it.imported ? '<span class="text-emerald-400 font-semibold shrink-0">İndirildi</span>'
+            : `<button type="button" data-cat-import="${idx}" class="btn btn-neutral btn-sm">İndir</button>`}
+        </div>`).join('') || '<div class="py-3 text-xs text-slate-400">Eşleşen kayıt yok.</div>';
+    }
+
+    async function loadDiagnostics() {
+      try {
+        const d = await apiCall('/api/studio/diagnostics');
+        document.getElementById('diag-grid').innerHTML = `
+          <div><div class="text-slate-400">Go Yayın Motoru</div><div class="font-bold mono mt-0.5 ${d.go_engine_healthy ? 'text-emerald-400' : 'text-red-400'}">${d.go_engine_healthy ? 'Çalışıyor' : 'Kapalı'}</div></div>
+          <div><div class="text-slate-400">FFmpeg</div><div class="font-bold mono mt-0.5 text-white truncate">${esc((d.ffmpeg_version || 'Yok').split(' ')[2] || 'Hazır')}</div></div>
+          <div><div class="text-slate-400">HLS Disk</div><div class="font-bold mono mt-0.5 text-white">${d.hls_files} dosya · ${d.hls_size_mb} MB</div></div>
+          <div><div class="text-slate-400">Gateway Çalışma</div><div class="font-bold mono mt-0.5 text-white">${fmtSec(d.uptime_sec)}</div></div>`;
+      } catch {}
+    }
+
+    async function loadTurkeyCatalog() {
+      try {
+        turkeyCatalog = await apiCall('/api/weather/catalog');
+        const sel = document.getElementById('w-sel-city');
+        sel.innerHTML = turkeyCatalog.map((p) => `<option value="${esc(p.city)}">${esc(p.city)}</option>`).join('') + '<option value="__custom__">Diğer</option>';
+        if (turkeyCatalog.some((p) => p.city === 'Bursa')) sel.value = 'Bursa';
+        onWeatherCitySelect();
+      } catch {}
+    }
+
+    function onWeatherCitySelect() {
+      const cityVal = document.getElementById('w-sel-city').value;
+      const customCity = document.getElementById('w-in-city');
+      const distSel = document.getElementById('w-sel-dist');
+      const customDist = document.getElementById('w-custom-dist-wrap');
+      if (cityVal === '__custom__') {
+        customCity.classList.remove('hidden'); distSel.classList.add('hidden'); customDist.classList.remove('hidden');
+        return;
+      }
+      customCity.classList.add('hidden'); distSel.classList.remove('hidden');
+      const prov = turkeyCatalog.find((p) => p.city === cityVal);
+      if (!prov) return;
+      distSel.innerHTML = (prov.districts || []).map((d) => `<option value="${esc(d.name)}">${esc(d.name)}</option>`).join('') + '<option value="__custom_dist__">Diğer İlçe</option>';
+      onWeatherDistrictSelect();
+    }
+
+    function onWeatherDistrictSelect() {
+      const cityVal = document.getElementById('w-sel-city').value;
+      const distVal = document.getElementById('w-sel-dist').value;
+      const customDist = document.getElementById('w-custom-dist-wrap');
+      if (distVal === '__custom_dist__') { customDist.classList.remove('hidden'); return; }
+      customDist.classList.add('hidden');
+      const prov = turkeyCatalog.find((p) => p.city === cityVal);
+      const d = (prov?.districts || []).find((x) => x.name === distVal);
+      if (!prov) return;
+      document.getElementById('w-in-lat').value = Number(d ? d.latitude : prov.latitude).toFixed(4);
+      document.getElementById('w-in-lon').value = Number(d ? d.longitude : prov.longitude).toFixed(4);
+    }
+
+    // -----------------------------------------------------------------------
+    // Event Delegation & Handlers
+    // -----------------------------------------------------------------------
+    document.addEventListener('click', async (ev) => {
+      const t = ev.target;
+      if (t.dataset.nav) return switchSection(t.dataset.nav);
+      if (t.dataset.gsub) return switchGSub(t.dataset.gsub);
+      if (t.dataset.close) return closeModal(t.dataset.close);
+      if (t.dataset.transport) return sendTransport(t.dataset.transport);
+
+      if (t.dataset.plAction) {
+        const id = t.dataset.id;
+        const act = t.dataset.plAction;
+        try {
+          if (act === 'play') { await apiCall(`/api/playlist/jump/${encodeURIComponent(id)}`, 'POST', {}); waitForHLSManifestAndPlay(); }
+          else if (act === 'del') { await apiCall(`/api/playlist/${encodeURIComponent(id)}`, 'DELETE'); }
+          else if (act === 'dup') { await apiCall(`/api/playlist/${encodeURIComponent(id)}/duplicate`, 'POST', {}); showToast('Öğe kopyalandı.'); }
+          else if (act === 'break') { await apiCall(`/api/playlist/split-psa-break/${encodeURIComponent(id)}`, 'POST', {}); showToast('Kamu spotu arası eklendi.'); }
+          else if (act === 'edit') {
+            const it = (latestState?.playlist || []).find((x) => x.id === id);
+            if (!it) return;
+            document.getElementById('edit-id').value = it.id;
+            document.getElementById('edit-title').value = it.title;
+            document.getElementById('edit-source').value = it.source;
+            document.getElementById('edit-type').value = it.media_type;
+            document.getElementById('edit-dur').value = it.duration_sec;
+            document.getElementById('edit-cat').value = it.category || '';
+            document.getElementById('edit-mode').value = it.schedule_mode || 'sequential';
+            openModal('modal-edit');
+          }
+        } catch (err) { showToast(err.message, true); }
+        return;
+      }
+
+      if (t.dataset.layerMove) {
+        const sorted = [...(latestState?.overlays?.layers || [])].sort((a, b) => a.z_index - b.z_index);
+        const idx = sorted.findIndex((l) => l.id === t.dataset.layerMove);
+        const target = idx + Number(t.dataset.dir);
+        if (idx >= 0 && target >= 0 && target < sorted.length) {
+          [sorted[idx], sorted[target]] = [sorted[target], sorted[idx]];
+          try { await apiCall('/api/overlays/reorder', 'PUT', { order: sorted.map((l) => l.id) }); } catch (err) { showToast(err.message, true); }
+        }
+      }
+      if (t.dataset.folderScan) { try { await apiCall('/api/library/scan', 'POST', { folder_id: t.dataset.folderScan, sync: false }); startLibraryScanPolling(); } catch (err) { showToast(err.message, true); } }
+      if (t.dataset.folderDel) { try { await apiCall(`/api/library/folders/${encodeURIComponent(t.dataset.folderDel)}`, 'DELETE'); loadLibrary(); } catch (err) { showToast(err.message, true); } }
+      if (t.dataset.libLoudness) return runLoudnessCheck(t.dataset.libLoudness);
+      if (t.dataset.libAdd) {
+        const it = (libraryCache.items || []).find((x) => x.id === t.dataset.libAdd);
+        if (it) {
+          try {
+            await apiCall('/api/playlist', 'POST', { title: it.title, source: it.source, media_type: it.media_type, category: it.category, duration_sec: it.duration_sec || 30, library_item_id: it.id, schedule_mode: 'sequential' });
+            showToast(`"${it.title}" akışa eklendi.`);
+          } catch (err) { showToast(err.message, true); }
+        }
+      }
+      if (t.dataset.libDel) { try { await apiCall(`/api/library/${encodeURIComponent(t.dataset.libDel)}`, 'DELETE'); loadLibrary(); } catch (err) { showToast(err.message, true); } }
+      if (t.dataset.outDel !== undefined) { outputsDraft.splice(Number(t.dataset.outDel), 1); outputsDirty = true; renderOutputsList(); }
+      if (t.dataset.feedDel !== undefined) { feedsDraft.splice(Number(t.dataset.feedDel), 1); try { await apiCall('/api/ticker/feeds', 'PUT', { feeds: feedsDraft, refresh: true }); feedsLastSig = ''; } catch (err) { showToast(err.message, true); } }
+      if (t.dataset.presetFire) {
+        const p = presetsCache.find((x) => x.id === t.dataset.presetFire);
+        if (p) try { await apiCall('/api/overlays/lower-third', 'POST', { visible: true, title: p.title, subtitle: p.subtitle, duration_sec: p.duration_sec, accent_color: p.accent_color }); showToast(`"${p.name}" yayına verildi.`); } catch (err) { showToast(err.message, true); }
+      }
+      if (t.dataset.presetDel) { try { await apiCall(`/api/studio/presets/${encodeURIComponent(t.dataset.presetDel)}`, 'DELETE'); loadPresets(); } catch (err) { showToast(err.message, true); } }
+      if (t.dataset.scteFire) { try { const r = await apiCall(`/api/studio/scte/${encodeURIComponent(t.dataset.scteFire)}/trigger`, 'POST', {}); showToast(`SCTE-35 gönderildi: ${r.marker.label}`); loadSCTE(); } catch (err) { showToast(err.message, true); } }
+      if (t.dataset.scteDel) { try { await apiCall(`/api/studio/scte/${encodeURIComponent(t.dataset.scteDel)}`, 'DELETE'); loadSCTE(); } catch (err) { showToast(err.message, true); } }
+      if (t.dataset.tplLoad) { try { const r = await apiCall(`/api/studio/templates/${encodeURIComponent(t.dataset.tplLoad)}/load`, 'POST', { replace: true }); showToast(`${r.added} öğe yüklendi.`); closeModal('modal-templates'); } catch (err) { showToast(err.message, true); } }
+      if (t.dataset.tplDel) { try { await apiCall(`/api/studio/templates/${encodeURIComponent(t.dataset.tplDel)}`, 'DELETE'); loadTemplates(); } catch (err) { showToast(err.message, true); } }
+      if (t.dataset.psaApprove) { try { await apiCall(`/api/psa/${encodeURIComponent(t.dataset.psaApprove)}/approve`, 'POST', {}); loadPSA(); loadRTUKSummary(); } catch (err) { showToast(err.message, true); } }
+      if (t.dataset.psaReject) { try { await apiCall(`/api/psa/${encodeURIComponent(t.dataset.psaReject)}/reject`, 'POST', {}); loadPSA(); loadRTUKSummary(); } catch (err) { showToast(err.message, true); } }
+      if (t.dataset.psaQueue) { try { await apiCall(`/api/psa/${encodeURIComponent(t.dataset.psaQueue)}/inject`, 'POST', { override: false }); showToast('Sıraya eklendi.'); } catch (err) { showToast(err.message, true); } }
+      if (t.dataset.psaNow) { try { await apiCall(`/api/psa/${encodeURIComponent(t.dataset.psaNow)}/inject`, 'POST', { override: true }); waitForHLSManifestAndPlay(); showToast('Kamu spotu yayına alındı.'); } catch (err) { showToast(err.message, true); } }
+      if (t.dataset.catImport !== undefined) {
+        const idx = Number(t.dataset.catImport);
+        const item = rtukCatalogCache[idx];
+        if (item) {
+          t.disabled = true; t.textContent = '...';
+          try { await apiCall('/api/psa/import', 'POST', item); item.imported = true; renderRTUKCatalog(); loadPSA(); loadRTUKSummary(); showToast('Spot indirildi.'); }
+          catch (err) { t.disabled = false; t.textContent = 'İndir'; showToast(err.message, true); }
+        }
+      }
+    });
+
+    document.addEventListener('change', async (ev) => {
+      const t = ev.target;
+      if (t.dataset.layerToggle) { try { await apiCall(`/api/overlays/layers/${encodeURIComponent(t.dataset.layerToggle)}`, 'PUT', { visible: t.checked }); } catch (err) { showToast(err.message, true); } }
+      if (t.dataset.libType) {
+        const it = (libraryCache.items || []).find((x) => x.id === t.dataset.libType);
+        if (it) try { await apiCall(`/api/library/${encodeURIComponent(it.id)}`, 'PUT', { ...it, media_type: t.value, category: mediaTypeLabel(t.value) }); loadLibrary(); } catch (err) { showToast(err.message, true); }
+      }
+      if (t.dataset.outToggle !== undefined) { outputsDraft[Number(t.dataset.outToggle)].enabled = t.checked; outputsDirty = true; renderOutputsList(); }
+      if (t.dataset.feedToggle !== undefined) { feedsDraft[Number(t.dataset.feedToggle)].enabled = t.checked; try { await apiCall('/api/ticker/feeds', 'PUT', { feeds: feedsDraft, refresh: true }); feedsLastSig = ''; } catch (err) { showToast(err.message, true); } }
+    });
+
+    document.addEventListener('input', (ev) => {
+      const t = ev.target;
+      if (t.dataset.outUrl !== undefined) { outputsDraft[Number(t.dataset.outUrl)].url = t.value; outputsDirty = true; }
+      if (t.dataset.outKey !== undefined) { outputsDraft[Number(t.dataset.outKey)].stream_key = t.value; outputsDirty = true; }
+      if (t.dataset.outBridge !== undefined) { outputsDraft[Number(t.dataset.outBridge)].bridge_url = t.value; outputsDirty = true; }
+    });
+
+    // Drag-and-drop playlist reordering
+    const plBody = document.getElementById('playlist-body');
+    plBody.addEventListener('dragstart', (ev) => {
+      const tr = ev.target.closest('tr[data-drag-id]');
+      if (!tr) return;
+      playlistDragId = tr.dataset.dragId;
+      ev.dataTransfer.effectAllowed = 'move';
+    });
+    plBody.addEventListener('dragover', (ev) => {
+      const tr = ev.target.closest('tr[data-drag-id]');
+      if (!tr || !playlistDragId) return;
+      ev.preventDefault();
+      plBody.querySelectorAll('.drag-over').forEach((el) => el.classList.remove('drag-over'));
+      tr.classList.add('drag-over');
+    });
+    plBody.addEventListener('dragleave', (ev) => {
+      ev.target.closest('tr[data-drag-id]')?.classList.remove('drag-over');
+    });
+    plBody.addEventListener('drop', async (ev) => {
+      ev.preventDefault();
+      plBody.querySelectorAll('.drag-over').forEach((el) => el.classList.remove('drag-over'));
+      const tr = ev.target.closest('tr[data-drag-id]');
+      if (!tr || !playlistDragId || tr.dataset.dragId === playlistDragId) return;
+      const order = (latestState?.playlist || []).map((i) => i.id);
+      const from = order.indexOf(playlistDragId);
+      const to = order.indexOf(tr.dataset.dragId);
+      if (from < 0 || to < 0) return;
+      order.splice(from, 1);
+      order.splice(to, 0, playlistDragId);
+      playlistDragId = null;
+      try { await apiCall('/api/playlist/reorder', 'PUT', { order }); } catch (err) { showToast(err.message, true); }
+    });
+
+    // Static Button & Form Bindings
+    document.getElementById('mobile-menu-btn').onclick = () => document.getElementById('mobile-nav').classList.toggle('hidden');
+    document.getElementById('btn-mute').onclick = toggleMuted;
+    document.getElementById('btn-safe-toggle').onclick = toggleSafeGuides;
+    document.getElementById('btn-shortcuts').onclick = () => openModal('modal-shortcuts');
+    document.getElementById('btn-emergency').onclick = async () => {
+      try {
+        await apiCall('/api/transport/emergency', 'POST', { banner: document.getElementById('emergency-text').value });
+        waitForHLSManifestAndPlay(); showToast('Acil durum yayını başlatıldı.');
+      } catch (err) { showToast(err.message, true); }
+    };
+    ['pol-loop', 'pol-endoflist', 'pol-weather-filler', 'pol-psa-interrupt'].forEach((id) => {
+      document.getElementById(id).addEventListener('change', updatePolicyFromUI);
+    });
+    document.getElementById('btn-clear-playlist').onclick = async () => {
+      try { await apiCall('/api/playlist', 'DELETE'); showToast('Liste temizlendi.'); } catch (err) { showToast(err.message, true); }
+    };
+    document.getElementById('btn-build-24h').onclick = async () => {
+      try { const r = await apiCall('/api/ai/schedule-24h', 'POST', { use_ai: false }); showToast(`24s akış kuruldu (${r.count || 0} öğe).`); } catch (err) { showToast(err.message, true); }
+    };
+    document.getElementById('btn-open-templates').onclick = () => { loadTemplates(); openModal('modal-templates'); };
+    document.getElementById('btn-gen-pattern').onclick = async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true; btn.textContent = 'Üretiliyor...';
+      try {
+        const r = await apiCall('/api/studio/tools/test-pattern', 'POST', { duration_sec: 30 });
+        showToast(r.added_to_playlist ? 'SMPTE test videosu üretildi ve akışa eklendi.' : `Üretildi: ${r.path}`);
+      } catch (err) { showToast(err.message, true); }
+      finally { btn.disabled = false; btn.textContent = 'Test Videosu Üret'; }
+    };
+
+    document.getElementById('pl-mode').onchange = (ev) => {
+      document.getElementById('pl-time').disabled = ev.target.value === 'sequential';
+    };
+    document.getElementById('pl-ingest-kind').onchange = (ev) => {
+      const k = ev.target.value;
+      const src = document.getElementById('pl-source');
+      const tp = document.getElementById('pl-type');
+      const map = {
+        file: ['/medya/program.mp4', 'program'], rtmp: ['rtmp://127.0.0.1:1935/live/yayin', 'live'],
+        ndi: ['ndi://STUDYO_1', 'live'], youtube: ['https://www.youtube.com/watch?v=...', 'program'],
+        srt: ['srt://ip:9000?mode=caller', 'live'], hls: ['https://alanadi.com/stream.m3u8', 'live'],
+      };
+      src.placeholder = map[k][0]; tp.value = map[k][1];
+    };
+
+    document.getElementById('form-add-item').onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        const mode = document.getElementById('pl-mode').value;
+        const tVal = document.getElementById('pl-time').value;
+        const payload = {
+          title: document.getElementById('pl-title').value,
+          source: document.getElementById('pl-source').value,
+          duration_sec: Number(document.getElementById('pl-dur').value) || 30,
+          media_type: document.getElementById('pl-type').value,
+          category: document.getElementById('pl-cat').value,
+          schedule_mode: mode,
+        };
+        if (mode !== 'sequential' && tVal) payload.scheduled_at = new Date(tVal).toISOString();
+        await apiCall('/api/playlist', 'POST', payload);
+        document.getElementById('pl-title').value = '';
+        showToast('Öğe akışa eklendi.');
+      } catch (err) { showToast(err.message, true); }
+    };
+
+    document.getElementById('form-edit-item').onsubmit = async (ev) => {
+      ev.preventDefault();
+      const id = document.getElementById('edit-id').value;
+      try {
+        await apiCall(`/api/playlist/${encodeURIComponent(id)}`, 'PUT', {
+          title: document.getElementById('edit-title').value,
+          source: document.getElementById('edit-source').value,
+          media_type: document.getElementById('edit-type').value,
+          duration_sec: Number(document.getElementById('edit-dur').value),
+          category: document.getElementById('edit-cat').value,
+          schedule_mode: document.getElementById('edit-mode').value,
+        });
+        closeModal('modal-edit');
+        showToast('Yayın öğesi güncellendi.');
+      } catch (err) { showToast(err.message, true); }
+    };
+
+    document.getElementById('form-save-template').onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        await apiCall('/api/studio/templates', 'POST', { name: document.getElementById('tpl-name').value });
+        document.getElementById('tpl-name').value = '';
+        loadTemplates(); showToast('Şablon kaydedildi.');
+      } catch (err) { showToast(err.message, true); }
+    };
+
+    document.getElementById('form-import-playlist').onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        const r = await apiCall('/api/studio/playlist/import', 'POST', {
+          content: document.getElementById('import-text').value,
+          replace: document.getElementById('import-replace').checked,
+        });
+        document.getElementById('import-text').value = '';
+        closeModal('modal-templates');
+        showToast(`${r.added} öğe içe aktarıldı.`);
+      } catch (err) { showToast(err.message, true); }
+    };
+
+    // Library events
+    document.getElementById('btn-scan-all').onclick = async () => { try { await apiCall('/api/library/scan', 'POST', { folder_id: '', sync: false }); startLibraryScanPolling(); } catch (err) { showToast(err.message, true); } };
+    document.getElementById('btn-ai-classify').onclick = async () => { try { const r = await apiCall('/api/ai/classify', 'POST', {}); showToast(`${r.updated || 0} öğe sınıflandırıldı.`); loadLibrary(); } catch (err) { showToast(err.message, true); } };
+    document.getElementById('btn-ai-sched').onclick = async () => { try { const r = await apiCall('/api/ai/schedule-24h', 'POST', { use_ai: true }); showToast(`24s AI akış kuruldu (${r.count || 0} öğe).`); switchSection('playout'); } catch (err) { showToast(err.message, true); } };
+    document.getElementById('btn-rule-sched').onclick = async () => { try { const r = await apiCall('/api/ai/schedule-24h', 'POST', { use_ai: false }); showToast(`24s akış kuruldu (${r.count || 0} öğe).`); switchSection('playout'); } catch (err) { showToast(err.message, true); } };
+    document.getElementById('lib-filter-cat').onchange = renderLibraryItems;
+    document.getElementById('lib-search').oninput = renderLibraryItems;
+
+    document.getElementById('form-lib-folder').onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        const mt = document.getElementById('lib-folder-type').value;
+        await apiCall('/api/library/folders', 'POST', {
+          name: document.getElementById('lib-folder-name').value.trim(),
+          path: document.getElementById('lib-folder-path').value.trim(),
+          default_media_type: mt, default_category: mediaTypeLabel(mt),
+          recursive: document.getElementById('lib-folder-rec').checked, auto_scan: true,
+        });
+        ev.target.reset(); loadLibrary(); startLibraryScanPolling(); showToast('Klasör eklendi.');
+      } catch (err) { showToast(err.message, true); }
+    };
+    document.getElementById('form-lib-url').onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        const mt = document.getElementById('lib-url-type').value;
+        await apiCall('/api/library/url', 'POST', {
+          title: document.getElementById('lib-url-title').value.trim(),
+          source: document.getElementById('lib-url-src').value.trim(),
+          media_type: mt, category: mediaTypeLabel(mt),
+          duration_sec: Number(document.getElementById('lib-url-dur').value) || 1800,
+        });
+        ev.target.reset(); loadLibrary(); showToast('URL eklendi.');
+      } catch (err) { showToast(err.message, true); }
+    };
+    document.getElementById('form-lib-upload').onsubmit = async (ev) => {
+      ev.preventDefault();
+      const file = document.getElementById('lib-up-file').files?.[0];
+      if (!file) return;
+      const btn = document.getElementById('btn-lib-upload');
+      btn.disabled = true; btn.textContent = 'Yükleniyor...';
+      try {
+        const fd = new FormData();
+        fd.append('file', file);
+        const mt = document.getElementById('lib-up-type').value;
+        if (document.getElementById('lib-up-title').value.trim()) fd.append('title', document.getElementById('lib-up-title').value.trim());
+        fd.append('media_type', mt); fd.append('category', mediaTypeLabel(mt));
+        const res = await fetch('/api/library/upload', { method: 'POST', body: fd });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        ev.target.reset(); loadLibrary(); showToast(`"${data.title}" yüklendi.`);
+      } catch (err) { showToast(err.message, true); }
+      finally { btn.disabled = false; btn.textContent = 'Yükle ve Doğrula'; }
+    };
+
+    // Branding & Logo upload
+    document.getElementById('form-branding').onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        studioSettings = await apiCall('/api/studio/settings', 'PUT', {
+          brand_title: document.getElementById('st-brand-title').value,
+          brand_subtitle: document.getElementById('st-brand-sub').value,
+          overlay_theme: document.getElementById('st-theme').value,
+          accent_color: document.getElementById('st-accent').value,
+          clock_timezone: document.getElementById('st-tz').value,
+          clock_format: document.getElementById('st-clock-fmt').value,
+          show_date_in_clock: document.getElementById('st-clock-date').checked,
+        });
+        showToast('Kanal kimliği güncellendi.');
+      } catch (err) { showToast(err.message, true); }
+    };
+
+    document.getElementById('btn-upload-logo').onclick = () => document.getElementById('st-logo-file').click();
+    document.getElementById('st-logo-file').onchange = (ev) => {
+      const file = ev.target.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = async () => {
+        try {
+          const r = await apiCall('/api/studio/logo/upload', 'POST', { data_url: reader.result, filename: file.name });
+          studioSettings = r.settings;
+          syncStudioForm();
+          showToast('Özel kanal logosu yüklendi.');
+        } catch (err) { showToast(err.message, true); }
+      };
+      reader.readAsDataURL(file);
+    };
+    document.getElementById('btn-remove-logo').onclick = async () => {
+      try { const r = await apiCall('/api/studio/logo', 'DELETE'); studioSettings = r.settings; syncStudioForm(); showToast('Özel logo kaldırıldı.'); } catch (err) { showToast(err.message, true); }
+    };
+
+    document.getElementById('form-logo').onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        const lx = Number(document.getElementById('logo-x').value) || 56;
+        const ly = Number(document.getElementById('logo-y').value) || 44;
+        await Promise.all([
+          apiCall('/api/overlays/logo', 'PUT', {
+            enabled: document.getElementById('logo-enabled').checked,
+            path: document.getElementById('logo-path').value,
+            position: document.getElementById('logo-pos').value,
+            x: lx, y: ly,
+            scale: Number(document.getElementById('logo-scale').value),
+            opacity: Number(document.getElementById('logo-opacity').value),
+            hidden_categories: document.getElementById('logo-hidden-cats').value.split(',').map((s) => s.trim()).filter(Boolean),
+            hidden_media_types: ['ad', 'psa'],
+          }),
+          apiCall('/api/studio/settings', 'PUT', { logo_x: lx, logo_y: ly }),
+        ]);
+        showToast('Logo ayarları kaydedildi.');
+      } catch (err) { showToast(err.message, true); }
+    };
+
+    document.getElementById('ov-global-scale').onchange = async (ev) => {
+      const n = Number(ev.target.value);
+      document.getElementById('ov-global-scale-label').textContent = n.toFixed(2) + 'x';
+      try { await apiCall('/api/overlays/scale', 'PUT', { global_scale: n }); } catch (err) { showToast(err.message, true); }
+    };
+
+    // Lower Third, Presets, Captions
+    document.getElementById('form-lt').onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        await apiCall('/api/overlays/lower-third', 'POST', {
+          visible: true,
+          title: document.getElementById('lt-title').value,
+          subtitle: document.getElementById('lt-sub').value,
+          duration_sec: Number(document.getElementById('lt-dur').value) || 0,
+        });
+        showToast('Alt bant yayında.');
+      } catch (err) { showToast(err.message, true); }
+    };
+    document.getElementById('btn-hide-lt').onclick = async () => { try { await apiCall('/api/overlays/lower-third', 'POST', { visible: false }); } catch (err) { showToast(err.message, true); } };
+    document.getElementById('btn-save-preset').onclick = async () => {
+      const title = document.getElementById('lt-title').value.trim();
+      if (!title) return showToast('Önce başlık girin.', true);
+      try {
+        await apiCall('/api/studio/presets', 'POST', { name: title, title, subtitle: document.getElementById('lt-sub').value, duration_sec: Number(document.getElementById('lt-dur').value) || 10 });
+        loadPresets(); showToast('Alt bant şablonu kaydedildi.');
+      } catch (err) { showToast(err.message, true); }
+    };
+    document.getElementById('form-captions').onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        studioSettings = await apiCall('/api/studio/settings', 'PUT', {
+          captions: {
+            enabled: document.getElementById('cap-enabled').checked,
+            text: document.getElementById('cap-text').value,
+            position: document.getElementById('cap-pos').value,
+            font_size: Number(document.getElementById('cap-size').value) || 28,
+          },
+        });
+        showToast('Altyazı güncellendi.');
+      } catch (err) { showToast(err.message, true); }
+    };
+
+    // Ticker & RSS
+    document.getElementById('form-ticker').onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        const items = document.getElementById('ticker-items').value.split('\n').map((s) => s.trim()).filter(Boolean);
+        await apiCall('/api/overlays/ticker', 'PUT', {
+          visible: document.getElementById('ticker-visible').checked,
+          mode: document.getElementById('ticker-mode').value,
+          items,
+          speed: Number(document.getElementById('ticker-speed').value) || 75,
+          position: document.getElementById('ticker-pos').value,
+        });
+        showToast('Kayan yazı güncellendi.');
+      } catch (err) { showToast(err.message, true); }
+    };
+    document.getElementById('btn-refresh-news').onclick = async () => { try { const r = await apiCall('/api/ticker/refresh', 'POST', {}); feedsLastSig = ''; showToast(`${(r.items || []).length} haber yenilendi.`); } catch (err) { showToast(err.message, true); } };
+    document.getElementById('btn-add-feed').onclick = async () => {
+      const name = document.getElementById('new-feed-name').value.trim();
+      const url = document.getElementById('new-feed-url').value.trim();
+      if (!name || !url) return showToast('Ad ve RSS URL zorunludur.', true);
+      feedsDraft.push({ id: 'feed-' + Date.now(), name, url, enabled: true });
+      try {
+        await apiCall('/api/ticker/feeds', 'PUT', { feeds: feedsDraft, refresh: true });
+        document.getElementById('new-feed-name').value = '';
+        document.getElementById('new-feed-url').value = '';
+        feedsLastSig = ''; showToast('RSS kaynağı eklendi.');
+      } catch (err) { showToast(err.message, true); }
+    };
+
+    // RTÜK Smart Symbols & PSA
+    document.getElementById('form-rtuk-symbols').onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        studioSettings = await apiCall('/api/studio/settings', 'PUT', {
+          rtuk_symbols: {
+            enabled: document.getElementById('rtuk-sym-mode').value !== 'off',
+            mode: document.getElementById('rtuk-sym-mode').value,
+            age_rating: document.getElementById('rtuk-age').value,
+            position: document.getElementById('rtuk-sym-pos').value,
+            violence: document.getElementById('rtuk-violence').checked,
+            sexuality: document.getElementById('rtuk-sexuality').checked,
+            negative: document.getElementById('rtuk-negative').checked,
+            priority_badge_mode: document.getElementById('rtuk-prio-mode').value,
+            priority_badge_label: document.getElementById('rtuk-prio-label').value,
+            priority_badge_position: document.getElementById('rtuk-prio-pos').value,
+          },
+        });
+        showToast('RTÜK ekran işaretleri güncellendi.');
+      } catch (err) { showToast(err.message, true); }
+    };
+    document.getElementById('btn-psa-catalog').onclick = async () => {
+      const box = document.getElementById('rtuk-catalog-box');
+      if (!box.classList.toggle('hidden') && !rtukCatalogCache.length) {
+        try {
+          const r = await apiCall('/api/psa/catalog');
+          rtukCatalogCache = r.items || [];
+          document.getElementById('rtuk-catalog-count').textContent = String(rtukCatalogCache.length);
+          renderRTUKCatalog();
+        } catch (err) { showToast(err.message, true); }
+      }
+    };
+    document.getElementById('rtuk-catalog-search').oninput = renderRTUKCatalog;
+    document.getElementById('btn-psa-approve-all').onclick = async () => { try { const r = await apiCall('/api/psa/approve-all', 'POST', {}); showToast(`${r.approved || 0} spot onaylandı.`); loadPSA(); loadRTUKSummary(); } catch (err) { showToast(err.message, true); } };
+    document.getElementById('btn-psa-queue').onclick = async () => { try { const r = await apiCall('/api/psa/queue-approved', 'POST', {}); showToast(`${r.queued || 0} spot sıraya eklendi.`); } catch (err) { showToast(err.message, true); } };
+    document.getElementById('btn-psa-sweep').onclick = async () => { try { const r = await apiCall('/api/psa/sweep', 'POST', {}); showToast(`${r.deactivated || 0} kampanya pasife alındı.`); loadPSA(); loadRTUKSummary(); } catch (err) { showToast(err.message, true); } };
+    document.getElementById('btn-psa-sync').onclick = async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true; btn.textContent = 'Başlatılıyor...';
+      try {
+        const st = await apiCall('/api/psa/sync', 'POST', { max_items: Number(document.getElementById('psa-sync-limit').value) || 0, async: true });
+        if (st.running) {
+          clearInterval(rtukSyncTimer);
+          rtukSyncTimer = setInterval(async () => {
+            const cur = await apiCall('/api/psa/sync/status');
+            if (!cur.running) {
+              clearInterval(rtukSyncTimer); btn.disabled = false; btn.textContent = 'Toplu Çek';
+              loadPSA(); loadRTUKSummary(); showToast(`RTÜK tarama tamamlandı.`);
+            }
+          }, 1500);
+        } else { btn.disabled = false; btn.textContent = 'Toplu Çek'; loadPSA(); loadRTUKSummary(); }
+      } catch (err) { btn.disabled = false; btn.textContent = 'Toplu Çek'; showToast(err.message, true); }
+    };
+    document.getElementById('form-psa-create').onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        const mt = document.getElementById('psa-type').value;
+        const src = document.getElementById('psa-src').value;
+        const sVal = document.getElementById('psa-start').value;
+        const eVal = document.getElementById('psa-end').value;
+        await apiCall('/api/psa', 'POST', {
+          law_no: Number(document.getElementById('psa-law').value) || 0,
+          institution: document.getElementById('psa-inst').value,
+          title: document.getElementById('psa-title').value,
+          media_type: mt,
+          source_path: mt === 'video_audio' ? src : '',
+          lower_third_text: mt === 'lower_third' ? src : '',
+          duration_sec: Number(document.getElementById('psa-dur').value),
+          start_date: sVal ? new Date(sVal + 'T00:00:00Z').toISOString() : new Date().toISOString(),
+          end_date: eVal ? new Date(eVal + 'T23:59:59Z').toISOString() : new Date(Date.now() + 30 * 86400000).toISOString(),
+          monthly_quota_sec: Number(document.getElementById('psa-quota').value) || 5400,
+          status: 'approved', active: true,
+        });
+        ev.target.reset(); loadPSA(); loadRTUKSummary(); showToast('Kamu spotu kaydedildi.');
+      } catch (err) { showToast(err.message, true); }
+    };
+
+    // Outputs, SCTE-35, Weather, Reports
+    document.getElementById('prof-res-preset').onchange = (ev) => {
+      if (ev.target.value !== 'custom') document.getElementById('prof-res').value = ev.target.value;
+    };
+    document.getElementById('form-video-profile').onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        await apiCall('/api/media/profile', 'PUT', {
+          resolution: document.getElementById('prof-res').value,
+          fps: Number(document.getElementById('prof-fps').value),
+          video_bitrate: document.getElementById('prof-vbit').value,
+          audio_bitrate: document.getElementById('prof-abit').value,
+          aspect_mode: document.getElementById('prof-aspect').value,
+        });
+        showToast('Video profili güncellendi.');
+      } catch (err) { showToast(err.message, true); }
+    };
+    document.getElementById('new-out-type').onchange = (ev) => {
+      const m = {
+        facebook: ['Facebook Live', 'rtmps://live-api-s.facebook.com:443/rtmp'],
+        youtube: ['YouTube Live', 'rtmp://a.rtmp.youtube.com/live2'],
+        twitch: ['Twitch', 'rtmp://live.twitch.tv/app'],
+        ndi: ['NDI Çıkışı', 'BIO_PLAYOUT_1'],
+        srt: ['SRT Çıkışı', 'srt://0.0.0.0:9001?mode=listener'],
+        udp: ['UDP MPEG-TS', 'udp://239.0.0.1:1234'],
+      };
+      if (m[ev.target.value]) {
+        document.getElementById('new-out-name').value = m[ev.target.value][0];
+        document.getElementById('new-out-url').value = m[ev.target.value][1];
+      }
+    };
+    document.getElementById('form-add-output').onsubmit = (ev) => {
+      ev.preventDefault();
+      outputsDraft.push({
+        id: 'out-' + Date.now(),
+        name: document.getElementById('new-out-name').value.trim(),
+        type: document.getElementById('new-out-type').value,
+        enabled: true,
+        url: document.getElementById('new-out-url').value.trim(),
+        stream_key: '', bridge_url: '',
+      });
+      document.getElementById('new-out-name').value = '';
+      document.getElementById('new-out-url').value = '';
+      outputsDirty = true;
+      renderOutputsList();
+    };
+    document.getElementById('btn-save-outputs').onclick = async () => {
+      try { await apiCall('/api/media/outputs', 'PUT', { outputs: outputsDraft }); outputsDirty = false; renderOutputsList(); showToast('Çıkışlar uygulandı.'); } catch (err) { showToast(err.message, true); }
+    };
+    document.getElementById('form-scte').onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        await apiCall('/api/studio/scte', 'POST', {
+          label: document.getElementById('scte-label').value,
+          event_type: document.getElementById('scte-type').value,
+          duration_sec: Number(document.getElementById('scte-dur').value) || 60,
+        });
+        ev.target.reset(); loadSCTE(); showToast('SCTE-35 işaretçisi eklendi.');
+      } catch (err) { showToast(err.message, true); }
+    };
+    document.getElementById('btn-refresh-weather').onclick = async () => { try { await apiCall('/api/weather/refresh', 'POST', {}); showToast('Hava durumu yenilendi.'); } catch (err) { showToast(err.message, true); } };
+    document.getElementById('w-sel-city').onchange = onWeatherCitySelect;
+    document.getElementById('w-sel-dist').onchange = onWeatherDistrictSelect;
+    document.getElementById('btn-geo-lookup').onclick = async () => {
+      const city = document.getElementById('w-sel-city').value === '__custom__' ? document.getElementById('w-in-city').value.trim() : document.getElementById('w-sel-city').value;
+      const district = document.getElementById('w-in-dist').value.trim();
+      try {
+        const r = await apiCall(`/api/weather/geocode?city=${encodeURIComponent(city)}&district=${encodeURIComponent(district)}`);
+        document.getElementById('w-in-lat').value = Number(r.latitude).toFixed(4);
+        document.getElementById('w-in-lon').value = Number(r.longitude).toFixed(4);
+      } catch {}
+    };
+    document.getElementById('form-weather-loc').onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        const cSel = document.getElementById('w-sel-city').value;
+        const dSel = document.getElementById('w-sel-dist').value;
+        await apiCall('/api/weather/location', 'PUT', {
+          city: (cSel === '__custom__' ? document.getElementById('w-in-city').value : cSel).trim(),
+          district: (cSel === '__custom__' || dSel === '__custom_dist__' ? document.getElementById('w-in-dist').value : dSel).trim(),
+          latitude: Number(document.getElementById('w-in-lat').value),
+          longitude: Number(document.getElementById('w-in-lon').value),
+        });
+        showToast('Hava durumu istasyonu eklendi.');
+      } catch (err) { showToast(err.message, true); }
+    };
+
+    document.getElementById('asrun-search').oninput = renderAsRun;
+    document.getElementById('asrun-filter').onchange = renderAsRun;
+    document.getElementById('btn-refresh-diag').onclick = loadDiagnostics;
+
+    // Keyboard shortcuts (ignored while typing)
+    document.addEventListener('keydown', (ev) => {
+      const tag = (ev.target.tagName || '').toLowerCase();
+      if (['input', 'textarea', 'select'].includes(tag) || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      if (ev.key === 'Escape') { ['modal-edit', 'modal-templates', 'modal-loudness', 'modal-shortcuts'].forEach(closeModal); return; }
+      if (ev.key === ' ') { ev.preventDefault(); sendTransport(latestState?.state === 'PLAYING' ? 'pause' : 'play'); }
+      else if (ev.key.toLowerCase() === 'n') sendTransport('next');
+      else if (ev.key.toLowerCase() === 'p') sendTransport('prev');
+      else if (ev.key.toLowerCase() === 'm') toggleMuted();
+      else if (ev.key.toLowerCase() === 'g') toggleSafeGuides();
+      else if (ev.key === '?') openModal('modal-shortcuts');
+    });
+
+    // Live connections
+    function connectWS() {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${location.host}/ws`);
+      ws.onopen = () => { document.getElementById('ws-status').textContent = 'Canlı'; };
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.payload) renderState(msg.payload);
+        } catch {}
+      };
+      ws.onclose = () => {
+        document.getElementById('ws-status').textContent = 'Yeniden Bağlanıyor';
+        setTimeout(connectWS, 1500);
+      };
+    }
+
+    function connectStudioEvents() {
+      if (!window.EventSource) return;
+      const es = new EventSource('/api/studio/events');
+      es.addEventListener('settings', (ev) => {
+        try { studioSettings = JSON.parse(ev.data); } catch {}
+      });
+    }
+
+    setInterval(() => {
+      try {
+        const tz = studioSettings?.clock_timezone || 'Europe/Istanbul';
+        document.getElementById('istanbul-clock').textContent = new Date().toLocaleTimeString('tr-TR', { timeZone: tz });
+      } catch {}
+    }, 500);
+
+    // Bootstrap
+    const today = new Date().toISOString().slice(0, 10);
+    document.getElementById('psa-start').value = today;
+    document.getElementById('psa-end').value = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
+
+    initHLS();
+    loadStudioSettings();
+    loadTurkeyCatalog();
+    apiCall('/api/state').then(renderState).catch(() => {});
+    connectWS();
+    connectStudioEvents();
+  </script>
+</body>
+</html>

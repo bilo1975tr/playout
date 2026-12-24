@@ -1,0 +1,690 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Bio Playout v8.0 - Web Dashboard</title>
+  <!-- Tailwind CSS CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
+    
+    body {
+      font-family: 'Plus Jakarta Sans', sans-serif;
+      background-color: #0d0d0e;
+      color: #e4e4e7;
+    }
+    
+    .mono {
+      font-family: 'JetBrains Mono', monospace;
+    }
+    
+    /* Custom Scrollbar */
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: #18181b;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #3f3f46;
+      border-radius: 3px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #52525b;
+    }
+    
+    /* CRT-like glowing dots on simulated screen */
+    .screen-grid {
+      background-image: radial-gradient(circle, rgba(0, 0, 0, 0.1) 1px, transparent 1px);
+      background-size: 3px 3px;
+    }
+    
+    /* RTÜK ratings badge styling */
+    .rtuk-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 9999px;
+      font-weight: 800;
+      font-size: 0.7rem;
+      border: 1.5px solid currentColor;
+      width: 24px;
+      height: 24px;
+    }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col antialiased">
+
+  <!-- Header -->
+  <header class="border-b border-zinc-800 bg-zinc-950/80 backdrop-blur-md sticky top-0 z-50 px-6 py-4 flex flex-wrap justify-between items-center gap-4">
+    <div class="flex items-center gap-3">
+      <span class="text-2xl">📺</span>
+      <div>
+        <h1 class="text-lg font-bold tracking-tight text-white flex items-center gap-2">
+          Bio Playout <span class="bg-amber-500/10 text-amber-500 text-xs px-2.5 py-0.5 rounded-full font-semibold border border-amber-500/20">v8.0 Professional</span>
+        </h1>
+        <p class="text-xs text-zinc-400">TV Playout & On-Air Command Center</p>
+      </div>
+    </div>
+    
+    <div class="flex items-center gap-6">
+      <div class="flex items-center gap-2 text-xs">
+        <span class="inline-block w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse"></span>
+        <span class="text-zinc-400 font-medium">ON AIR STATUS</span>
+      </div>
+      
+      <div id="header-ndi" class="flex items-center gap-1.5 text-xs px-2 py-1 rounded bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 font-bold mono">
+        NDI OUT
+      </div>
+      
+      <div id="header-cg" class="flex items-center gap-1.5 text-xs px-2 py-1 rounded bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 font-bold mono">
+        CG OVERLAY
+      </div>
+
+      <div class="text-xs text-zinc-400 bg-zinc-900 border border-zinc-800 px-3 py-1.5 rounded flex items-center gap-2">
+        <span class="text-zinc-500">SYSTEM TIME (UTC)</span>
+        <span id="live-clock" class="font-bold mono text-zinc-300">--:--:--</span>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main Content Layout -->
+  <main class="flex-grow p-6 grid grid-cols-1 lg:grid-cols-12 gap-6 max-w-7xl mx-auto w-full">
+    
+    <!-- LEFT COLUMN: Monitor & Stats (7 Cols) -->
+    <section class="lg:col-span-7 flex flex-col gap-6">
+      
+      <!-- Video Live Monitor -->
+      <div class="bg-zinc-950 border border-zinc-800 rounded-xl overflow-hidden shadow-2xl relative">
+        <div class="bg-zinc-900/50 border-b border-zinc-800 px-4 py-2 flex justify-between items-center">
+          <span class="text-xs font-bold text-zinc-400 uppercase tracking-wider flex items-center gap-1.5">
+            <span class="w-1.5 h-1.5 rounded-full bg-red-500 animate-ping"></span> Live Broadcast Stream
+          </span>
+          <span id="player-time" class="text-xs text-zinc-400 mono">00:00:00 / 00:00:00</span>
+        </div>
+        
+        <!-- Simulated Video Window -->
+        <div class="aspect-video bg-black relative flex items-center justify-center overflow-hidden group">
+          <div class="absolute inset-0 screen-grid opacity-20 pointer-events-none"></div>
+          
+          <!-- Animated broadcast visualization -->
+          <div id="video-canvas" class="absolute inset-0 flex flex-col justify-between p-6 bg-gradient-to-t from-black/80 via-black/20 to-black/60 transition-all">
+            <!-- Top Overlays -->
+            <div class="flex justify-between items-start">
+              <!-- LOGO -->
+              <div id="sim-logo" class="bg-white/15 backdrop-blur-md px-3 py-1.5 rounded border border-white/10 flex items-center gap-1.5">
+                <span class="text-xs font-black tracking-widest text-amber-500">BIO</span>
+                <span class="text-[10px] text-zinc-200 uppercase font-semibold">Playout</span>
+              </div>
+              
+              <!-- RTÜK Rating Overlay (Dynamic) -->
+              <div id="sim-rtuk-overlay" class="flex gap-1.5 items-center">
+                <!-- Badges injected by JS -->
+              </div>
+            </div>
+            
+            <!-- Mid-screen pause/stop indicators -->
+            <div id="video-mid-state" class="self-center flex flex-col items-center gap-2 opacity-0 transition-opacity">
+              <span class="text-4xl text-zinc-500">⏸️</span>
+              <span class="text-xs uppercase font-bold text-zinc-500 tracking-wider">YAYIN DURAKLATILDI</span>
+            </div>
+            
+            <!-- Bottom Info Overlay -->
+            <div class="flex justify-between items-end">
+              <div>
+                <span class="text-[10px] text-amber-500 font-bold tracking-widest uppercase">Şu An Yayında</span>
+                <h3 id="sim-title" class="text-base font-bold text-white drop-shadow-md">Video Başlığı</h3>
+                <p id="sim-category" class="text-xs text-zinc-300">Belgesel</p>
+              </div>
+              
+              <!-- Simulated Volume level bar -->
+              <div class="flex items-end gap-1 h-8">
+                <div class="w-1 bg-amber-500 h-6 rounded-full animate-pulse"></div>
+                <div class="w-1 bg-amber-500 h-4 rounded-full animate-pulse delay-75"></div>
+                <div class="w-1 bg-amber-500 h-7 rounded-full animate-pulse delay-100"></div>
+                <div class="w-1 bg-amber-500 h-5 rounded-full animate-pulse delay-150"></div>
+              </div>
+            </div>
+          </div>
+          
+          <!-- Progress bar overlay -->
+          <div class="absolute bottom-0 left-0 right-0 h-1 bg-zinc-800">
+            <div id="video-progress" class="h-full bg-amber-500 w-0 transition-all duration-1000"></div>
+          </div>
+        </div>
+        
+        <!-- Playout Deck Controls -->
+        <div class="bg-zinc-900 border-t border-zinc-800 p-4 flex flex-wrap gap-3 justify-between items-center">
+          <div class="flex items-center gap-2">
+            <button id="btn-prev" class="p-2.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition text-sm flex items-center justify-center border border-zinc-700/50" title="Önceki Medya">⏮️</button>
+            <button id="btn-play" class="px-5 py-2.5 rounded font-bold bg-amber-500 text-black hover:bg-amber-400 transition text-sm flex items-center gap-1.5 shadow" title="Başlat">▶️ Oynat</button>
+            <button id="btn-pause" class="px-4 py-2.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition text-sm flex items-center gap-1.5 border border-zinc-700/50" title="Duraklat">⏸️</button>
+            <button id="btn-stop" class="p-2.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition text-sm flex items-center justify-center border border-zinc-700/50" title="Durdur">⏹️</button>
+            <button id="btn-next" class="p-2.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition text-sm flex items-center justify-center border border-zinc-700/50" title="Sonraki Medya">⏭️</button>
+          </div>
+          
+          <div class="flex items-center gap-2">
+            <button id="btn-mute" class="px-3.5 py-2.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition text-xs font-semibold border border-zinc-700/50 flex items-center gap-1.5">
+              <span id="mute-icon">🔊</span> Ses Kıs
+            </button>
+            <button id="btn-toggle-ndi" class="px-3 py-2.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition text-xs font-semibold border border-zinc-700/50">
+              NDI Aç/Kapat
+            </button>
+            <button id="btn-toggle-cg" class="px-3 py-2.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition text-xs font-semibold border border-zinc-700/50">
+              CG Aç/Kapat
+            </button>
+          </div>
+        </div>
+      </div>
+      
+      <!-- Bento-style Broadcast Health Grid (MainForm.Health.cs 3x3 widget map) -->
+      <div class="bg-zinc-950 border border-zinc-800 rounded-xl p-5">
+        <h2 class="text-sm font-bold text-white uppercase tracking-wider mb-4 flex items-center gap-2 border-b border-zinc-800 pb-2">
+          <span>🩺</span> Broadcast Health monitor (3x3 Bento Cards)
+        </h2>
+        
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <!-- CPU -->
+          <div class="bg-zinc-900 border border-zinc-800/80 p-4 rounded-lg flex flex-col justify-between group hover:border-zinc-700 transition">
+            <div class="flex justify-between items-start mb-2">
+              <span class="text-zinc-400 font-medium text-xs">CPU Kullanımı</span>
+              <span class="text-lg">⚙️</span>
+            </div>
+            <div>
+              <div id="health-cpu" class="text-xl font-bold text-emerald-400 mono">--</div>
+              <div class="text-[10px] text-zinc-500 mt-1">Sistem işlemci yükü</div>
+            </div>
+          </div>
+          
+          <!-- RAM -->
+          <div class="bg-zinc-900 border border-zinc-800/80 p-4 rounded-lg flex flex-col justify-between group hover:border-zinc-700 transition">
+            <div class="flex justify-between items-start mb-2">
+              <span class="text-zinc-400 font-medium text-xs">Bellek (RAM)</span>
+              <span class="text-lg">🧠</span>
+            </div>
+            <div>
+              <div id="health-ram" class="text-xl font-bold text-emerald-400 mono">--</div>
+              <div class="text-[10px] text-zinc-500 mt-1">Uygulama fiziksel bellek</div>
+            </div>
+          </div>
+          
+          <!-- Disk -->
+          <div class="bg-zinc-900 border border-zinc-800/80 p-4 rounded-lg flex flex-col justify-between group hover:border-zinc-700 transition">
+            <div class="flex justify-between items-start mb-2">
+              <span class="text-zinc-400 font-medium text-xs">Disk Durumu</span>
+              <span class="text-lg">🖴</span>
+            </div>
+            <div>
+              <div id="health-disk" class="text-xl font-bold text-emerald-400 mono">--</div>
+              <div class="text-[10px] text-zinc-500 mt-1">Kullanılabilir boş alan</div>
+            </div>
+          </div>
+          
+          <!-- VLC Motoru -->
+          <div class="bg-zinc-900 border border-zinc-800/80 p-4 rounded-lg flex flex-col justify-between group hover:border-zinc-700 transition">
+            <div class="flex justify-between items-start mb-2">
+              <span class="text-zinc-400 font-medium text-xs">VLC Motoru</span>
+              <span class="text-lg">🎬</span>
+            </div>
+            <div>
+              <div id="health-vlc" class="text-xl font-bold text-emerald-400">--</div>
+              <div class="text-[10px] text-zinc-500 mt-1">VLC çekirdek oynatıcı</div>
+            </div>
+          </div>
+          
+          <!-- NDI -->
+          <div class="bg-zinc-900 border border-zinc-800/80 p-4 rounded-lg flex flex-col justify-between group hover:border-zinc-700 transition">
+            <div class="flex justify-between items-start mb-2">
+              <span class="text-zinc-400 font-medium text-xs">NDI Çıkışı</span>
+              <span class="text-lg">📡</span>
+            </div>
+            <div>
+              <div id="health-ndi" class="text-xl font-bold text-emerald-400">--</div>
+              <div class="text-[10px] text-zinc-500 mt-1">Broadcast NDI 6 stream</div>
+            </div>
+          </div>
+          
+          <!-- CG Grafik -->
+          <div class="bg-zinc-900 border border-zinc-800/80 p-4 rounded-lg flex flex-col justify-between group hover:border-zinc-700 transition">
+            <div class="flex justify-between items-start mb-2">
+              <span class="text-zinc-400 font-medium text-xs">Overlay (CG) Grafik</span>
+              <span class="text-lg">🎨</span>
+            </div>
+            <div>
+              <div id="health-cg" class="text-xl font-bold text-emerald-400">--</div>
+              <div class="text-[10px] text-zinc-500 mt-1">SkiaSharp katman motoru</div>
+            </div>
+          </div>
+          
+          <!-- Sonraki Medya -->
+          <div class="bg-zinc-900 border border-zinc-800/80 p-4 rounded-lg flex flex-col justify-between group hover:border-zinc-700 transition">
+            <div class="flex justify-between items-start mb-2">
+              <span class="text-zinc-400 font-medium text-xs">Sonraki Medya</span>
+              <span class="text-lg">⏭️</span>
+            </div>
+            <div>
+              <div id="health-next" class="text-xl font-bold text-emerald-400">--</div>
+              <div class="text-[10px] text-zinc-500 mt-1">Playlist sıradaki kontrolü</div>
+            </div>
+          </div>
+          
+          <!-- Ses Sinyali -->
+          <div class="bg-zinc-900 border border-zinc-800/80 p-4 rounded-lg flex flex-col justify-between group hover:border-zinc-700 transition">
+            <div class="flex justify-between items-start mb-2">
+              <span class="text-zinc-400 font-medium text-xs">Ses Sinyal Durumu</span>
+              <span class="text-lg">🔊</span>
+            </div>
+            <div>
+              <div id="health-audio" class="text-xl font-bold text-emerald-400">--</div>
+              <div class="text-[10px] text-zinc-500 mt-1">Sinyal seviyesi denetimi</div>
+            </div>
+          </div>
+          
+          <!-- Ağ -->
+          <div class="bg-zinc-900 border border-zinc-800/80 p-4 rounded-lg flex flex-col justify-between group hover:border-zinc-700 transition">
+            <div class="flex justify-between items-start mb-2">
+              <span class="text-zinc-400 font-medium text-xs">Ağ Bağlantısı</span>
+              <span class="text-lg">🌐</span>
+            </div>
+            <div>
+              <div id="health-network" class="text-xl font-bold text-emerald-400">--</div>
+              <div class="text-[10px] text-zinc-500 mt-1">Server internet / LAN</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+    
+    <!-- RIGHT COLUMN: Playlist & AI Co-pilot (5 Cols) -->
+    <section class="lg:col-span-5 flex flex-col gap-6">
+      
+      <!-- Playlist & RTÜK Controls -->
+      <div class="bg-zinc-950 border border-zinc-800 rounded-xl p-5 flex flex-col h-[520px]">
+        <div class="flex justify-between items-center border-b border-zinc-800 pb-3 mb-4">
+          <h2 class="text-sm font-bold text-white uppercase tracking-wider flex items-center gap-2">
+            <span>📋</span> Active Playout Playlist
+          </h2>
+          <button id="btn-trigger-spot" class="px-3 py-1.5 text-xs bg-amber-500 hover:bg-amber-400 text-black font-extrabold rounded-lg flex items-center gap-1 transition shadow">
+            ⚠️ RTÜK Spot Enjekte Et
+          </button>
+        </div>
+        
+        <!-- Playlist Items -->
+        <div id="playlist-container" class="flex-grow overflow-y-auto space-y-2 pr-1">
+          <!-- Injected dynamically -->
+        </div>
+        
+        <!-- Quick Add Media Form -->
+        <form id="add-media-form" class="mt-4 pt-4 border-t border-zinc-800 flex gap-2">
+          <input type="text" id="add-title" placeholder="Medya Başlığı..." required class="bg-zinc-900 border border-zinc-800 rounded px-3 py-1.5 text-xs flex-grow text-white placeholder-zinc-500 focus:outline-none focus:border-amber-500">
+          <select id="add-category" class="bg-zinc-900 border border-zinc-800 rounded px-2 py-1.5 text-xs text-zinc-300 focus:outline-none focus:border-amber-500">
+            <option value="Dizi">Dizi</option>
+            <option value="Haber">Haber</option>
+            <option value="Belgesel">Belgesel</option>
+            <option value="Reklam">Reklam</option>
+            <option value="CANLI">Canlı</option>
+            <option value="Spot">Spot</option>
+          </select>
+          <button type="submit" class="px-4 py-1.5 bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-200 text-xs font-bold rounded transition">Ekle</button>
+        </form>
+      </div>
+      
+      <!-- Gemini Playout Co-Pilot -->
+      <div class="bg-zinc-950 border border-zinc-800 rounded-xl p-5 flex flex-col h-[320px]">
+        <h2 class="text-sm font-bold text-white uppercase tracking-wider mb-3 flex items-center gap-2 border-b border-zinc-800 pb-2">
+          <span>✨</span> Gemini Playout Co-Pilot (C# AI Assistant)
+        </h2>
+        
+        <!-- Chat body -->
+        <div id="chat-body" class="flex-grow overflow-y-auto space-y-3 pr-1 text-xs mb-3">
+          <div class="bg-zinc-900 p-3 rounded-lg border border-zinc-800/80">
+            <p class="text-amber-500 font-semibold mb-1">Co-Pilot Asistan:</p>
+            <p class="text-zinc-300 leading-relaxed">Merhaba! Ben BioPlayout AI Co-Pilot. Çalma listesini optimize etmek, RTÜK kurallarını kontrol etmek veya .NET C# VLC/NDI/CG mimarimiz hakkında soru sormak için her zaman buradayım!</p>
+          </div>
+        </div>
+        
+        <!-- Chat form -->
+        <form id="chat-form" class="flex gap-2">
+          <input type="text" id="chat-input" placeholder="Co-pilot'a sor: 'Şu anki çalma listesini optimize et'..." required class="bg-zinc-900 border border-zinc-800 rounded-lg px-3 py-2 text-xs flex-grow text-white placeholder-zinc-500 focus:outline-none focus:border-amber-500">
+          <button type="submit" id="chat-submit-btn" class="px-4 py-2 bg-amber-500 hover:bg-amber-400 text-black text-xs font-bold rounded-lg transition shadow">Gönder</button>
+        </form>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- Playout Event Logs Terminal -->
+  <section class="p-6 pt-0 max-w-7xl mx-auto w-full">
+    <div class="bg-zinc-950 border border-zinc-800 rounded-xl p-5">
+      <h2 class="text-sm font-bold text-white uppercase tracking-wider mb-3 flex items-center gap-2 border-b border-zinc-800 pb-2">
+        <span>⚙️</span> Real-Time Playout Logs Terminal
+      </h2>
+      <div id="logs-terminal" class="bg-zinc-900 rounded-lg p-4 h-40 overflow-y-auto border border-zinc-800/80 font-mono text-[11px] leading-relaxed space-y-1 text-zinc-400">
+        <!-- Logs injected dynamically -->
+      </div>
+    </div>
+  </section>
+
+  <!-- Footer -->
+  <footer class="border-t border-zinc-800 bg-zinc-950/40 py-4 text-center text-xs text-zinc-500">
+    <p>Bio Playout Suite v8.0 - Professional C# WinForms TV Playout Application. Developed for High-DPI, Low-Latency broadcasting.</p>
+  </footer>
+
+  <script>
+    // System clock simulation
+    function updateClock() {
+      const now = new Date();
+      const hours = String(now.getUTCHours()).padStart(2, '0');
+      const minutes = String(now.getUTCMinutes()).padStart(2, '0');
+      const seconds = String(now.getUTCSeconds()).padStart(2, '0');
+      document.getElementById('live-clock').innerText = `${hours}:${minutes}:${seconds} UTC`;
+    }
+    setInterval(updateClock, 1000);
+    updateClock();
+
+    // Fetch and update status
+    let playoutState = {};
+
+    async function fetchStatus() {
+      try {
+        const response = await fetch('/api/status');
+        const data = await response.json();
+        playoutState = data;
+        updateUI(data);
+      } catch (err) {
+        console.error('Error fetching playout status:', err);
+      }
+    }
+
+    async function fetchLogs() {
+      try {
+        const response = await fetch('/api/logs');
+        const data = await response.json();
+        updateLogsUI(data);
+      } catch (err) {
+        console.error('Error fetching logs:', err);
+      }
+    }
+
+    function formatTime(ms) {
+      const totalSec = Math.floor(ms / 1000);
+      const h = Math.floor(totalSec / 3600);
+      const m = Math.floor((totalSec % 3600) / 60);
+      const s = totalSec % 60;
+      return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    }
+
+    function updateUI(data) {
+      const pb = data.playback;
+      const hl = data.health;
+      const list = data.playlist;
+
+      // Header state indicators
+      const headerNdi = document.getElementById('header-ndi');
+      if (pb.isNdiEnabled) {
+        headerNdi.className = "flex items-center gap-1.5 text-xs px-2 py-1 rounded bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 font-bold mono";
+      } else {
+        headerNdi.className = "flex items-center gap-1.5 text-xs px-2 py-1 rounded bg-zinc-800 border border-zinc-700 text-zinc-500 font-bold mono";
+      }
+
+      const headerCg = document.getElementById('header-cg');
+      if (pb.isCgEnabled) {
+        headerCg.className = "flex items-center gap-1.5 text-xs px-2 py-1 rounded bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 font-bold mono";
+      } else {
+        headerCg.className = "flex items-center gap-1.5 text-xs px-2 py-1 rounded bg-zinc-800 border border-zinc-700 text-zinc-500 font-bold mono";
+      }
+
+      // Live monitor
+      const simTitle = document.getElementById('sim-title');
+      const simCategory = document.getElementById('sim-category');
+      const simRtukOverlay = document.getElementById('sim-rtuk-overlay');
+      const playerTime = document.getElementById('player-time');
+      const videoProgress = document.getElementById('video-progress');
+      const videoMidState = document.getElementById('video-mid-state');
+
+      if (pb.currentItem) {
+        simTitle.innerText = pb.currentItem.title;
+        simCategory.innerText = `${pb.currentItem.category} | ${pb.currentItem.path}`;
+        
+        // Show progress bar
+        const pct = (pb.playbackPositionMs / pb.currentItem.duration) * 100;
+        videoProgress.style.width = `${pct}%`;
+        playerTime.innerText = `${formatTime(pb.playbackPositionMs)} / ${formatTime(pb.currentItem.duration)}`;
+
+        // Inject dynamic RTÜK rating symbols in monitor
+        let ratingHtml = '';
+        if (pb.currentItem.rtukRating && pb.currentItem.rtukRating !== 'Genel') {
+          ratingHtml += `<span class="bg-red-500 text-white font-black px-2 py-0.5 rounded text-[10px] border border-red-400/20 shadow-md">${pb.currentItem.rtukRating}</span>`;
+        }
+        if (pb.currentItem.rtukViolence) {
+          ratingHtml += `<span class="bg-amber-600 text-white font-black px-1.5 py-0.5 rounded text-[10px] border border-amber-400/20 shadow-md" title="Şiddet / Korku">💥</span>`;
+        }
+        if (pb.currentItem.rtukSexuality) {
+          ratingHtml += `<span class="bg-amber-600 text-white font-black px-1.5 py-0.5 rounded text-[10px] border border-amber-400/20 shadow-md" title="Cinsellik">🔞</span>`;
+        }
+        if (pb.currentItem.rtukNegative) {
+          ratingHtml += `<span class="bg-amber-600 text-white font-black px-1.5 py-0.5 rounded text-[10px] border border-amber-400/20 shadow-md" title="Olumsuz Örnek">🚬</span>`;
+        }
+        if (pb.currentItem.isRtukSpot) {
+          ratingHtml += `<span class="bg-blue-600 text-white font-extrabold px-2 py-0.5 rounded text-[9px] uppercase tracking-wider shadow-md">KAMU SPOTU</span>`;
+        }
+        simRtukOverlay.innerHTML = ratingHtml;
+      } else {
+        simTitle.innerText = "YAYIN DIŞI (Siyah Ekran / Dolgu Bekleniyor)";
+        simCategory.innerText = "Playlist Boş";
+        simRtukOverlay.innerHTML = '';
+        videoProgress.style.width = '0%';
+        playerTime.innerText = '00:00:00 / 00:00:00';
+      }
+
+      // Middle state paused visual overlay
+      if (pb.isPlaying) {
+        videoMidState.className = "self-center flex flex-col items-center gap-2 opacity-0 transition-opacity pointer-events-none";
+      } else {
+        videoMidState.className = "self-center flex flex-col items-center gap-2 opacity-100 transition-opacity";
+      }
+
+      // Update button highlights
+      document.getElementById('btn-mute').innerHTML = `<span id="mute-icon">${pb.localPgmVolumeMuted ? '🔇' : '🔊'}</span> ${pb.localPgmVolumeMuted ? 'Sesi Aç' : 'Ses Kıs'}`;
+      document.getElementById('btn-mute').className = pb.localPgmVolumeMuted ? "px-3.5 py-2.5 rounded bg-red-500 text-black hover:bg-red-400 font-bold transition text-xs flex items-center gap-1.5" : "px-3.5 py-2.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition text-xs font-semibold border border-zinc-700/50 flex items-center gap-1.5";
+
+      // Health Indicators UI mapping
+      updateHealthCardUI('health-cpu', hl.cpu, parseFloat(hl.cpu) > 40 ? 'text-amber-500' : 'text-emerald-400');
+      updateHealthCardUI('health-ram', hl.ram, parseFloat(hl.ram) > 600 ? 'text-amber-500' : 'text-emerald-400');
+      updateHealthCardUI('health-disk', hl.disk, 'text-emerald-400');
+      updateHealthCardUI('health-vlc', hl.vlc, hl.vlc === 'YAYINDA' ? 'text-emerald-400' : 'text-zinc-500');
+      updateHealthCardUI('health-ndi', hl.ndi, hl.ndi === 'AKTİF' ? 'text-emerald-400 font-bold' : 'text-zinc-500 font-normal');
+      updateHealthCardUI('health-cg', hl.cg, hl.cg === 'AKTİF' ? 'text-emerald-400 font-bold' : 'text-zinc-500 font-normal');
+      updateHealthCardUI('health-next', hl.nextMedia, hl.nextMedia === 'TAMAM' ? 'text-emerald-400' : 'text-red-400');
+      updateHealthCardUI('health-audio', hl.audio, hl.audio === 'NORMAL' ? 'text-emerald-400' : 'text-amber-500');
+      updateHealthCardUI('health-network', hl.network, 'text-emerald-400');
+
+      // Playlist UI
+      const playlistContainer = document.getElementById('playlist-container');
+      playlistContainer.innerHTML = '';
+      list.forEach((item, index) => {
+        const isCurrent = index === pb.currentItemIndex;
+        const div = document.createElement('div');
+        
+        div.className = `p-3 rounded-lg flex items-center justify-between transition border ${isCurrent ? 'bg-amber-500/10 border-amber-500 text-white shadow-lg' : 'bg-zinc-900/40 border-zinc-800 hover:border-zinc-700 text-zinc-300'}`;
+        
+        // RTÜK badge display
+        let badgeHtml = '';
+        if (item.isRtukSpot) {
+          badgeHtml += `<span class="bg-blue-600/15 border border-blue-500/20 text-blue-400 px-1.5 py-0.5 rounded text-[9px] uppercase font-bold mr-1.5 tracking-wider">SPOT</span>`;
+        } else if (item.rtukRating && item.rtukRating !== 'Genel') {
+          badgeHtml += `<span class="bg-red-500/10 border border-red-500/20 text-red-400 px-1.5 py-0.5 rounded text-[9px] font-black mr-1.5">${item.rtukRating}</span>`;
+        }
+        
+        div.innerHTML = `
+          <div class="flex items-center gap-3 cursor-pointer flex-grow" onclick="selectPlaylistItem(${index})">
+            <span class="text-xs font-bold text-zinc-500 mono w-4">${index + 1}</span>
+            <div class="truncate">
+              <div class="flex items-center gap-1.5">
+                ${badgeHtml}
+                <span class="font-bold text-xs truncate max-w-[200px]">${item.title}</span>
+              </div>
+              <span class="text-[10px] text-zinc-500 font-medium mono">${item.category} | ${formatTime(item.duration)}</span>
+            </div>
+          </div>
+          <div class="flex items-center gap-2">
+            ${isCurrent ? '<span class="text-amber-500 text-xs px-2 py-0.5 rounded bg-amber-500/10 font-bold mono border border-amber-500/20 animate-pulse">ON AIR</span>' : ''}
+            <button onclick="deletePlaylistItem(${item.id})" class="text-zinc-500 hover:text-red-400 transition p-1.5 text-xs" title="Sil">🗑️</button>
+          </div>
+        `;
+        playlistContainer.appendChild(div);
+      });
+    }
+
+    function updateHealthCardUI(id, val, colorClass) {
+      const el = document.getElementById(id);
+      el.innerText = val;
+      el.className = `text-xl font-bold ${colorClass}`;
+    }
+
+    function updateLogsUI(data) {
+      const term = document.getElementById('logs-terminal');
+      term.innerHTML = '';
+      data.forEach(log => {
+        const div = document.createElement('div');
+        const d = new Date(log.time);
+        const timeStr = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+        
+        let typeColor = 'text-zinc-500';
+        if (log.type === 'PLAYOUT') typeColor = 'text-amber-400 font-semibold';
+        else if (log.type === 'CONTROL') typeColor = 'text-blue-400';
+        else if (log.type === 'SQLITE') typeColor = 'text-indigo-400';
+        else if (log.type === 'NDI') typeColor = 'text-emerald-400';
+        else if (log.type === 'AUDIO' && log.message.includes('SESSİZ')) typeColor = 'text-red-400 font-bold';
+        
+        div.innerHTML = `<span class="text-zinc-600">[${timeStr}]</span> <span class="${typeColor} mono">[${log.type}]</span> <span class="text-zinc-300 font-medium">${log.message}</span>`;
+        term.appendChild(div);
+      });
+    }
+
+    // Actions
+    async function sendControl(action, value = null) {
+      try {
+        await fetch('/api/control', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action, value })
+        });
+        fetchStatus();
+        fetchLogs();
+      } catch (err) {
+        console.error('Error sending control action:', err);
+      }
+    }
+
+    async function selectPlaylistItem(idx) {
+      sendControl('setIndex', idx);
+    }
+
+    async function deletePlaylistItem(id) {
+      try {
+        await fetch('/api/playlist', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'delete', id })
+        });
+        fetchStatus();
+        fetchLogs();
+      } catch (err) {
+        console.error('Error deleting playlist item:', err);
+      }
+    }
+
+    // Control hooks
+    document.getElementById('btn-play').addEventListener('click', () => sendControl('play'));
+    document.getElementById('btn-pause').addEventListener('click', () => sendControl('pause'));
+    document.getElementById('btn-stop').addEventListener('click', () => sendControl('stop'));
+    document.getElementById('btn-next').addEventListener('click', () => sendControl('next'));
+    document.getElementById('btn-prev').addEventListener('click', () => sendControl('prev'));
+    document.getElementById('btn-mute').addEventListener('click', () => sendControl('toggleMute'));
+    document.getElementById('btn-toggle-ndi').addEventListener('click', () => sendControl('toggleNdi'));
+    document.getElementById('btn-toggle-cg').addEventListener('click', () => sendControl('toggleCg'));
+    document.getElementById('btn-trigger-spot').addEventListener('click', () => sendControl('addSpot'));
+
+    // Form: Add Media
+    document.getElementById('add-media-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const title = document.getElementById('add-title').value;
+      const category = document.getElementById('add-category').value;
+      const item = {
+        title,
+        category,
+        path: `C:\\Yayinlar\\Imported\\${title.toLowerCase().replace(/\\s+/g, '_')}.mp4`,
+        durationSeconds: category === 'Reklam' || category === 'Spot' ? 30 : 300,
+        rtukRating: category === 'Dizi' ? '7+' : 'Genel'
+      };
+      
+      try {
+        await fetch('/api/playlist', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'add', item })
+        });
+        document.getElementById('add-title').value = '';
+        fetchStatus();
+        fetchLogs();
+      } catch (err) {
+        console.error('Error adding playlist item:', err);
+      }
+    });
+
+    // Form: Gemini Chat
+    const chatForm = document.getElementById('chat-form');
+    const chatInput = document.getElementById('chat-input');
+    const chatBody = document.getElementById('chat-body');
+    const chatSubmitBtn = document.getElementById('chat-submit-btn');
+
+    chatForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const text = chatInput.value.trim();
+      if (!text) return;
+
+      // Append user msg
+      const userDiv = document.createElement('div');
+      userDiv.className = "bg-zinc-800 p-2.5 rounded-lg border border-zinc-700/50 self-end text-right";
+      userDiv.innerHTML = `<p class="text-zinc-400 font-bold mb-0.5">Siz:</p><p class="text-white">${text}</p>`;
+      chatBody.appendChild(userDiv);
+      chatInput.value = '';
+      chatBody.scrollTop = chatBody.scrollHeight;
+
+      // Loading state
+      chatSubmitBtn.disabled = true;
+      chatSubmitBtn.innerText = "Düşünüyor...";
+
+      try {
+        const response = await fetch('/api/gemini/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prompt: text })
+        });
+        const data = await response.json();
+        
+        // Append co-pilot response
+        const aiDiv = document.createElement('div');
+        aiDiv.className = "bg-zinc-900 p-3 rounded-lg border border-zinc-800/80";
+        aiDiv.innerHTML = `<p class="text-amber-500 font-semibold mb-1">Co-Pilot Asistan:</p><p class="text-zinc-300 leading-relaxed whitespace-pre-line">${data.reply}</p>`;
+        chatBody.appendChild(aiDiv);
+        chatBody.scrollTop = chatBody.scrollHeight;
+      } catch (err) {
+        console.error('Chat error:', err);
+      } finally {
+        chatSubmitBtn.disabled = false;
+        chatSubmitBtn.innerText = "Gönder";
+      }
+    });
+
+    // Auto-update loops
+    setInterval(fetchStatus, 1500);
+    setInterval(fetchLogs, 3000);
+    fetchStatus();
+    fetchLogs();
+  </script>
+</body>
+</html>

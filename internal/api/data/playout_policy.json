@@ -1,0 +1,11 @@
+{
+  "playlist_loop_enabled": false,
+  "end_of_list_mode": "filler",
+  "fill_gaps_with_filler": true,
+  "interrupt_long_programs_for_psa": true,
+  "long_program_min_sec": 2400,
+  "psa_interval_min": 45,
+  "show_weather_on_filler": true,
+  "stall_timeout_sec": 12,
+  "auto_build_24h_on_start": false
+}

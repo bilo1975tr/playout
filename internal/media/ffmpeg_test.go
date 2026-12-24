@@ -1,0 +1,451 @@
+package media
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"bioplayout-go/internal/config"
+	"bioplayout-go/internal/domain"
+)
+
+func TestBuildArgsWithLogoAndTrim(t *testing.T) {
+	tmpDir := t.TempDir()
+	logoPath := filepath.Join(tmpDir, "logo.png")
+	if err := os.WriteFile(logoPath, []byte("png"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := NewFFmpegEngine(config.MediaConfig{
+		FFmpegBinary: "ffmpeg",
+		OutputMode:   "hls",
+		OutputTarget: filepath.Join(tmpDir, "hls", "live.m3u8"),
+		Resolution:   "1920x1080",
+		FPS:          25,
+		VideoBitrate: "4500k",
+		AudioBitrate: "192k",
+	})
+
+	args, err := eng.BuildArgs(PlayRequest{
+		Item: domain.PlaylistItem{
+			ID:          "1",
+			Title:       "Test Program",
+			Source:      "test.mp4",
+			InMs:        2000,
+			OutMs:       12000,
+			DurationSec: 10,
+		},
+		Overlay: domain.OverlayConfig{
+			EffectiveLogoShow: true,
+			Logo: domain.LogoConfig{
+				Enabled:  true,
+				Path:     logoPath,
+				Position: domain.LogoTopRight,
+				Scale:    0.10,
+				Opacity:  0.85,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildArgs failed: %v", err)
+	}
+
+	joined := strings.Join(args, " ")
+	for _, mustContain := range []string{
+		"-ss 2.000",
+		"-t 10.000",
+		"-i test.mp4",
+		"-i " + logoPath,
+		"overlay=main_w-overlay_w-48:27",
+		"-c:a aac -ac 2",
+		"-f hls -hls_time 0.5",
+	} {
+		if !strings.Contains(joined, mustContain) {
+			t.Errorf("expected FFmpeg args to contain %q, got: %s", mustContain, joined)
+		}
+	}
+}
+
+func TestBuildArgsMultiOutputSimulcast(t *testing.T) {
+	tmpDir := t.TempDir()
+	eng := NewFFmpegEngine(config.MediaConfig{
+		Resolution: "1920x1080",
+		FPS:        30,
+		HLSDir:     filepath.Join(tmpDir, "hls"),
+		Outputs: []domain.OutputTarget{
+			{ID: "hls", Name: "HLS", Type: "hls", Enabled: true, URL: filepath.Join(tmpDir, "hls", "live.m3u8")},
+			{ID: "fb", Name: "Facebook", Type: "facebook", Enabled: true, URL: "rtmps://live-api-s.facebook.com:443/rtmp", StreamKey: "FB_KEY"},
+			{ID: "yt", Name: "YouTube", Type: "youtube", Enabled: true, URL: "rtmp://a.rtmp.youtube.com/live2", StreamKey: "YT_KEY"},
+			{ID: "udp", Name: "UDP MPEG-TS", Type: "udp", Enabled: true, URL: "udp://239.0.0.1:1234"},
+		},
+	})
+
+	args, err := eng.BuildArgs(PlayRequest{
+		Item: domain.PlaylistItem{Source: "rtmp://10.0.0.5/live/cam1"},
+	})
+	if err != nil {
+		t.Fatalf("BuildArgs failed: %v", err)
+	}
+
+	joined := strings.Join(args, " ")
+	for _, mustContain := range []string{
+		"-fflags +genpts+discardcorrupt",
+		"-i rtmp://10.0.0.5/live/cam1",
+		"-c:a aac -ac 2",
+		"-flags +global_header -f tee",
+		"hls_time=0.5",
+		"rtmps://live-api-s.facebook.com:443/rtmp/FB_KEY",
+		"rtmp://a.rtmp.youtube.com/live2/YT_KEY",
+		"[f=mpegts:bsfs/v=dump_extra:mpegts_flags=resend_headers:onfail=ignore]udp://239.0.0.1:1234?pkt_size=1316",
+	} {
+		if !strings.Contains(joined, mustContain) {
+			t.Errorf("expected multi-output args to contain %q, got: %s", mustContain, joined)
+		}
+	}
+
+	if got := ensureUDPPacketSize("udp://@239.0.0.1:1234"); got != "udp://239.0.0.1:1234?pkt_size=1316" {
+		t.Fatalf("expected ensureUDPPacketSize to strip @ for FFmpeg sender, got %q", got)
+	}
+}
+
+func TestBuildArgsSilentVideoInjectsNullAudio(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not available")
+	}
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		t.Skip("ffprobe not available")
+	}
+
+	tmpDir := t.TempDir()
+	silentVideo := filepath.Join(tmpDir, "silent.mp4")
+	if out, err := exec.Command("ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=black:s=320x180:d=1", "-c:v", "libx264", "-an", silentVideo).CombinedOutput(); err != nil {
+		t.Fatalf("failed to generate test silent video: %v (%s)", err, string(out))
+	}
+
+	logoPath := filepath.Join(tmpDir, "logo.png")
+	if err := os.WriteFile(logoPath, []byte("png"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := NewFFmpegEngine(config.MediaConfig{
+		FFmpegBinary: "ffmpeg",
+		HLSDir:       filepath.Join(tmpDir, "hls"),
+		Outputs: []domain.OutputTarget{
+			{ID: "hls", Name: "HLS", Type: "hls", Enabled: true, URL: filepath.Join(tmpDir, "hls", "live.m3u8")},
+			{ID: "udp", Name: "UDP", Type: "udp", Enabled: true, URL: "udp://239.0.0.1:1234"},
+		},
+	})
+
+	args, err := eng.BuildArgs(PlayRequest{
+		Item: domain.PlaylistItem{Source: silentVideo, DurationSec: 1},
+		Overlay: domain.OverlayConfig{
+			EffectiveLogoShow: true,
+			Logo: domain.LogoConfig{
+				Enabled:  true,
+				Path:     logoPath,
+				Position: domain.LogoTopRight,
+				Scale:    0.10,
+				Opacity:  0.90,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildArgs failed: %v", err)
+	}
+
+	joined := strings.Join(args, " ")
+	for _, mustContain := range []string{
+		"anullsrc=channel_layout=stereo:sample_rate=48000",
+		"-map 1:a -shortest",
+		"[2:v]scale=",
+	} {
+		if !strings.Contains(joined, mustContain) {
+			t.Errorf("expected silent-video args to contain %q, got: %s", mustContain, joined)
+		}
+	}
+}
+
+func TestSourceClassifier(t *testing.T) {
+	r := NewDefaultResolver("yt-dlp")
+	cases := map[string]SourceKind{
+		"rtmp://server/live/key":            KindRTMP,
+		"ndi://STUDIO_CAM_1":                KindNDI,
+		"https://www.youtube.com/watch?v=1": KindYouTube,
+		"https://youtu.be/abc":              KindYouTube,
+		"srt://1.2.3.4:9000":                KindSRT,
+		"https://cdn.example.com/a.m3u8":    KindHLS,
+		"data/media/clip.mp4":               KindFile,
+	}
+	for src, expected := range cases {
+		if got := r.Classify(src); got != expected {
+			t.Errorf("Classify(%q) = %s, want %s", src, got, expected)
+		}
+	}
+}
+
+func TestBuildArgsBurnsAllBroadcastOverlays(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not available")
+	}
+
+	tmpDir := t.TempDir()
+	logoPath := filepath.Join(tmpDir, "logo.png")
+	if err := EnsureDefaultLogo(logoPath); err != nil {
+		t.Fatal(err)
+	}
+
+	hlsDir := filepath.Join(tmpDir, "C:hls_dir")
+	hlsPath := filepath.Join(hlsDir, "live.m3u8")
+	tsOut := filepath.Join(tmpDir, "out.ts")
+	eng := NewFFmpegEngine(config.MediaConfig{
+		FFmpegBinary: "ffmpeg",
+		Resolution:   "1280x720",
+		FPS:          25,
+		HLSDir:       hlsDir,
+		Outputs: []domain.OutputTarget{
+			{ID: "hls", Name: "HLS", Type: "hls", Enabled: true, URL: hlsPath},
+			{ID: "udp", Name: "TS File", Type: "udp", Enabled: true, URL: tsOut},
+		},
+	})
+
+	args, err := eng.BuildArgs(PlayRequest{
+		UseTestSrc:     true,
+		StartOffsetSec: 0,
+		Item: domain.PlaylistItem{
+			ID:          "ov-1",
+			Title:       "Overlay Test",
+			DurationSec: 1,
+		},
+		Overlay: domain.OverlayConfig{
+			EffectiveLogoShow: true,
+			GlobalScale:       1.0,
+			Logo: domain.LogoConfig{
+				Enabled:  true,
+				Path:     logoPath,
+				Position: domain.LogoTopRight,
+				Scale:    0.10,
+				Opacity:  0.9,
+			},
+			Clock: domain.ClockConfig{
+				Visible:  true,
+				Timezone: "Europe/Istanbul",
+			},
+			Weather: domain.WeatherOverlayConfig{
+				Visible:         true,
+				RotationSeconds: 8,
+			},
+			LowerThird: domain.LowerThirdConfig{
+				Visible:     true,
+				Title:       "CANLI BAĞLANTI",
+				Subtitle:    "İstanbul Beşiktaş",
+				DurationSec: 10,
+			},
+			Ticker: domain.TickerConfig{
+				Visible:   true,
+				Mode:      "news_weather_loop",
+				NewsItems: []string{"TRT Haber: Türkiye ekonomisi büyüdü", "NTV: İstanbul sağanak uyarısı"},
+				Speed:     75,
+				Position:  "bottom",
+			},
+			EmergencyActive: true,
+			EmergencyBanner: "ACİL DURUM DUYURUSU",
+		},
+		Weather: &domain.WeatherData{
+			City:      "Tekirdağ",
+			District:  "Süleymanpaşa",
+			TempC:     9,
+			Condition: "Parçalı Bulutlu",
+			Humidity:  70,
+			WindKmh:   12,
+		},
+		WeatherCities: []domain.WeatherData{
+			{City: "Tekirdağ", District: "Süleymanpaşa", TempC: 9, Condition: "Parçalı Bulutlu", Humidity: 70, WindKmh: 12},
+			{City: "İstanbul", District: "Kadıköy", TempC: 11, Condition: "Açık", Humidity: 62, WindKmh: 18},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildArgs failed: %v", err)
+	}
+
+	if got := escapeFFmpegFilterPath(`C:\Windows\Fonts\segoeuib.ttf`); got != `'C\:/Windows/Fonts/segoeuib.ttf'` {
+		t.Fatalf("unexpected Windows filter path escape: %s", got)
+	}
+
+	joined := strings.Join(args, " ")
+	for _, mustContain := range []string{
+		"localtime",
+		`C\:hls_dir/`,
+		"weather_l_0.txt'",
+		"weather_l_1.txt'",
+		"lt_title.txt'",
+		"ticker.txt'",
+		"emergency.txt'",
+		"expansion=none",
+		"overlay=",
+		"-map [vout]",
+	} {
+		if !strings.Contains(joined, mustContain) {
+			t.Errorf("expected burned-in overlay args to contain %q, got: %s", mustContain, joined)
+		}
+	}
+
+	// Execute FFmpeg for 1s to verify filter_complex syntax runs cleanly with exit code 0 and zero drawtext warnings.
+	out, err := exec.Command("ffmpeg", args...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("ffmpeg burned-in overlay run failed: %v\nOutput:\n%s", err, string(out))
+	}
+	outStr := string(out)
+	for _, bad := range []string{"requires at most", "Invalid argument", "Error initializing"} {
+		if strings.Contains(outStr, bad) {
+			t.Fatalf("ffmpeg emitted fatal/warning drawtext diagnostic %q:\n%s", bad, outStr)
+		}
+	}
+}
+
+func TestTwoStageArgsTickerPhaseAndContentRules(t *testing.T) {
+	tmpDir := t.TempDir()
+	eng := NewFFmpegEngine(config.MediaConfig{
+		FFmpegBinary: "ffmpeg",
+		Resolution:   "1280x720",
+		FPS:          25,
+		HLSDir:       tmpDir,
+		Outputs: []domain.OutputTarget{
+			{ID: "hls", Name: "HLS", Type: "hls", Enabled: true, URL: filepath.Join(tmpDir, "live.m3u8")},
+		},
+	})
+
+	// 1. Stage 1 feeder args include ResumeOffsetSec / InMs and MPEG-TS output offset.
+	feederArgs, err := eng.BuildFeederArgs(PlayRequest{
+		Item: domain.PlaylistItem{
+			ID:              "film-part2",
+			Title:           "Sinema Devam",
+			Source:          "film.mp4",
+			ResumeOffsetSec: 2700.0,
+		},
+	}, 42.5)
+	if err != nil {
+		t.Fatalf("BuildFeederArgs failed: %v", err)
+	}
+	fJoined := strings.Join(feederArgs, " ")
+	for _, want := range []string{"-ss 2700.000", "-output_ts_offset 42.500", "-f mpegts pipe:1"} {
+		if !strings.Contains(fJoined, want) {
+			t.Errorf("expected BuildFeederArgs to contain %q, got: %s", want, fJoined)
+		}
+	}
+
+	// 2. Stage 2 master args preserve TickerOffsetSec so ticker never resets on transitions.
+	masterArgs, err := eng.BuildMasterArgs(PlayRequest{
+		TickerOffsetSec: 120.5,
+		Weather:         &domain.WeatherData{City: "İstanbul", TempC: 18, Condition: "Açık"},
+		Overlay: domain.OverlayConfig{
+			TickerEpochUnix:      1700000000,
+			EffectiveTickerShow:  true,
+			EffectiveWeatherShow: true,
+			Ticker: domain.TickerConfig{
+				Visible:   true,
+				Mode:      "manual",
+				Items:     []string{"KESİNTİSİZ HABER AKIŞI"},
+				Speed:     75,
+				Position:  "bottom",
+			},
+			Weather: domain.WeatherOverlayConfig{
+				Visible:      false,
+				ShowOnFiller: true,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildMasterArgs failed: %v", err)
+	}
+	mJoined := strings.Join(masterArgs, " ")
+	for _, want := range []string{"-f mpegts -i pipe:0", "(t+120.500)", "weather_l_0.txt", "ticker.txt"} {
+		if !strings.Contains(mJoined, want) {
+			t.Errorf("expected BuildMasterArgs to contain %q, got: %s", want, mJoined)
+		}
+	}
+
+	// 3. When EffectiveTickerShow is false (e.g. Ad/PSA/Bumper), ticker filter is omitted.
+	hiddenArgs, err := eng.BuildMasterArgs(PlayRequest{
+		TickerOffsetSec: 180.0,
+		Overlay: domain.OverlayConfig{
+			TickerEpochUnix:     1700000000,
+			EffectiveTickerShow: false,
+			Ticker: domain.TickerConfig{
+				Visible:  true,
+				Mode:     "manual",
+				Items:    []string{"GİZLENMELİ"},
+				Speed:    75,
+				Position: "bottom",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildMasterArgs hidden ticker failed: %v", err)
+	}
+	if strings.Contains(strings.Join(hiddenArgs, " "), "ticker.txt") {
+		t.Fatalf("expected ticker.txt to be omitted when EffectiveTickerShow=false")
+	}
+}
+
+func TestExternalHLSM3U8RealtimePacingAndPTSReset(t *testing.T) {
+	tmpDir := t.TempDir()
+	eng := NewFFmpegEngine(config.MediaConfig{
+		FFmpegBinary: "ffmpeg",
+		DryRunFFmpeg: true,
+		Resolution:   "1920x1080",
+		FPS:          25,
+		VideoBitrate: "4500k",
+		HLSDir:       tmpDir,
+		Outputs: []domain.OutputTarget{
+			{ID: "hls", Name: "HLS", Type: "hls", Enabled: true, URL: filepath.Join(tmpDir, "live.m3u8")},
+		},
+	})
+
+	feederArgs, err := eng.BuildFeederArgs(PlayRequest{
+		Item: domain.PlaylistItem{
+			ID:        "ext-hls-1",
+			Title:     "Harici M3U8 Yayını",
+			Source:    "https://cdn.example.com/live/channel.m3u8",
+			MediaType: domain.MediaTypeLive,
+		},
+	}, 0.1)
+	if err != nil {
+		t.Fatalf("BuildFeederArgs failed: %v", err)
+	}
+	fJoined := strings.Join(feederArgs, " ")
+	for _, want := range []string{
+		"-re",
+		"-fflags +genpts+discardcorrupt",
+		"setpts=PTS-STARTPTS",
+		"asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0",
+		"-tune zerolatency",
+	} {
+		if !strings.Contains(fJoined, want) {
+			t.Errorf("expected HLS feeder args to contain %q, got: %s", want, fJoined)
+		}
+	}
+	for _, forbid := range []string{"-reconnect_streamed", "-rw_timeout", "-http_persistent", "-thread_queue_size"} {
+		if strings.Contains(fJoined, forbid) {
+			t.Errorf("did not expect HLS feeder args to contain %q, got: %s", forbid, fJoined)
+		}
+	}
+
+	masterArgs, err := eng.BuildMasterArgs(PlayRequest{
+		Item: domain.PlaylistItem{ID: "ext-hls-1"},
+	})
+	if err != nil {
+		t.Fatalf("BuildMasterArgs failed: %v", err)
+	}
+	mJoined := strings.Join(masterArgs, " ")
+	for _, want := range []string{
+		"-analyzeduration 1000000 -probesize 1000000",
+		"-bufsize 9000k",
+	} {
+		if !strings.Contains(mJoined, want) {
+			t.Errorf("expected Stage-2 master args to contain %q, got: %s", want, mJoined)
+		}
+	}
+}
+

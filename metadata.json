@@ -1,0 +1,6 @@
+{
+  "name": "Bio Playout v8.0 - C# Edition",
+  "description": "Professional Native C# TV Playout System (Easy OnAir Style) with VLC Engine, NDI Support, and Advanced Preview.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
