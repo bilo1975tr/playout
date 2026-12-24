@@ -282,7 +282,37 @@ func (e *Engine) tick(now time.Time) {
 		}
 	}
 
-	if elapsed >= dur {
+	// Prewarm the next sequential item in the background (e.g. 1080p HD YouTube cache)
+	// so transitions happen instantly without stalling.
+	if len(e.playlist) > 1 {
+		nextIdx := -1
+		if e.currentIndex+1 < len(e.playlist) {
+			nextIdx = e.currentIndex + 1
+		} else if e.policy.PlaylistLoopEnabled {
+			nextIdx = 0
+		}
+		if nextIdx >= 0 && nextIdx != e.currentIndex {
+			if pw, ok := e.media.(interface{ Prewarm(string) }); ok {
+				pw.Prewarm(e.playlist[nextIdx].Source)
+			}
+		}
+	}
+
+	// For recorded videos (VOD), let FFmpeg's real EOF (handleMediaItemEnded) trigger the switch
+	// so startup buffering never cuts off the end of the video early; keep a +30s safety cap.
+	isVOD := cur.MediaType != domain.MediaTypeLive
+	if isVOD && e.media != nil && e.media.Resolver() != nil {
+		kind := e.media.Resolver().Classify(cur.Source)
+		if kind == media.KindRTMP || kind == media.KindSRT || kind == media.KindUDP || kind == media.KindRTSP || kind == media.KindHLS || kind == media.KindNDI {
+			isVOD = false
+		}
+	}
+	cutoffDur := dur
+	if isVOD {
+		cutoffDur = dur + 30
+	}
+
+	if elapsed >= cutoffDur {
 		e.mu.Unlock()
 		e.advanceOnCompletion(now, cur.ID, "Otomatik sıradaki öğeye geçiş")
 		return
@@ -514,6 +544,9 @@ func (e *Engine) AddItem(item domain.PlaylistItem) domain.PlaylistItem {
 	e.playlist = append(e.playlist, item)
 	e.savePlaylistLocked()
 	e.mu.Unlock()
+	if pw, ok := e.media.(interface{ Prewarm(string) }); ok {
+		pw.Prewarm(item.Source)
+	}
 	e.notify()
 	return item
 }

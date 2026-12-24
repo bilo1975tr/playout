@@ -85,6 +85,7 @@ type FFmpegEngine struct {
 	lastMasterCmd   string
 	lastFeederCmd   string
 	hlsProxy        *hlsProxy
+	ytCache         *ytCache
 	stderrLines     []string
 	warnings        []string
 }
@@ -255,10 +256,11 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 
 		isPushLive := kind == KindRTMP || kind == KindSRT || kind == KindUDP || kind == KindRTSP || kind == KindNDI
 		isNetworkPull := kind == KindHLS || kind == KindHTTP
+		isPipe := strings.HasPrefix(strings.ToLower(resolvedSource), "pipe:")
 		if !isPushLive {
 			args = append(args, "-re")
 		}
-		if isPushLive || isNetworkPull {
+		if isPushLive || isNetworkPull || isPipe {
 			args = append(args, "-fflags", "+genpts+discardcorrupt")
 			if kind == KindHTTP {
 				args = append(args, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5")
@@ -270,7 +272,7 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 				args = append(args, "-rtsp_transport", "tcp")
 			}
 		}
-		if !isPushLive && kind != KindHLS {
+		if !isPushLive && kind != KindHLS && !isPipe {
 			if req.Loop {
 				args = append(args, "-stream_loop", "-1")
 			}
@@ -326,9 +328,11 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 		nextInputIdx = 2
 	}
 
+	html5Overlay := strings.EqualFold(e.cfg.OverlayMode, "html5")
+
 	// Optional logo PNG input
 	logoInputIdx := -1
-	if req.Overlay.EffectiveLogoShow && req.Overlay.Logo.Path != "" {
+	if !html5Overlay && req.Overlay.EffectiveLogoShow && req.Overlay.Logo.Path != "" {
 		if _, err := os.Stat(req.Overlay.Logo.Path); err == nil {
 			logoInputIdx = nextInputIdx
 			nextInputIdx++
@@ -336,8 +340,7 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 		}
 	}
 
-	// Video scaling filter according to AspectMode ("fit", "fill", "stretch") + all broadcast overlays
-	// burned directly into the encoded video so HLS, UDP/VLC, SRT, RTMP, and NDI all show identical graphics.
+	// Video scaling filter according to AspectMode ("fit", "fill", "stretch") + optional burn-in overlays
 	var baseFilter string
 	switch profile.AspectMode {
 	case "fill":
@@ -348,9 +351,13 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 		baseFilter = fmt.Sprintf("[0:v]scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,fps=%d,format=yuv420p[base]", width, height, width, height, fps)
 	}
 
-	overlayDir := resolveOverlayAssetDir(hlsDir)
-	filterComplex, finalVideoLabel := buildBroadcastFilterComplex(baseFilter, width, height, logoInputIdx, req, overlayDir)
-	args = append(args, "-filter_complex", filterComplex, "-map", "["+finalVideoLabel+"]")
+	if html5Overlay {
+		args = append(args, "-filter_complex", baseFilter, "-map", "[base]")
+	} else {
+		overlayDir := resolveOverlayAssetDir(hlsDir)
+		filterComplex, finalVideoLabel := buildBroadcastFilterComplex(baseFilter, width, height, logoInputIdx, req, overlayDir)
+		args = append(args, "-filter_complex", filterComplex, "-map", "["+finalVideoLabel+"]")
+	}
 
 	if useLavfi {
 		args = append(args, "-map", "1:a")
@@ -421,8 +428,9 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 		args = append(args,
 			"-f", "hls",
 			"-hls_time", "0.5",
-			"-hls_list_size", "8",
-			"-hls_flags", "delete_segments+independent_segments",
+			"-hls_list_size", "24",
+			"-hls_delete_threshold", "8",
+			"-hls_flags", "delete_segments+independent_segments+temp_file",
 			target,
 		)
 		return args, nil
@@ -443,7 +451,7 @@ func buildOutputBranch(o domain.OutputTarget, hlsDir string, caps domain.MediaCa
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return "", "", fmt.Errorf("HLS dizini oluşturulamadı: %w", err)
 		}
-		return fmt.Sprintf("[f=hls:hls_time=0.5:hls_list_size=8:hls_flags=delete_segments+independent_segments:onfail=ignore]%s", target), "", nil
+		return fmt.Sprintf("[f=hls:hls_time=0.5:hls_list_size=24:hls_delete_threshold=8:hls_flags=delete_segments+independent_segments+temp_file:onfail=ignore]%s", target), "", nil
 
 	case "youtube", "facebook", "twitch", "rtmp":
 		dest := combineRTMPDest(o.Type, o.URL, o.StreamKey)
@@ -555,10 +563,11 @@ func (e *FFmpegEngine) BuildFeederArgs(req PlayRequest, tsOffsetSec float64) ([]
 		}
 		isPushLive := kind == KindRTMP || kind == KindSRT || kind == KindUDP || kind == KindRTSP || kind == KindNDI
 		isNetworkPull := kind == KindHLS || kind == KindHTTP
+		isPipe := strings.HasPrefix(strings.ToLower(resolvedSource), "pipe:")
 		if !isPushLive {
 			args = append(args, "-re")
 		}
-		if isPushLive || isNetworkPull {
+		if isPushLive || isNetworkPull || isPipe {
 			args = append(args, "-fflags", "+genpts+discardcorrupt")
 			if kind == KindHTTP {
 				args = append(args, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5")
@@ -570,7 +579,7 @@ func (e *FFmpegEngine) BuildFeederArgs(req PlayRequest, tsOffsetSec float64) ([]
 				args = append(args, "-rtsp_transport", "tcp")
 			}
 		}
-		if !isPushLive && kind != KindHLS {
+		if !isPushLive && kind != KindHLS && !isPipe {
 			if req.Loop {
 				args = append(args, "-stream_loop", "-1")
 			}
@@ -678,8 +687,9 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 		"-f", "mpegts", "-i", "pipe:0",
 	}
 
+	html5Overlay := strings.EqualFold(e.cfg.OverlayMode, "html5")
 	logoInputIdx := -1
-	if req.Overlay.EffectiveLogoShow && req.Overlay.Logo.Path != "" {
+	if !html5Overlay && req.Overlay.EffectiveLogoShow && req.Overlay.Logo.Path != "" {
 		if _, err := os.Stat(req.Overlay.Logo.Path); err == nil {
 			logoInputIdx = 1
 			args = append(args, "-i", req.Overlay.Logo.Path)
@@ -687,9 +697,15 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 	}
 
 	baseFilter := fmt.Sprintf("[0:v]fps=%d,format=yuv420p[base]", fps)
-	overlayDir := resolveOverlayAssetDir(hlsDir)
-	filterComplex, finalVideoLabel := buildBroadcastFilterComplex(baseFilter, width, height, logoInputIdx, req, overlayDir)
-	filterComplex += ";[0:a]aresample=async=1:first_pts=0[aout]"
+	var filterComplex, finalVideoLabel string
+	if html5Overlay {
+		filterComplex = baseFilter + ";[0:a]aresample=async=1:first_pts=0[aout]"
+		finalVideoLabel = "base"
+	} else {
+		overlayDir := resolveOverlayAssetDir(hlsDir)
+		filterComplex, finalVideoLabel = buildBroadcastFilterComplex(baseFilter, width, height, logoInputIdx, req, overlayDir)
+		filterComplex += ";[0:a]aresample=async=1:first_pts=0[aout]"
+	}
 
 	args = append(args, "-filter_complex", filterComplex, "-map", "["+finalVideoLabel+"]", "-map", "[aout]")
 
@@ -743,8 +759,9 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 		args = append(args,
 			"-f", "hls",
 			"-hls_time", "0.5",
-			"-hls_list_size", "8",
-			"-hls_flags", "delete_segments+independent_segments",
+			"-hls_list_size", "24",
+			"-hls_delete_threshold", "8",
+			"-hls_flags", "delete_segments+independent_segments+temp_file",
 			target,
 		)
 		return args, nil
@@ -756,20 +773,41 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 
 // Start runs playback using the continuous 2-stage FFmpeg pipeline so clip transitions keep VLC/HLS connected and ticker smooth.
 func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
+	var ytExecBin, ytSourceURL string
 	if !req.UseTestSrc && req.Item.Source != "" {
-		resolved, err := e.resolver.Resolve(ctx, req.Item.Source, e.caps.HasNDI)
-		if err != nil {
-			e.mu.Lock()
-			e.health.LastError = err.Error()
-			e.mu.Unlock()
-			return err
-		}
-		req.Item.Source = resolved.PlayableURL
-		if !e.cfg.DryRunFFmpeg && e.resolver.Classify(req.Item.Source) == KindHLS {
-			lowerSrc := strings.ToLower(req.Item.Source)
-			if strings.HasPrefix(lowerSrc, "http://") || strings.HasPrefix(lowerSrc, "https://") {
-				if px := e.ensureHLSProxy(); px != nil {
-					req.Item.Source = px.Register(req.Item.Source)
+		if !e.cfg.DryRunFFmpeg && e.resolver.Classify(req.Item.Source) == KindYouTube {
+			if cachedPath, ok := e.ensureYTCache().Lookup(req.Item.Source); ok {
+				// Already pre-cached in Full HD (1080p MKV): instant seamless local transition!
+				req.Item.Source = cachedPath
+			} else {
+				ytBin, err := exec.LookPath(fallbackStr(e.cfg.YtDlpBinary, "yt-dlp"))
+				if err != nil {
+					e.mu.Lock()
+					e.health.LastError = fmt.Sprintf("YouTube/sosyal medya akışı için 'yt-dlp' aracı kurulu değil (%s)", req.Item.Source)
+					e.mu.Unlock()
+					return fmt.Errorf("YouTube/sosyal medya akışı için 'yt-dlp' aracı kurulu değil (%s)", req.Item.Source)
+				}
+				// Start background 1080p download for future replays/loops while immediately streaming HD HLS/combined pipe.
+				e.ensureYTCache().Prewarm(ytBin, req.Item.Source)
+				ytExecBin = ytBin
+				ytSourceURL = strings.TrimSpace(req.Item.Source)
+				req.Item.Source = "pipe:0"
+			}
+		} else {
+			resolved, err := e.resolver.Resolve(ctx, req.Item.Source, e.caps.HasNDI)
+			if err != nil {
+				e.mu.Lock()
+				e.health.LastError = err.Error()
+				e.mu.Unlock()
+				return err
+			}
+			req.Item.Source = resolved.PlayableURL
+			if !e.cfg.DryRunFFmpeg && e.resolver.Classify(req.Item.Source) == KindHLS {
+				lowerSrc := strings.ToLower(req.Item.Source)
+				if strings.HasPrefix(lowerSrc, "http://") || strings.HasPrefix(lowerSrc, "https://") {
+					if px := e.ensureHLSProxy(); px != nil {
+						req.Item.Source = px.Register(req.Item.Source)
+					}
 				}
 			}
 		}
@@ -910,19 +948,87 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 	}
 
 	fCtx, fCancel := context.WithCancel(ctx)
+	var ytReader *io.PipeReader
+	if ytExecBin != "" {
+		if stallSec < 25 {
+			stallSec = 25
+		}
+		ytArgs := append([]string{}, ytDlpRuntimeArgsForBin(ytExecBin)...)
+		ytArgs = append(ytArgs,
+			"--no-playlist",
+			"--no-warnings",
+			"--no-progress",
+			"--no-part",
+			"-f", "b[height<=1080][protocol^=m3u8]/b[height<=1080][vcodec!=none][acodec!=none]/b[vcodec!=none][acodec!=none]/best",
+			"-o", "-",
+			ytSourceURL,
+		)
+		ytCmd := exec.CommandContext(fCtx, ytExecBin, ytArgs...)
+		pr, pw := io.Pipe()
+		ytReader = pr
+		ytCmd.Stdout = pw
+		ytStderr, err := ytCmd.StderrPipe()
+		if err != nil {
+			_ = pr.Close()
+			_ = pw.Close()
+			fCancel()
+			return fmt.Errorf("yt-dlp stderr pipe: %w", err)
+		}
+		if err := ytCmd.Start(); err != nil {
+			_ = pr.Close()
+			_ = pw.Close()
+			fCancel()
+			e.mu.Lock()
+			e.health.LastError = err.Error()
+			e.mu.Unlock()
+			return fmt.Errorf("start yt-dlp: %w", err)
+		}
+		go func() {
+			sc := bufio.NewScanner(ytStderr)
+			var tail []string
+			for sc.Scan() {
+				ln := strings.TrimSpace(sc.Text())
+				if ln != "" {
+					tail = append(tail, ln)
+					if len(tail) > 5 {
+						tail = tail[len(tail)-5:]
+					}
+				}
+			}
+			waitErr := ytCmd.Wait()
+			if waitErr != nil && len(tail) > 0 {
+				_ = pw.CloseWithError(fmt.Errorf("yt-dlp: %s", strings.Join(tail, " | ")))
+				return
+			}
+			_ = pw.Close()
+		}()
+	}
+
 	fCmd := exec.CommandContext(fCtx, e.cfg.FFmpegBinary, feederArgs...)
+	if ytReader != nil {
+		fCmd.Stdin = ytReader
+	}
 	fStdout, err := fCmd.StdoutPipe()
 	if err != nil {
+		if ytReader != nil {
+			_ = ytReader.Close()
+		}
 		fCancel()
 		return err
 	}
 	fStderr, err := fCmd.StderrPipe()
 	if err != nil {
+		if ytReader != nil {
+			_ = ytReader.Close()
+		}
 		fCancel()
 		return err
 	}
 
 	if err := fCmd.Start(); err != nil {
+		if ytReader != nil {
+			_ = ytReader.Close()
+		}
 		fCancel()
 		e.mu.Lock()
 		e.health.LastError = err.Error()
@@ -941,7 +1047,11 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 	if e.health.PID == 0 {
 		e.health.PID = fCmd.Process.Pid
 	}
-	e.lastFeederCmd = e.cfg.FFmpegBinary + " " + sanitizeCmdForDisplay(feederArgs)
+	feederDesc := e.cfg.FFmpegBinary + " " + sanitizeCmdForDisplay(feederArgs)
+	if ytExecBin != "" {
+		feederDesc = "yt-dlp -o - | " + feederDesc
+	}
+	e.lastFeederCmd = feederDesc
 	e.health.LastCommand = formatCombinedCommands(e.lastFeederCmd, e.lastMasterCmd)
 	e.health.LastError = ""
 	e.health.LastStartedAt = time.Now().UTC()
@@ -965,6 +1075,30 @@ func (e *FFmpegEngine) ensureHLSProxy() *hlsProxy {
 	}
 	e.hlsProxy = px
 	return px
+}
+
+func (e *FFmpegEngine) ensureYTCache() *ytCache {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.ytCache == nil {
+		e.ytCache = newYTCache(e.cfg.HLSDir)
+	}
+	return e.ytCache
+}
+
+// Prewarm downloads an upcoming YouTube/VOD item in the background at up to 1080p HD.
+func (e *FFmpegEngine) Prewarm(sourceURL string) {
+	if e.cfg.DryRunFFmpeg || strings.TrimSpace(sourceURL) == "" {
+		return
+	}
+	if e.resolver.Classify(sourceURL) != KindYouTube {
+		return
+	}
+	ytBin, err := exec.LookPath(fallbackStr(e.cfg.YtDlpBinary, "yt-dlp"))
+	if err != nil {
+		return
+	}
+	e.ensureYTCache().Prewarm(ytBin, sourceURL)
 }
 
 func (e *FFmpegEngine) readStderr(r io.ReadCloser) {
@@ -1158,6 +1292,10 @@ func (e *FFmpegEngine) computeOverlaySignatureLocked(req PlayRequest) string {
 		if o.Enabled {
 			fmt.Fprintf(&b, "%s:%s:%s|", o.ID, o.Type, o.URL)
 		}
+	}
+	if strings.EqualFold(e.cfg.OverlayMode, "html5") {
+		sum := sha1.Sum([]byte(b.String()))
+		return hex.EncodeToString(sum[:8])
 	}
 	ov := req.Overlay
 	fmt.Fprintf(&b, "logo:%v:%s:%s:%.2f:%.2f|ticker:%v:%s:%s:%d:%s:%s|weather:%v:%d|clock:%v|lt:%v:%s:%s|em:%v:%s|gs:%.2f|",

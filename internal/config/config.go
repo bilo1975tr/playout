@@ -43,7 +43,8 @@ type MediaConfig struct {
 	VideoBitrate     string                `yaml:"video_bitrate"`
 	AudioBitrate     string                `yaml:"audio_bitrate"`
 	Preset           string                `yaml:"preset"`
-	AspectMode       string                `yaml:"aspect_mode"` // fit | fill | stretch
+	AspectMode       string                `yaml:"aspect_mode"`  // fit | fill | stretch
+	OverlayMode      string                `yaml:"overlay_mode"` // html5 | burnin
 	FailoverSource   string                `yaml:"failover_source"`
 	MaxRestarts      int                   `yaml:"max_restarts"`
 	BootstrapSamples bool                  `yaml:"bootstrap_samples"`
@@ -134,6 +135,7 @@ func Default() *Config {
 			YtDlpBinary:  "yt-dlp",
 			OutputMode:   "hls",
 			OutputTarget: "data/hls/live.m3u8",
+			OverlayMode:  "html5",
 			Outputs: []domain.OutputTarget{
 				{
 					ID:      "out-hls",

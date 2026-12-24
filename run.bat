@@ -91,6 +91,18 @@ if exist "%~dp0tools\yt-dlp.exe" (
     echo [OK] yt-dlp hazir.
 )
 
+:: 3b. DENO KONTROL VE OTOMATIK INDIRME (Modern yt-dlp YouTube JS cozucusu icin)
+where deno >nul 2>&1
+if %errorlevel% neq 0 (
+    echo [!] Deno indiriliyor ^(YouTube baglantilarinin sorunsuz cozumlenmesi icin^)...
+    powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; " ^
+        "try { Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip' -OutFile 'tools\deno.zip'; Expand-Archive -Path 'tools\deno.zip' -DestinationPath 'tools' -Force; Remove-Item 'tools\deno.zip' -Force } catch { Write-Host '[UYARI] Deno indirilemedi, Node.js veya sistem Deno varsa kullanilacaktir.' }"
+)
+if exist "%~dp0tools\deno.exe" (
+    echo [OK] Deno hazir.
+)
+
 :: 4. GO BAGIMLILIKLARINI CEK VE UYGULAMAYI DERLE
 echo.
 echo [*] Go modulleri indiriliyor...

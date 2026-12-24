@@ -18,6 +18,7 @@ media:
   audio_bitrate: "192k"
   preset: "veryfast"
   aspect_mode: "fit" # fit | fill | stretch
+  overlay_mode: "html5" # html5 | burnin
   failover_source: ""
   max_restarts: 2
   bootstrap_samples: false

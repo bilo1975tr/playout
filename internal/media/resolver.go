@@ -3,11 +3,18 @@ package media
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"math"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -34,6 +41,17 @@ type ResolvedSource struct {
 	Kind        SourceKind
 	IsLive      bool
 	InputFormat string // e.g., "libndi_newtek" when native NDI is used
+}
+
+// MediaProbe describes inspected metadata for a URL or local media file.
+type MediaProbe struct {
+	URL         string     `json:"url"`
+	Kind        SourceKind `json:"kind"`
+	Title       string     `json:"title,omitempty"`
+	DurationSec float64    `json:"duration_sec"`
+	IsLive      bool       `json:"is_live"`
+	ProbeOK     bool       `json:"probe_ok"`
+	Warning     string     `json:"warning,omitempty"`
 }
 
 // SourceResolver normalizes and resolves broadcast/online sources (RTMP, NDI, YouTube, SRT, HLS, File).
@@ -83,6 +101,91 @@ func (r *DefaultResolver) Classify(raw string) SourceKind {
 	}
 }
 
+var (
+	ytDlpCapsMu    sync.Mutex
+	ytDlpCapsCache = make(map[string]ytDlpCaps)
+)
+
+type ytDlpCaps struct {
+	hasJSRuntime bool
+	hasRemote    bool
+}
+
+func ytDlpRuntimeArgsForBin(ytBin string) []string {
+	ytDlpCapsMu.Lock()
+	caps, ok := ytDlpCapsCache[ytBin]
+	ytDlpCapsMu.Unlock()
+	if !ok {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		out, _ := exec.CommandContext(ctx, ytBin, "--help").CombinedOutput()
+		cancel()
+		text := string(out)
+		caps = ytDlpCaps{
+			hasJSRuntime: strings.Contains(text, "--js-runtimes"),
+			hasRemote:    strings.Contains(text, "--remote-components"),
+		}
+		ytDlpCapsMu.Lock()
+		ytDlpCapsCache[ytBin] = caps
+		ytDlpCapsMu.Unlock()
+	}
+	var args []string
+	if caps.hasJSRuntime {
+		if p, err := exec.LookPath("deno"); err == nil {
+			args = append(args, "--js-runtimes", "deno:"+p)
+		} else if p, err := exec.LookPath("node"); err == nil {
+			args = append(args, "--js-runtimes", "node:"+p)
+		} else if p, err := exec.LookPath("bun"); err == nil {
+			args = append(args, "--js-runtimes", "bun:"+p)
+		}
+	}
+	if caps.hasRemote {
+		args = append(args, "--remote-components", "ejs:github")
+	}
+	return args
+}
+
+func ytDlpJSArgs(includeRemote bool) []string {
+	var args []string
+	if p, err := exec.LookPath("deno"); err == nil {
+		args = append(args, "--js-runtimes", "deno:"+p)
+	} else if p, err := exec.LookPath("node"); err == nil {
+		args = append(args, "--js-runtimes", "node:"+p)
+	} else if p, err := exec.LookPath("bun"); err == nil {
+		args = append(args, "--js-runtimes", "bun:"+p)
+	}
+	if includeRemote {
+		args = append(args, "--remote-components", "ejs:github")
+	}
+	return args
+}
+
+func runYtDlpWithFallback(ctx context.Context, ytBin string, tailArgs []string) (stdoutStr string, stderrStr string, err error) {
+	execOnce := func(prefix []string) (string, string, error) {
+		full := make([]string, 0, len(prefix)+len(tailArgs))
+		full = append(full, prefix...)
+		full = append(full, tailArgs...)
+		cmd := exec.CommandContext(ctx, ytBin, full...)
+		var outBuf, errBuf bytes.Buffer
+		cmd.Stdout = &outBuf
+		cmd.Stderr = &errBuf
+		runErr := cmd.Run()
+		return outBuf.String(), errBuf.String(), runErr
+	}
+
+	// Attempt 1: with detected JS runtime (deno/node/bun) + EJS solver support
+	jsFull := ytDlpJSArgs(true)
+	stdoutStr, stderrStr, err = execOnce(jsFull)
+	if err == nil {
+		return stdoutStr, stderrStr, nil
+	}
+
+	// Attempt 2: older yt-dlp builds may not support --remote-components or --js-runtimes
+	if strings.Contains(strings.ToLower(stderrStr), "no such option") {
+		stdoutStr, stderrStr, err = execOnce(nil)
+	}
+	return stdoutStr, stderrStr, err
+}
+
 func (r *DefaultResolver) Resolve(ctx context.Context, raw string, capsHasNDI bool) (ResolvedSource, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -116,16 +219,20 @@ func (r *DefaultResolver) Resolve(ctx context.Context, raw string, capsHasNDI bo
 		if err != nil {
 			return ResolvedSource{}, fmt.Errorf("YouTube/sosyal medya akışı için 'yt-dlp' aracı kurulu değil (%s)", trimmed)
 		}
-		resolveCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		resolveCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(resolveCtx, ytBin, "-g", "-f", "best[ext=mp4]/best", "--no-playlist", trimmed)
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil {
-			return ResolvedSource{}, fmt.Errorf("YouTube akışı çözümlenemedi: %v (%s)", err, strings.TrimSpace(stderr.String()))
+
+		// Prefer a single combined video+audio stream (progressive MP4 or HLS m3u8) so FFmpeg stays in one input.
+		tail := []string{"-g", "-f", "b[ext=mp4][vcodec!=none][acodec!=none]/b[vcodec!=none][acodec!=none]/best[ext=mp4]/best", "--no-playlist", "--no-warnings", trimmed}
+		stdoutStr, stderrStr, err := runYtDlpWithFallback(resolveCtx, ytBin, tail)
+		if err != nil && strings.Contains(stderrStr, "Requested format is not available") {
+			fallbackTail := []string{"-g", "-f", "b/best", "--no-playlist", "--no-warnings", trimmed}
+			stdoutStr, stderrStr, err = runYtDlpWithFallback(resolveCtx, ytBin, fallbackTail)
 		}
-		lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+		if err != nil {
+			return ResolvedSource{}, fmt.Errorf("YouTube akışı çözümlenemedi: %v (%s)", err, strings.TrimSpace(stderrStr))
+		}
+		lines := strings.Split(strings.TrimSpace(stdoutStr), "\n")
 		if len(lines) == 0 || strings.TrimSpace(lines[0]) == "" {
 			return ResolvedSource{}, fmt.Errorf("yt-dlp geçerli akış adresi döndürmedi")
 		}
@@ -146,17 +253,222 @@ func (r *DefaultResolver) Resolve(ctx context.Context, raw string, capsHasNDI bo
 		}, nil
 
 	default:
-		path := strings.TrimPrefix(trimmed, "file://")
-		if _, err := os.Stat(path); err != nil {
-			return ResolvedSource{}, fmt.Errorf("yerel dosya bulunamadı: %s", path)
+		filePath := strings.TrimPrefix(trimmed, "file://")
+		if _, err := os.Stat(filePath); err != nil {
+			return ResolvedSource{}, fmt.Errorf("yerel dosya bulunamadı: %s", filePath)
 		}
 		return ResolvedSource{
 			OriginalURL: trimmed,
-			PlayableURL: path,
+			PlayableURL: filePath,
 			Kind:        KindFile,
 			IsLive:      false,
 		}, nil
 	}
+}
+
+// ProbeSource inspects a media URL or local file to determine whether it is a live stream
+// or a recorded video and, for VODs, returns its exact duration in seconds.
+func (r *DefaultResolver) ProbeSource(ctx context.Context, raw, ffmpegBin string) MediaProbe {
+	trimmed := strings.TrimSpace(raw)
+	kind := r.Classify(trimmed)
+	probe := MediaProbe{
+		URL:  trimmed,
+		Kind: kind,
+	}
+	if trimmed == "" {
+		probe.Warning = "Boş kaynak adresi"
+		return probe
+	}
+
+	switch kind {
+	case KindRTMP, KindSRT, KindUDP, KindRTSP, KindNDI, KindLavfi:
+		probe.IsLive = true
+		probe.ProbeOK = true
+		return probe
+
+	case KindYouTube:
+		ytBin, err := exec.LookPath(r.YtDlpBinary)
+		if err != nil {
+			probe.Warning = "yt-dlp bulunamadı"
+			return probe
+		}
+		pCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		tail := []string{"--dump-single-json", "--skip-download", "--no-playlist", "--no-warnings", trimmed}
+		stdoutStr, stderrStr, err := runYtDlpWithFallback(pCtx, ytBin, tail)
+		if err != nil {
+			probe.Warning = fmt.Sprintf("yt-dlp incelemesi başarısız: %s", strings.TrimSpace(stderrStr))
+			return probe
+		}
+		var meta struct {
+			Title      string  `json:"title"`
+			Duration   float64 `json:"duration"`
+			IsLive     *bool   `json:"is_live"`
+			LiveStatus string  `json:"live_status"`
+		}
+		if err := json.Unmarshal([]byte(stdoutStr), &meta); err != nil {
+			probe.Warning = "yt-dlp çıktısı okunamadı"
+			return probe
+		}
+		probe.Title = strings.TrimSpace(meta.Title)
+		isLive := (meta.IsLive != nil && *meta.IsLive) ||
+			meta.LiveStatus == "is_live" ||
+			meta.LiveStatus == "is_upcoming" ||
+			meta.Duration <= 0
+		probe.IsLive = isLive
+		if !isLive {
+			probe.DurationSec = math.Round(meta.Duration)
+		}
+		probe.ProbeOK = true
+		return probe
+
+	case KindHLS:
+		dur, isLive, err := probeHLSPlaylist(ctx, trimmed, 0)
+		if err != nil {
+			// Fall back to treating HLS as live if probing times out
+			probe.IsLive = true
+			probe.Warning = err.Error()
+			return probe
+		}
+		probe.IsLive = isLive
+		if !isLive && dur > 0 {
+			probe.DurationSec = math.Round(dur)
+		}
+		probe.ProbeOK = true
+		return probe
+
+	case KindHTTP:
+		dur, err := probeDurationWithFFprobe(ctx, deriveFFprobeBinary(ffmpegBin), trimmed)
+		if err != nil || dur <= 0 {
+			if err != nil {
+				probe.Warning = err.Error()
+			}
+			return probe
+		}
+		probe.IsLive = false
+		probe.DurationSec = math.Round(dur)
+		probe.ProbeOK = true
+		return probe
+
+	default:
+		filePath := strings.TrimPrefix(trimmed, "file://")
+		if _, err := os.Stat(filePath); err != nil {
+			probe.Warning = "Dosya bulunamadı"
+			return probe
+		}
+		base := filepath.Base(filePath)
+		probe.Title = strings.TrimSuffix(base, filepath.Ext(base))
+		dur, err := probeDurationWithFFprobe(ctx, deriveFFprobeBinary(ffmpegBin), filePath)
+		if err != nil || dur <= 0 {
+			if err != nil {
+				probe.Warning = err.Error()
+			}
+			return probe
+		}
+		probe.IsLive = false
+		probe.DurationSec = math.Round(dur)
+		probe.ProbeOK = true
+		return probe
+	}
+}
+
+func probeDurationWithFFprobe(ctx context.Context, ffprobeBin, target string) (float64, error) {
+	if _, err := exec.LookPath(ffprobeBin); err != nil {
+		return 0, fmt.Errorf("ffprobe bulunamadı")
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(pCtx, ffprobeBin,
+		"-v", "error",
+		"-show_entries", "format=duration",
+		"-of", "default=noprint_wrappers=1:nokey=1",
+		target,
+	)
+	var out, errBuf bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		return 0, fmt.Errorf("ffprobe süre okunamadı: %s", strings.TrimSpace(errBuf.String()))
+	}
+	valStr := strings.TrimSpace(out.String())
+	if valStr == "" || strings.EqualFold(valStr, "N/A") {
+		return 0, fmt.Errorf("süre bilgisi bulunamadı")
+	}
+	return strconv.ParseFloat(valStr, 64)
+}
+
+func probeHLSPlaylist(ctx context.Context, targetURL string, depth int) (float64, bool, error) {
+	if depth > 2 {
+		return 0, true, nil
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(pCtx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return 0, true, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
+	client := &http.Client{Timeout: 8 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, true, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return 0, true, fmt.Errorf("HLS HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil {
+		return 0, true, err
+	}
+	text := strings.ReplaceAll(string(body), "\r\n", "\n")
+	if strings.Contains(text, "#EXT-X-STREAM-INF:") {
+		// Master playlist: follow first variant URL to check whether it is live or VOD
+		lines := strings.Split(text, "\n")
+		waitVariant := false
+		for _, ln := range lines {
+			tr := strings.TrimSpace(ln)
+			if strings.HasPrefix(tr, "#EXT-X-STREAM-INF:") {
+				waitVariant = true
+				continue
+			}
+			if waitVariant && tr != "" && !strings.HasPrefix(tr, "#") {
+				u, err := url.Parse(tr)
+				if err != nil {
+					break
+				}
+				base := resp.Request.URL
+				if base == nil {
+					base, _ = url.Parse(targetURL)
+				}
+				if base != nil {
+					return probeHLSPlaylist(ctx, base.ResolveReference(u).String(), depth+1)
+				}
+				break
+			}
+		}
+		return 0, true, nil
+	}
+
+	if !strings.Contains(text, "#EXT-X-ENDLIST") {
+		return 0, true, nil
+	}
+
+	var total float64
+	for _, ln := range strings.Split(text, "\n") {
+		tr := strings.TrimSpace(ln)
+		if strings.HasPrefix(tr, "#EXTINF:") {
+			rest := strings.TrimPrefix(tr, "#EXTINF:")
+			durPart := strings.SplitN(rest, ",", 2)[0]
+			if d, err := strconv.ParseFloat(strings.TrimSpace(durPart), 64); err == nil && d > 0 {
+				total += d
+			}
+		}
+	}
+	if total <= 0 {
+		return 0, true, nil
+	}
+	return total, false, nil
 }
 
 func isVideoPlatformURL(lower string) bool {

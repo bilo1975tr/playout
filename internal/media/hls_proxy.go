@@ -11,21 +11,157 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
 )
 
+const maxHLSSessionEntries = 2048
+
 var hlsTagURIRe = regexp.MustCompile(`URI="([^"]+)"`)
+
+type hlsRefRole int
+
+const (
+	hlsRefSegment hlsRefRole = iota
+	hlsRefPlaylist
+	hlsRefMap
+	hlsRefKey
+)
+
+var allowedHLSProxyExts = map[string]bool{
+	".3gp":    true,
+	".aac":    true,
+	".ac3":    true,
+	".avi":    true,
+	".cmfa":   true,
+	".cmfv":   true,
+	".eac3":   true,
+	".flac":   true,
+	".key":    true,
+	".m3u":    true,
+	".m3u8":   true,
+	".m4a":    true,
+	".m4s":    true,
+	".m4v":    true,
+	".mkv":    true,
+	".mov":    true,
+	".mp2":    true,
+	".mp3":    true,
+	".mp4":    true,
+	".mpeg":   true,
+	".mpegts": true,
+	".mpg":    true,
+	".oga":    true,
+	".ogg":    true,
+	".ogv":    true,
+	".ts":     true,
+	".vob":    true,
+	".vtt":    true,
+	".wav":    true,
+	".webvtt": true,
+}
+
+type hlsSession struct {
+	mu          sync.Mutex
+	rootURL     string
+	nextID      uint64
+	urlToName   map[string]string
+	nameToURL   map[string]string
+	nameToCache map[string]string
+	ring        []string
+	ringPos     int
+}
+
+func newHLSSession(rootURL string) *hlsSession {
+	return &hlsSession{
+		rootURL:     rootURL,
+		urlToName:   make(map[string]string, 64),
+		nameToURL:   make(map[string]string, 64),
+		nameToCache: make(map[string]string, 64),
+		ring:        make([]string, 0, 128),
+	}
+}
+
+func (s *hlsSession) registerRef(resolved *url.URL, role hlsRefRole) string {
+	targetURL := resolved.String()
+	prefix, ext := resolveProxyPrefixExt(resolved, role)
+	cacheKey := prefix + "|" + ext + "|" + targetURL
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if existing, ok := s.urlToName[cacheKey]; ok {
+		return existing
+	}
+
+	s.nextID++
+	name := fmt.Sprintf("%s_%06d%s", prefix, s.nextID, ext)
+	if len(s.ring) < maxHLSSessionEntries {
+		s.ring = append(s.ring, name)
+	} else {
+		oldest := s.ring[s.ringPos]
+		if oldCacheKey, ok := s.nameToCache[oldest]; ok {
+			delete(s.nameToCache, oldest)
+			delete(s.urlToName, oldCacheKey)
+		}
+		delete(s.nameToURL, oldest)
+		s.ring[s.ringPos] = name
+		s.ringPos = (s.ringPos + 1) % maxHLSSessionEntries
+	}
+
+	s.urlToName[cacheKey] = name
+	s.nameToURL[name] = targetURL
+	s.nameToCache[name] = cacheKey
+	return name
+}
+
+func (s *hlsSession) lookup(name string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, ok := s.nameToURL[name]
+	return u, ok
+}
+
+func resolveProxyPrefixExt(resolved *url.URL, role hlsRefRole) (string, string) {
+	rawExt := ""
+	if resolved != nil {
+		rawExt = strings.ToLower(path.Ext(resolved.Path))
+	}
+	switch role {
+	case hlsRefPlaylist:
+		if rawExt == ".m3u" {
+			return "sub", ".m3u"
+		}
+		return "sub", ".m3u8"
+	case hlsRefKey:
+		return "key", ".key"
+	case hlsRefMap:
+		if allowedHLSProxyExts[rawExt] && rawExt != ".m3u8" && rawExt != ".m3u" && rawExt != ".key" {
+			return "map", rawExt
+		}
+		return "map", ".mp4"
+	default:
+		if rawExt == ".m3u8" || rawExt == ".m3u" {
+			return "sub", rawExt
+		}
+		if allowedHLSProxyExts[rawExt] && rawExt != ".key" {
+			return "seg", rawExt
+		}
+		return "seg", ".ts"
+	}
+}
 
 // hlsProxy is a local loopback-only HTTP relay for external HLS (.m3u8) streams.
 // It uses Go's standard net/http + TLS stack so FFmpeg (especially Windows SChannel builds)
 // reads clean local HTTP/1.1 playlists and segments without TLS/CDN/keep-alive errors.
+// Rewritten references use short, query-free filenames with valid media extensions so
+// FFmpeg 7.1+/8.x allowed_segment_extensions / extension_picky checks always succeed.
 type hlsProxy struct {
 	mu       sync.RWMutex
 	baseURL  string
-	sessions map[string]string // sessionID -> upstream root .m3u8 URL
+	sessions map[string]*hlsSession
 	client   *http.Client
 	srv      *http.Server
 	ln       net.Listener
@@ -38,7 +174,7 @@ func newHLSProxy() (*hlsProxy, error) {
 	}
 	p := &hlsProxy{
 		baseURL:  "http://" + ln.Addr().String(),
-		sessions: make(map[string]string),
+		sessions: make(map[string]*hlsSession),
 		client: &http.Client{
 			Timeout: 12 * time.Second,
 		},
@@ -85,16 +221,20 @@ func (p *hlsProxy) Register(upstreamURL string) string {
 			}
 		}
 	}
-	p.sessions[sid] = strings.TrimSpace(upstreamURL)
+	p.sessions[sid] = newHLSSession(strings.TrimSpace(upstreamURL))
 	p.mu.Unlock()
 
 	return fmt.Sprintf("%s/hls/%s/stream.m3u8", p.baseURL, sid)
 }
 
 func (p *hlsProxy) handleRequest(w http.ResponseWriter, r *http.Request) {
-	// Expected paths:
+	// Supported paths:
 	//   /hls/<sid>/stream.m3u8
-	//   /hls/<sid>/seg?u=<base64url>
+	//   /hls/<sid>/sub_000001.m3u8
+	//   /hls/<sid>/seg_000002.ts (or .m4s/.mp4/.aac/etc.)
+	//   /hls/<sid>/map_000003.mp4
+	//   /hls/<sid>/key_000004.key
+	//   /hls/<sid>/seg?u=<base64url> (legacy fallback)
 	rest := strings.TrimPrefix(r.URL.Path, "/hls/")
 	parts := strings.SplitN(rest, "/", 2)
 	if len(parts) != 2 || parts[0] == "" {
@@ -103,18 +243,26 @@ func (p *hlsProxy) handleRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	sid := parts[0]
 	action := parts[1]
+	lowerAction := strings.ToLower(action)
 
 	p.mu.RLock()
-	rootURL, ok := p.sessions[sid]
+	sess, ok := p.sessions[sid]
 	p.mu.RUnlock()
-	if !ok || rootURL == "" {
+	if !ok || sess == nil || sess.rootURL == "" {
 		http.NotFound(w, r)
 		return
 	}
 
-	targetURL := rootURL
+	targetURL := sess.rootURL
 	isSegment := false
-	if strings.HasPrefix(action, "seg") {
+	if action == "stream.m3u8" {
+		// Root session playlist
+	} else if u, found := sess.lookup(action); found {
+		targetURL = u
+		isSegment = !strings.HasPrefix(lowerAction, "sub_") &&
+			!strings.HasSuffix(lowerAction, ".m3u8") &&
+			!strings.HasSuffix(lowerAction, ".m3u")
+	} else if strings.HasPrefix(lowerAction, "seg") || strings.HasPrefix(lowerAction, "sub") || strings.HasPrefix(lowerAction, "map") || strings.HasPrefix(lowerAction, "key") {
 		rawU := r.URL.Query().Get("u")
 		if rawU == "" {
 			http.Error(w, "missing target", http.StatusBadRequest)
@@ -126,7 +274,12 @@ func (p *hlsProxy) handleRequest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		targetURL = string(decoded)
-		isSegment = true
+		isSegment = !strings.HasPrefix(lowerAction, "sub") &&
+			!strings.HasSuffix(lowerAction, ".m3u8") &&
+			!strings.HasSuffix(lowerAction, ".m3u")
+	} else {
+		http.NotFound(w, r)
+		return
 	}
 
 	parsed, err := url.Parse(targetURL)
@@ -135,7 +288,7 @@ func (p *hlsProxy) handleRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, err := p.fetchWithRetry(r.Context(), targetURL, isSegment)
+	resp, err := p.fetchWithRetry(r.Context(), targetURL, isSegment, r.Header.Get("Range"))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -148,18 +301,31 @@ func (p *hlsProxy) handleRequest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	looksM3U8 := strings.Contains(ct, "mpegurl") || strings.Contains(strings.ToLower(parsed.Path), ".m3u8")
+	reqExt := strings.ToLower(path.Ext(parsed.Path))
+	looksM3U8 := strings.Contains(ct, "mpegurl") || reqExt == ".m3u8" || reqExt == ".m3u"
 
 	if !looksM3U8 && isSegment {
 		if origCT := resp.Header.Get("Content-Type"); origCT != "" {
 			w.Header().Set("Content-Type", origCT)
+		} else if strings.HasSuffix(lowerAction, ".key") {
+			w.Header().Set("Content-Type", "application/octet-stream")
 		} else {
 			w.Header().Set("Content-Type", "video/mp2t")
 		}
 		if cl := resp.Header.Get("Content-Length"); cl != "" {
 			w.Header().Set("Content-Length", cl)
 		}
-		w.WriteHeader(http.StatusOK)
+		if cr := resp.Header.Get("Content-Range"); cr != "" {
+			w.Header().Set("Content-Range", cr)
+		}
+		if ar := resp.Header.Get("Accept-Ranges"); ar != "" {
+			w.Header().Set("Accept-Ranges", ar)
+		}
+		status := http.StatusOK
+		if resp.StatusCode == http.StatusPartialContent {
+			status = http.StatusPartialContent
+		}
+		w.WriteHeader(status)
 		_, _ = io.Copy(w, resp.Body)
 		return
 	}
@@ -177,7 +343,7 @@ func (p *hlsProxy) handleRequest(w http.ResponseWriter, r *http.Request) {
 		if finalBase == nil {
 			finalBase = parsed
 		}
-		rewritten := rewriteM3U8Playlist(string(body), finalBase, p.baseURL, sid)
+		rewritten := rewriteM3U8Playlist(string(body), finalBase, p.baseURL, sid, sess)
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
@@ -192,7 +358,7 @@ func (p *hlsProxy) handleRequest(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body)
 }
 
-func (p *hlsProxy) fetchWithRetry(ctx context.Context, targetURL string, isSegment bool) (*http.Response, error) {
+func (p *hlsProxy) fetchWithRetry(ctx context.Context, targetURL string, isSegment bool, rangeHeader string) (*http.Response, error) {
 	attempts := 2
 	if isSegment {
 		attempts = 3
@@ -212,6 +378,9 @@ func (p *hlsProxy) fetchWithRetry(ctx context.Context, targetURL string, isSegme
 		}
 		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
 		req.Header.Set("Accept", "*/*")
+		if rangeHeader != "" {
+			req.Header.Set("Range", rangeHeader)
+		}
 		resp, err := p.client.Do(req)
 		if err != nil {
 			lastErr = err
@@ -230,8 +399,8 @@ func (p *hlsProxy) fetchWithRetry(ctx context.Context, targetURL string, isSegme
 	return nil, lastErr
 }
 
-func rewriteM3U8Playlist(content string, base *url.URL, proxyBase, sid string) string {
-	makeProxyURL := func(rawRef string) string {
+func rewriteM3U8Playlist(content string, base *url.URL, proxyBase, sid string, sess *hlsSession) string {
+	makeProxyURL := func(rawRef string, role hlsRefRole) string {
 		ref := strings.TrimSpace(rawRef)
 		if ref == "" {
 			return rawRef
@@ -244,12 +413,17 @@ func rewriteM3U8Playlist(content string, base *url.URL, proxyBase, sid string) s
 		if resolved.Scheme != "http" && resolved.Scheme != "https" {
 			return rawRef
 		}
+		if sess != nil {
+			return fmt.Sprintf("%s/hls/%s/%s", proxyBase, sid, sess.registerRef(resolved, role))
+		}
+		prefix, ext := resolveProxyPrefixExt(resolved, role)
 		encoded := base64.RawURLEncoding.EncodeToString([]byte(resolved.String()))
-		return fmt.Sprintf("%s/hls/%s/seg?u=%s", proxyBase, sid, encoded)
+		return fmt.Sprintf("%s/hls/%s/%s%s?u=%s", proxyBase, sid, prefix, ext, encoded)
 	}
 
 	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
 	out := make([]string, 0, len(lines))
+	nextLineIsPlaylist := false
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
@@ -257,19 +431,39 @@ func rewriteM3U8Playlist(content string, base *url.URL, proxyBase, sid string) s
 			continue
 		}
 		if strings.HasPrefix(trimmed, "#") {
+			if strings.HasPrefix(trimmed, "#EXT-X-STREAM-INF:") {
+				nextLineIsPlaylist = true
+			}
 			if strings.Contains(trimmed, `URI="`) {
+				tagRole := hlsRefSegment
+				switch {
+				case strings.HasPrefix(trimmed, "#EXT-X-KEY:"),
+					strings.HasPrefix(trimmed, "#EXT-X-SESSION-KEY:"):
+					tagRole = hlsRefKey
+				case strings.HasPrefix(trimmed, "#EXT-X-MAP:"):
+					tagRole = hlsRefMap
+				case strings.HasPrefix(trimmed, "#EXT-X-MEDIA:"),
+					strings.HasPrefix(trimmed, "#EXT-X-I-FRAME-STREAM-INF:"),
+					strings.HasPrefix(trimmed, "#EXT-X-RENDITION-REPORT:"):
+					tagRole = hlsRefPlaylist
+				}
 				trimmed = hlsTagURIRe.ReplaceAllStringFunc(trimmed, func(match string) string {
 					sub := hlsTagURIRe.FindStringSubmatch(match)
 					if len(sub) < 2 {
 						return match
 					}
-					return `URI="` + makeProxyURL(sub[1]) + `"`
+					return `URI="` + makeProxyURL(sub[1], tagRole) + `"`
 				})
 			}
 			out = append(out, trimmed)
 			continue
 		}
-		out = append(out, makeProxyURL(trimmed))
+		role := hlsRefSegment
+		if nextLineIsPlaylist {
+			role = hlsRefPlaylist
+			nextLineIsPlaylist = false
+		}
+		out = append(out, makeProxyURL(trimmed, role))
 	}
 	return strings.Join(out, "\n")
 }

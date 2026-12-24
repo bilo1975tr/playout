@@ -170,6 +170,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/media/outputs", s.handleUpdateOutputs)
 	mux.HandleFunc("POST /api/media/outputs/watch", s.handleWatchOutput)
 	mux.HandleFunc("GET /api/media/outputs/watch.m3u", s.handleWatchM3U)
+	mux.HandleFunc("GET /api/media/probe", s.handleProbeMedia)
 
 	// Ticker RSS Feeds & News
 	mux.HandleFunc("GET /api/ticker/news", s.handleGetTickerNews)
@@ -320,11 +321,42 @@ func (s *Server) handleGetPlaylist(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, s.scheduler.Snapshot().Playlist)
 }
 
+func (s *Server) handleProbeMedia(w http.ResponseWriter, r *http.Request) {
+	rawURL := strings.TrimSpace(r.URL.Query().Get("url"))
+	if rawURL == "" {
+		writeError(w, http.StatusBadRequest, "url parametresi zorunludur")
+		return
+	}
+	res := media.NewDefaultResolver(s.cfg.Media.YtDlpBinary)
+	probe := res.ProbeSource(r.Context(), rawURL, s.cfg.Media.FFmpegBinary)
+	writeJSON(w, http.StatusOK, probe)
+}
+
 func (s *Server) handleAddPlaylistItem(w http.ResponseWriter, r *http.Request) {
 	var item domain.PlaylistItem
 	if err := json.NewDecoder(r.Body).Decode(&item); err != nil {
 		writeError(w, http.StatusBadRequest, "geçersiz JSON: "+err.Error())
 		return
+	}
+	if strings.TrimSpace(item.Source) != "" && r.URL.Query().Get("auto_duration") != "false" {
+		res := media.NewDefaultResolver(s.cfg.Media.YtDlpBinary)
+		kind := res.Classify(item.Source)
+		if kind == media.KindYouTube || kind == media.KindHLS || kind == media.KindHTTP || kind == media.KindFile {
+			probeCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+			probe := res.ProbeSource(probeCtx, item.Source, s.cfg.Media.FFmpegBinary)
+			cancel()
+			if probe.ProbeOK {
+				if !probe.IsLive && probe.DurationSec > 0 {
+					item.DurationSec = probe.DurationSec
+					if item.MediaType == domain.MediaTypeLive && kind == media.KindYouTube {
+						item.MediaType = domain.MediaTypeProgram
+					}
+				}
+				if strings.TrimSpace(item.Title) == "" && probe.Title != "" {
+					item.Title = probe.Title
+				}
+			}
+		}
 	}
 	if strings.TrimSpace(item.Title) == "" {
 		writeError(w, http.StatusBadRequest, "öğe başlığı zorunludur")

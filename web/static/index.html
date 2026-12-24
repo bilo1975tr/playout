@@ -180,18 +180,19 @@
         </div>
 
         <!-- Monitor Utility Strip -->
-        <div class="px-4 py-2 divider-t flex items-center justify-between gap-2 text-xs text-slate-400">
+        <div class="px-4 py-2 divider-t flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
           <div class="flex items-center gap-3 min-w-0">
             <span id="ws-status" class="mono shrink-0">Bağlanıyor</span>
             <span aria-hidden="true">·</span>
             <span id="vu-wrap" class="flex items-center gap-2 shrink-0">
               <span>VU</span>
-              <span class="w-20 h-1.5 bg-[#0B0E14] rounded overflow-hidden inline-block">
+              <span class="w-16 h-1.5 bg-[#0B0E14] rounded overflow-hidden inline-block">
                 <span id="vu-bar" class="block h-full bg-emerald-500 transition-[width] duration-75" style="width:0%"></span>
               </span>
             </span>
           </div>
           <div class="flex items-center gap-1 shrink-0">
+            <button type="button" id="btn-overlay-toggle" class="btn-ghost text-xs rounded">HTML5: Açık</button>
             <button type="button" id="btn-safe-toggle" class="btn-ghost text-xs rounded">Güvenli Alan</button>
             <a href="/player" target="_blank" rel="noopener noreferrer" class="btn-ghost text-xs rounded">Ayrı Pencere</a>
             <button type="button" id="btn-shortcuts" class="btn-ghost text-xs rounded" title="Klavye Kısayolları">Kısayollar</button>
@@ -243,7 +244,7 @@
             <button type="button" data-transport="restore" class="btn btn-neutral">Normal Akış</button>
           </div>
 
-          <div id="failover-alert" class="hidden px-3 py-2 rounded bg-red-950/70 border border-red-700/50 text-xs text-red-200"></div>
+          <div id="failover-alert" class="hidden px-3 py-2 rounded bg-red-950/70 border border-red-700/50 text-xs text-red-200 break-words [overflow-wrap:anywhere] max-h-40 overflow-y-auto"></div>
         </div>
       </div>
 
@@ -325,11 +326,11 @@
           <table class="w-full text-left text-sm">
             <thead>
               <tr class="text-xs text-slate-400 divider-b">
-                <th class="py-2 pr-2 font-medium w-10">#</th>
-                <th class="py-2 pr-3 font-medium">Başlangıç</th>
-                <th class="py-2 pr-3 font-medium">Başlık ve Kaynak</th>
-                <th class="py-2 pr-3 font-medium">Tür</th>
-                <th class="py-2 pr-3 font-medium text-right">Süre</th>
+                <th class="py-2 pr-2 font-medium w-7">#</th>
+                <th class="py-2 pr-2 font-medium">Başlangıç</th>
+                <th class="py-2 pr-2 font-medium">Başlık ve Kaynak</th>
+                <th class="py-2 pr-2 font-medium">Tür</th>
+                <th class="py-2 pr-2 font-medium text-right">Süre</th>
                 <th class="py-2 text-right font-medium">İşlem</th>
               </tr>
             </thead>
@@ -364,7 +365,11 @@
           </div>
           <div class="sm:col-span-12">
             <label class="block text-xs text-slate-400 mb-1">Kaynak Adresi / Dosya Yolu</label>
-            <input id="pl-source" required class="field mono" placeholder="/medya/program.mp4 veya rtmp://... / https://..." />
+            <div class="flex gap-2">
+              <input id="pl-source" required class="field mono flex-1" placeholder="/medya/program.mp4 veya rtmp://... / https://..." />
+              <button type="button" id="btn-probe-source" class="btn btn-neutral shrink-0 whitespace-nowrap">İncele</button>
+            </div>
+            <div id="pl-probe-status" class="hidden text-[11px] mt-1"></div>
           </div>
           <div class="sm:col-span-3">
             <label class="block text-xs text-slate-400 mb-1">Tür</label>
@@ -1417,7 +1422,10 @@
     // HLS & Real Web Audio VU Meter
     // -----------------------------------------------------------------------
     function initAudioMeter() {
-      if (audioCtx) return;
+      if (audioCtx) {
+        if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+        return;
+      }
       try {
         const video = document.getElementById('hls-video');
         const AC = window.AudioContext || window.webkitAudioContext;
@@ -1427,21 +1435,24 @@
         analyser.fftSize = 256;
         src.connect(analyser);
         analyser.connect(audioCtx.destination);
+        if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
         const buf = new Uint8Array(analyser.frequencyBinCount);
         const loop = () => {
-          analyser.getByteTimeDomainData(buf);
-          let sum = 0;
-          for (let i = 0; i < buf.length; i++) {
-            const v = (buf[i] - 128) / 128;
-            sum += v * v;
-          }
-          const rms = Math.sqrt(sum / buf.length);
-          const db = rms > 0.0001 ? 20 * Math.log10(rms) : -60;
-          const pct = Math.max(0, Math.min(100, ((db + 60) / 60) * 100));
-          const bar = document.getElementById('vu-bar');
-          if (bar) {
-            bar.style.width = `${pct.toFixed(1)}%`;
-            bar.className = `block h-full transition-[width] duration-75 ${db > -3 ? 'bg-red-500' : db > -12 ? 'bg-amber-500' : 'bg-emerald-500'}`;
+          if (audioCtx && audioCtx.state === 'running' && !video.muted) {
+            analyser.getByteTimeDomainData(buf);
+            let sum = 0;
+            for (let i = 0; i < buf.length; i++) {
+              const v = (buf[i] - 128) / 128;
+              sum += v * v;
+            }
+            const rms = Math.sqrt(sum / buf.length);
+            const db = rms > 0.0001 ? 20 * Math.log10(rms) : -60;
+            const pct = Math.max(0, Math.min(100, ((db + 60) / 60) * 100));
+            const bar = document.getElementById('vu-bar');
+            if (bar) {
+              bar.style.width = `${pct.toFixed(1)}%`;
+              bar.className = `block h-full transition-[width] duration-75 ${db > -3 ? 'bg-red-500' : db > -12 ? 'bg-amber-500' : 'bg-emerald-500'}`;
+            }
           }
           requestAnimationFrame(loop);
         };
@@ -1457,38 +1468,71 @@
 
       video.addEventListener('playing', () => {
         fallback.classList.add('hidden');
-        htmlOverlay.classList.add('hidden');
-        initAudioMeter();
+        if (window.__htmlOverlayEnabled !== false) htmlOverlay.classList.remove('hidden');
       });
       video.addEventListener('canplay', () => {
         if (!video.paused) {
           fallback.classList.add('hidden');
-          htmlOverlay.classList.add('hidden');
+          if (window.__htmlOverlayEnabled !== false) htmlOverlay.classList.remove('hidden');
         }
       });
       video.addEventListener('error', () => {
         fallback.classList.remove('hidden');
-        htmlOverlay.classList.remove('hidden');
+        if (window.__htmlOverlayEnabled !== false) htmlOverlay.classList.remove('hidden');
       });
 
       if (window.Hls && Hls.isSupported()) {
+        let netFails = 0;
+        let mediaFails = 0;
         hlsInstance = new Hls({
+          enableWorker: true,
           liveDurationInfinity: true,
           lowLatencyMode: false,
-          liveSyncDurationCount: 3,
-          liveMaxLatencyDurationCount: 6,
-          maxBufferLength: 6,
-          maxMaxBufferLength: 12,
-          manifestLoadingTimeOut: 6000,
-          manifestLoadingMaxRetry: 12,
+          liveSyncDurationCount: 4,
+          liveMaxLatencyDurationCount: 16,
+          maxBufferLength: 10,
+          maxMaxBufferLength: 20,
+          backBufferLength: 10,
+          maxBufferHole: 0.5,
+          highBufferWatchdogPeriod: 2,
+          nudgeOffset: 0.1,
+          nudgeMaxRetry: 8,
+          manifestLoadingTimeOut: 8000,
+          manifestLoadingMaxRetry: 20,
           manifestLoadingRetryDelay: 350,
+          levelLoadingTimeOut: 8000,
+          levelLoadingMaxRetry: 20,
+          fragLoadingTimeOut: 10000,
+          fragLoadingMaxRetry: 10,
+          fragLoadingRetryDelay: 350,
         });
         hlsInstance.loadSource(src);
         hlsInstance.attachMedia(video);
-        hlsInstance.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}));
+        hlsInstance.on(Hls.Events.MANIFEST_PARSED, () => {
+          netFails = 0;
+          video.play().catch(() => {});
+        });
+        hlsInstance.on(Hls.Events.FRAG_BUFFERED, () => {
+          netFails = 0;
+          mediaFails = 0;
+        });
         hlsInstance.on(Hls.Events.ERROR, (_, data) => {
-          if (data.fatal && !hlsWarmupActive) {
-            setTimeout(() => { if (hlsInstance && !hlsWarmupActive) hlsInstance.loadSource(src); }, 350);
+          if (hlsWarmupActive) return;
+          if (!data.fatal) {
+            if ((data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR ||
+                 data.details === Hls.ErrorDetails.BUFFER_NUDGE_ON_STALL) &&
+                hlsInstance && Number.isFinite(hlsInstance.liveSyncPosition) && hlsInstance.liveSyncPosition > 0) {
+              try { video.currentTime = hlsInstance.liveSyncPosition; video.play().catch(() => {}); } catch {}
+            }
+            return;
+          }
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR && ++netFails <= 3) {
+            try { hlsInstance.startLoad(); } catch {}
+          } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && ++mediaFails <= 2) {
+            try { hlsInstance.recoverMediaError(); } catch {}
+          } else {
+            netFails = 0; mediaFails = 0;
+            setTimeout(() => { if (hlsInstance && !hlsWarmupActive) hlsInstance.loadSource('/hls/live.m3u8?v=' + Date.now()); }, 600);
           }
         });
       } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
@@ -1534,8 +1578,15 @@
     function toggleMuted() {
       const v = document.getElementById('hls-video');
       v.muted = !v.muted;
-      if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+      if (!v.muted) initAudioMeter();
       document.getElementById('btn-mute').textContent = v.muted ? 'Sesi Aç' : 'Sesi Kapat';
+    }
+
+    window.__htmlOverlayEnabled = true;
+    function toggleHtmlOverlay() {
+      window.__htmlOverlayEnabled = !window.__htmlOverlayEnabled;
+      document.getElementById('hls-html-overlay').classList.toggle('hidden', !window.__htmlOverlayEnabled);
+      document.getElementById('btn-overlay-toggle').textContent = window.__htmlOverlayEnabled ? 'HTML5: Açık' : 'HTML5: Kapalı';
     }
 
     function toggleSafeGuides() {
@@ -1616,19 +1667,21 @@
         return `
           <tr draggable="true" data-drag-id="${esc(it.id)}" class="${active ? 'bg-amber-500/10' : 'hover:bg-white/[0.02]'} cursor-grab">
             <td class="py-2.5 pr-2 mono text-xs ${active ? 'text-amber-400 font-bold' : 'text-slate-400'}">${idx + 1}</td>
-            <td class="py-2.5 pr-3 mono text-xs text-slate-300 whitespace-nowrap">${startLabel}</td>
-            <td class="py-2.5 pr-3 min-w-[160px]">
-              <div class="font-semibold text-white text-xs sm:text-sm">${esc(it.title)}${notes ? ` <span class="text-xs font-normal text-slate-400">· ${notes}</span>` : ''}</div>
-              <div class="text-[11px] mono text-slate-400 truncate max-w-[230px]">${esc(it.source)}</div>
+            <td class="py-2.5 pr-2 mono text-xs text-slate-300 whitespace-nowrap">${startLabel}</td>
+            <td class="py-2.5 pr-2 min-w-[110px] max-w-[200px]">
+              <div class="font-semibold text-white text-xs sm:text-sm truncate" title="${esc(it.title)}">${esc(it.title)}${notes ? ` <span class="text-xs font-normal text-slate-400">· ${notes}</span>` : ''}</div>
+              <div class="text-[11px] mono text-slate-400 truncate max-w-[190px]" title="${esc(it.source)}">${esc(it.source)}</div>
             </td>
-            <td class="py-2.5 pr-3 text-xs text-slate-300 whitespace-nowrap">${esc(mediaTypeLabel(it.media_type))}</td>
-            <td class="py-2.5 pr-3 text-right mono text-xs text-slate-300 whitespace-nowrap">${fmtSec(it.duration_sec)}</td>
-            <td class="py-2.5 text-right whitespace-nowrap text-xs">
-              ${canBreak ? `<button type="button" data-pl-action="break" data-id="${esc(it.id)}" class="text-slate-300 hover:text-amber-300 mr-2">Spot</button>` : ''}
-              <button type="button" data-pl-action="play" data-id="${esc(it.id)}" class="font-semibold text-amber-400 hover:text-amber-300 mr-2">Oynat</button>
-              <button type="button" data-pl-action="edit" data-id="${esc(it.id)}" class="text-slate-300 hover:text-white mr-2">Düzenle</button>
-              <button type="button" data-pl-action="dup" data-id="${esc(it.id)}" class="text-slate-400 hover:text-white mr-2">Kopya</button>
-              <button type="button" data-pl-action="del" data-id="${esc(it.id)}" class="text-slate-400 hover:text-red-400">Sil</button>
+            <td class="py-2.5 pr-2 text-xs text-slate-300 whitespace-nowrap">${esc(mediaTypeLabel(it.media_type))}</td>
+            <td class="py-2.5 pr-2 text-right mono text-xs text-slate-300 whitespace-nowrap">${fmtSec(it.duration_sec)}</td>
+            <td class="py-2.5 text-right whitespace-nowrap text-[11px]">
+              <div class="inline-flex items-center justify-end gap-1.5">
+                ${canBreak ? `<button type="button" data-pl-action="break" data-id="${esc(it.id)}" class="text-slate-300 hover:text-amber-300">Spot</button>` : ''}
+                <button type="button" data-pl-action="play" data-id="${esc(it.id)}" class="font-semibold text-amber-400 hover:text-amber-300">Oynat</button>
+                <button type="button" data-pl-action="edit" data-id="${esc(it.id)}" class="text-slate-300 hover:text-white">Düzenle</button>
+                <button type="button" data-pl-action="dup" data-id="${esc(it.id)}" class="text-slate-400 hover:text-white">Kopya</button>
+                <button type="button" data-pl-action="del" data-id="${esc(it.id)}" class="text-slate-400 hover:text-red-400">Sil</button>
+              </div>
             </td>
           </tr>`;
       }).join('');
@@ -2330,6 +2383,7 @@
     // Static Button & Form Bindings
     document.getElementById('mobile-menu-btn').onclick = () => document.getElementById('mobile-nav').classList.toggle('hidden');
     document.getElementById('btn-mute').onclick = toggleMuted;
+    document.getElementById('btn-overlay-toggle').onclick = toggleHtmlOverlay;
     document.getElementById('btn-safe-toggle').onclick = toggleSafeGuides;
     document.getElementById('btn-shortcuts').onclick = () => openModal('modal-shortcuts');
     document.getElementById('btn-emergency').onclick = async () => {
@@ -2372,6 +2426,84 @@
       };
       src.placeholder = map[k][0]; tp.value = map[k][1];
     };
+    let probeTimer = null;
+    let lastProbedURL = '';
+    async function probeSourceInput(force = false) {
+      const srcEl = document.getElementById('pl-source');
+      const statusEl = document.getElementById('pl-probe-status');
+      const durEl = document.getElementById('pl-dur');
+      const titleEl = document.getElementById('pl-title');
+      const typeEl = document.getElementById('pl-type');
+      const btn = document.getElementById('btn-probe-source');
+      const raw = (srcEl.value || '').trim();
+      if (!raw) {
+        statusEl.classList.add('hidden');
+        return;
+      }
+      if (!force && raw === lastProbedURL) return;
+      lastProbedURL = raw;
+
+      statusEl.textContent = 'Bağlantı inceleniyor (süre ve tür kontrol ediliyor)...';
+      statusEl.className = 'text-[11px] mt-1 text-slate-400';
+      btn.disabled = true;
+      try {
+        const res = await apiCall(`/api/media/probe?url=${encodeURIComponent(raw)}`);
+        if (!res || !res.probe_ok) {
+          statusEl.textContent = res && res.warning ? `İnceleme uyarısı: ${res.warning}` : 'Süre otomatik algılanamadı; belirttiğiniz süre kullanılacak.';
+          statusEl.className = 'text-[11px] mt-1 text-amber-300';
+          return;
+        }
+        if (res.is_live) {
+          typeEl.value = 'live';
+          statusEl.textContent = 'Canlı yayın algılandı — belirttiğiniz süre kullanılacak.';
+          statusEl.className = 'text-[11px] mt-1 text-amber-300';
+        } else if (res.duration_sec > 0) {
+          const secs = Math.round(res.duration_sec);
+          durEl.value = String(secs);
+          if (!titleEl.value.trim() && res.title) titleEl.value = res.title;
+          if (typeEl.value === 'live') typeEl.value = 'program';
+          statusEl.textContent = `Video süresi algılandı: ${fmtSec(secs)} (${secs} sn)${res.title ? ' · ' + res.title : ''}`;
+          statusEl.className = 'text-[11px] mt-1 text-emerald-400';
+        } else {
+          statusEl.textContent = 'Süre bilgisi alınamadı; belirttiğiniz süre kullanılacak.';
+          statusEl.className = 'text-[11px] mt-1 text-slate-400';
+        }
+      } catch (err) {
+        statusEl.textContent = 'Süre inceleme servisi henüz aktif değil; yerel güncelleme sonrası otomatik çalışır.';
+        statusEl.className = 'text-[11px] mt-1 text-slate-400';
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    document.getElementById('btn-probe-source').onclick = () => probeSourceInput(true);
+    document.getElementById('pl-source').addEventListener('input', (ev) => {
+      const val = (ev.target.value || '').trim().toLowerCase();
+      if (!val) {
+        document.getElementById('pl-probe-status').classList.add('hidden');
+        lastProbedURL = '';
+        return;
+      }
+      const kindEl = document.getElementById('pl-ingest-kind');
+      const typeEl = document.getElementById('pl-type');
+      let detected = null;
+      if (val.includes('.m3u8')) detected = 'hls';
+      else if (val.startsWith('rtmp://') || val.startsWith('rtmps://')) detected = 'rtmp';
+      else if (val.startsWith('srt://') || val.startsWith('udp://') || val.startsWith('rtsp://')) detected = 'srt';
+      else if (val.startsWith('ndi://')) detected = 'ndi';
+      else if (val.includes('youtube.com/') || val.includes('youtu.be/') || val.includes('twitch.tv/') || val.includes('vimeo.com/') || val.includes('dailymotion.com/') || val.includes('kick.com/')) detected = 'youtube';
+      if (detected && kindEl.value !== detected) {
+        kindEl.value = detected;
+        if (['hls', 'rtmp', 'srt', 'ndi'].includes(detected) && typeEl.value === 'program') {
+          typeEl.value = 'live';
+        }
+      }
+    });
+    document.getElementById('pl-source').addEventListener('paste', () => {
+      clearTimeout(probeTimer);
+      probeTimer = setTimeout(() => probeSourceInput(true), 250);
+    });
+    document.getElementById('pl-source').addEventListener('blur', () => probeSourceInput(false));
 
     document.getElementById('form-add-item').onsubmit = async (ev) => {
       ev.preventDefault();
@@ -2387,9 +2519,11 @@
           schedule_mode: mode,
         };
         if (mode !== 'sequential' && tVal) payload.scheduled_at = new Date(tVal).toISOString();
-        await apiCall('/api/playlist', 'POST', payload);
+        const created = await apiCall('/api/playlist', 'POST', payload);
         document.getElementById('pl-title').value = '';
-        showToast('Öğe akışa eklendi.');
+        document.getElementById('pl-probe-status').classList.add('hidden');
+        lastProbedURL = '';
+        showToast(created && created.duration_sec ? `Öğe akışa eklendi (${fmtSec(created.duration_sec)}).` : 'Öğe akışa eklendi.');
       } catch (err) { showToast(err.message, true); }
     };
 
