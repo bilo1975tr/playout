@@ -328,9 +328,10 @@ func (s *Service) ScanFolders(ctx context.Context, folderID string, onProgress f
 		if isCorrupt {
 			s.scanProg.Corrupt++
 		}
+		scanned := s.scanProg.Scanned
 		s.scanMu.Unlock()
 
-		if onProgress != nil && (s.scanProg.Scanned%5 == 0 || s.scanProg.Scanned == len(files)) {
+		if onProgress != nil && (scanned%5 == 0 || scanned == len(files)) {
 			onProgress()
 		}
 	}

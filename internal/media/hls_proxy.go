@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -337,25 +338,41 @@ func (p *hlsProxy) handleRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	trimmed := bytes.TrimSpace(body)
+	// Strip UTF-8 BOM if present so FFmpeg's HLS demuxer always sees #EXTM3U at byte 0
+	cleanBody := bytes.TrimPrefix(body, []byte{0xEF, 0xBB, 0xBF})
+	trimmed := bytes.TrimSpace(cleanBody)
 	if looksM3U8 || bytes.HasPrefix(trimmed, []byte("#EXTM3U")) {
+		if !bytes.HasPrefix(trimmed, []byte("#EXTM3U")) {
+			snippet := string(trimmed)
+			if len(snippet) > 120 {
+				snippet = snippet[:120]
+			}
+			http.Error(w, "upstream did not return valid #EXTM3U playlist: "+snippet, http.StatusBadGateway)
+			return
+		}
 		finalBase := resp.Request.URL
 		if finalBase == nil {
 			finalBase = parsed
 		}
-		rewritten := rewriteM3U8Playlist(string(body), finalBase, p.baseURL, sid, sess)
+		rewritten := strings.TrimLeft(rewriteM3U8Playlist(string(cleanBody), finalBase, p.baseURL, sid, sess), "\r\n\t ")
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Length", strconv.Itoa(len(rewritten)))
 		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, rewritten)
+		if r.Method != http.MethodHead {
+			_, _ = io.WriteString(w, rewritten)
+		}
 		return
 	}
 
 	if origCT := resp.Header.Get("Content-Type"); origCT != "" {
 		w.Header().Set("Content-Type", origCT)
 	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(body)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(body)
+	}
 }
 
 func (p *hlsProxy) fetchWithRetry(ctx context.Context, targetURL string, isSegment bool, rangeHeader string) (*http.Response, error) {

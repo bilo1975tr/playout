@@ -239,7 +239,6 @@ func (s *Service) FindEligible(now time.Time, channelID, category string, mediaT
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	inPrime := s.isInPrimeTime(now)
 	var candidates []domain.PSACampaign
 
 	for _, c := range s.campaigns {
@@ -264,9 +263,6 @@ func (s *Service) FindEligible(now time.Time, channelID, category string, mediaT
 			}
 		}
 		if c.MonthlyQuotaSec > 0 && c.PlayedTotalSec >= c.MonthlyQuotaSec {
-			continue
-		}
-		if inPrime && c.PrimeTimeQuotaSec > 0 && c.PlayedPrimeTimeSec >= c.PrimeTimeQuotaSec && c.PlayedTotalSec >= c.MonthlyQuotaSec {
 			continue
 		}
 		candidates = append(candidates, c)
@@ -326,7 +322,7 @@ func FindConflictFreeInsertIndex(playlist []domain.PlaylistItem, preferredIndex 
 	for idx := preferredIndex; idx <= len(playlist); idx++ {
 		prevIsPSA := idx > 0 && playlist[idx-1].MediaType == domain.MediaTypePSA
 		nextIsPSA := idx < len(playlist) && playlist[idx].MediaType == domain.MediaTypePSA
-		prevIsLocked := idx > 0 && idx < len(playlist) && playlist[idx].Locked && playlist[idx].ScheduleMode == domain.ScheduleHardTime
+		prevIsLocked := idx > 0 && playlist[idx-1].Locked && playlist[idx-1].ScheduleMode == domain.ScheduleHardTime
 		if !prevIsPSA && !nextIsPSA && !prevIsLocked {
 			return idx
 		}

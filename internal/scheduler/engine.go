@@ -49,6 +49,7 @@ type Engine struct {
 	endFillerItem       *domain.PlaylistItem
 	lastPSAInjectedAt   time.Time
 	preEmergency        *domain.PlaylistItem
+	emergencySource     string
 	onStateChange       func(domain.PlayoutSnapshot)
 }
 
@@ -282,8 +283,8 @@ func (e *Engine) tick(now time.Time) {
 		}
 	}
 
-	// Prewarm the next sequential item in the background (e.g. 1080p HD YouTube cache)
-	// so transitions happen instantly without stalling.
+	// Capture next sequential item source so background prewarming runs outside e.mu.
+	var prewarmSource string
 	if len(e.playlist) > 1 {
 		nextIdx := -1
 		if e.currentIndex+1 < len(e.playlist) {
@@ -292,9 +293,7 @@ func (e *Engine) tick(now time.Time) {
 			nextIdx = 0
 		}
 		if nextIdx >= 0 && nextIdx != e.currentIndex {
-			if pw, ok := e.media.(interface{ Prewarm(string) }); ok {
-				pw.Prewarm(e.playlist[nextIdx].Source)
-			}
+			prewarmSource = e.playlist[nextIdx].Source
 		}
 	}
 
@@ -318,6 +317,12 @@ func (e *Engine) tick(now time.Time) {
 		return
 	}
 	e.mu.Unlock()
+
+	if prewarmSource != "" {
+		if pw, ok := e.media.(interface{ Prewarm(string) }); ok {
+			pw.Prewarm(prewarmSource)
+		}
+	}
 }
 
 func (e *Engine) handleMediaItemEnded(itemID string) {
@@ -639,11 +644,19 @@ func (e *Engine) LoadSchedule(items []domain.PlaylistItem) []domain.PlaylistItem
 	e.failoverUntil = nil
 	e.failoverRecoveryIdx = -1
 	e.failoverItem = nil
+	if wasActive && len(clean) == 0 {
+		e.state = domain.StateStopped
+	}
 	e.savePlaylistLocked()
 	e.mu.Unlock()
 
 	if wasActive && len(clean) > 0 {
 		_ = e.startMediaForIndex(0, false)
+	} else if wasActive && len(clean) == 0 {
+		if e.media != nil {
+			_ = e.media.Stop()
+		}
+		e.notify()
 	} else {
 		e.notify()
 	}
@@ -1001,6 +1014,9 @@ func (e *Engine) TriggerEmergencyOverride(bannerText, source string) error {
 	if source == "" {
 		source = e.cfg.Media.FailoverSource
 	}
+	e.mu.Lock()
+	e.emergencySource = source
+	e.mu.Unlock()
 	emergItem := domain.PlaylistItem{
 		ID:          "emergency-override",
 		Title:       bannerText,
@@ -1367,7 +1383,12 @@ func (e *Engine) RefreshLiveOverlays() {
 		}
 		e.mu.RUnlock()
 	case domain.StateEmergency:
-		src := e.cfg.Media.FailoverSource
+		e.mu.RLock()
+		src := e.emergencySource
+		e.mu.RUnlock()
+		if src == "" {
+			src = e.cfg.Media.FailoverSource
+		}
 		emergItem := domain.PlaylistItem{
 			ID:          "emergency-override",
 			Title:       ov.EmergencyBanner,

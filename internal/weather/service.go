@@ -281,6 +281,7 @@ func (s *Service) SetLocation(ctx context.Context, loc config.WeatherLocation) e
 		s.locations = append([]config.WeatherLocation{loc}, s.locations...)
 		s.activeIndex = 0
 	}
+	s.lastRotate = time.Now()
 	s.mu.Unlock()
 
 	s.rebuildOrder()

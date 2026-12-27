@@ -20,6 +20,7 @@ import (
 	"bioplayout-go/internal/psa"
 	"bioplayout-go/internal/scheduler"
 	"bioplayout-go/internal/ticker"
+	"bioplayout-go/internal/updater"
 	"bioplayout-go/internal/weather"
 )
 
@@ -86,9 +87,25 @@ func main() {
 	}
 	sched.AttachLibraryAndAI(libSvc, aiSvc)
 
+	// GitHub Releases auto-updater
+	updateInterval := time.Duration(cfg.Update.CheckIntervalMinutes) * time.Minute
+	if updateInterval <= 0 {
+		updateInterval = 30 * time.Minute
+	}
+	updaterSvc := updater.NewService(updater.Options{
+		Enabled:         cfg.Update.Enabled,
+		Repo:            cfg.Update.Repo,
+		Interval:        updateInterval,
+		AllowPrerelease: cfg.Update.AllowPrerelease,
+		ConfigPath:      *configPath,
+		OnRestart:       stop,
+	})
+
 	// API + WebSocket + Web UI + HTML5 Overlay server
 	srv := api.NewServer(cfg, sched, overlayMgr, psaSvc, weatherSvc, tickerSvc)
 	srv.AttachLibraryAndAI(libSvc, aiSvc)
+	srv.AttachUpdater(updaterSvc)
+	updaterSvc.Start(ctx)
 
 	// Periodic WebSocket state push (every 1s for smooth countdown timers)
 	go func() {

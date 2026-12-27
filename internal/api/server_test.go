@@ -31,6 +31,7 @@ func TestAPIEndpointsEndToEnd(t *testing.T) {
 	cfg.Storage.PlaylistFile = filepath.Join(tmp, "playlist.json")
 	cfg.Storage.PSACampaignFile = filepath.Join(tmp, "psa.json")
 	cfg.Storage.AsRunFile = filepath.Join(tmp, "asrun.json")
+	cfg.Storage.PolicyFile = filepath.Join(tmp, "policy.json")
 	cfg.Weather.CacheFile = filepath.Join(tmp, "weather.json")
 
 	ff := media.NewFFmpegEngine(cfg.Media)

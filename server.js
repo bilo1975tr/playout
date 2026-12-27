@@ -109,16 +109,17 @@ const DEFAULT_PRESETS = [
   },
 ];
 
+const savedSettings = readJSON(SETTINGS_FILE, {});
 let studioSettings = {
   ...DEFAULT_SETTINGS,
-  ...readJSON(SETTINGS_FILE, {}),
+  ...savedSettings,
   rtuk_symbols: {
     ...DEFAULT_SETTINGS.rtuk_symbols,
-    ...(readJSON(SETTINGS_FILE, {}).rtuk_symbols || {}),
+    ...(savedSettings.rtuk_symbols || {}),
   },
   captions: {
     ...DEFAULT_SETTINGS.captions,
-    ...(readJSON(SETTINGS_FILE, {}).captions || {}),
+    ...(savedSettings.captions || {}),
   },
 };
 let ltPresets = readJSON(PRESETS_FILE, DEFAULT_PRESETS);
@@ -576,6 +577,8 @@ app.put('/api/playlist/:id', jsonParser, async (req, res) => {
             ? patch.scheduled_at || null
             : cur.scheduled_at,
     };
+    // Delete old ID so Go AddItem generates a unique ID instead of colliding with `id`.
+    delete updated.id;
 
     // Safely replace by adding new item, reordering to original slot, deleting old item
     const added = await callGoAPI('POST', '/api/playlist', updated);

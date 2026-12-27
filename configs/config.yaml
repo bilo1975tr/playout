@@ -147,3 +147,9 @@ policy:
   show_weather_on_filler: true
   stall_timeout_sec: 8
   auto_build_24h_on_start: true
+
+update:
+  enabled: true
+  repo: "" # Bos birakilirsa GitHub Actions ile gomulen repository otomatik kullanilir
+  check_interval_minutes: 30
+  allow_prerelease: false

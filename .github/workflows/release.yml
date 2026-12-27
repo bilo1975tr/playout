@@ -1,0 +1,105 @@
+name: Build & Release BIO Playout
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (example: v8.0.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows EXE & Setup Installer
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ inputs.version }}".Trim()
+          } else {
+            $tag = "${{ github.ref_name }}".Trim()
+          }
+          if (-not $tag.StartsWith("v")) { $tag = "v$tag" }
+          $num = $tag.TrimStart("v")
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "num=$num" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Run Go tests
+        run: go test ./...
+
+      - name: Build standalone Windows executable
+        shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+          GOOS: "windows"
+          GOARCH: "amd64"
+        run: |
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          $ldflags = "-s -w -X bioplayout-go/internal/updater.Version=${{ steps.ver.outputs.tag }} -X bioplayout-go/internal/updater.DefaultRepo=${{ github.repository }}"
+          go build -trimpath -ldflags "$ldflags" -o "dist\BioPlayout.exe" ./cmd/playout
+          Copy-Item "dist\BioPlayout.exe" "dist\BioPlayout-windows-amd64.exe" -Force
+
+      - name: Ensure Inno Setup is installed
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler (ISCC.exe) not found."
+          }
+
+      - name: Build Windows Setup Installer (.exe)
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          & $iscc "/DMyAppVersion=${{ steps.ver.outputs.num }}" "/DMyAppTag=${{ steps.ver.outputs.tag }}" "installer\bioplayout.iss"
+
+      - name: Generate SHA-256 checksums
+        shell: pwsh
+        run: |
+          $files = @(
+            "dist\BioPlayout-windows-amd64.exe",
+            "dist\BioPlayout-Setup-${{ steps.ver.outputs.tag }}.exe"
+          )
+          $lines = foreach ($f in $files) {
+            if (-not (Test-Path $f)) { throw "Missing release artifact: $f" }
+            $hash = (Get-FileHash -Algorithm SHA256 -Path $f).Hash.ToLower()
+            $name = Split-Path -Leaf $f
+            "$hash  $name"
+          }
+          $lines | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: BIO Playout ${{ steps.ver.outputs.tag }}
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+          files: |
+            dist/BioPlayout-windows-amd64.exe
+            dist/BioPlayout-Setup-${{ steps.ver.outputs.tag }}.exe
+            dist/SHA256SUMS.txt

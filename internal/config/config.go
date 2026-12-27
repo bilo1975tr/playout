@@ -19,6 +19,7 @@ type Config struct {
 	Weather  WeatherConfig   `yaml:"weather"`
 	Storage  StorageConfig   `yaml:"storage"`
 	Policy   PlayoutDefaults `yaml:"policy"`
+	Update   UpdateConfig    `yaml:"update"`
 }
 
 type ChannelConfig struct {
@@ -117,6 +118,13 @@ type PlayoutDefaults struct {
 	ShowWeatherOnFiller         bool    `yaml:"show_weather_on_filler"`
 	StallTimeoutSec             int     `yaml:"stall_timeout_sec"`
 	AutoBuild24hOnStart         bool    `yaml:"auto_build_24h_on_start"`
+}
+
+type UpdateConfig struct {
+	Enabled              bool   `yaml:"enabled"`
+	Repo                 string `yaml:"repo"` // "owner/repo" (auto-filled at build time if empty)
+	CheckIntervalMinutes int    `yaml:"check_interval_minutes"`
+	AllowPrerelease      bool   `yaml:"allow_prerelease"`
 }
 
 // Default returns safe operational defaults.
@@ -257,6 +265,12 @@ func Default() *Config {
 			ShowWeatherOnFiller:         true,
 			StallTimeoutSec:             8,
 			AutoBuild24hOnStart:         true,
+		},
+		Update: UpdateConfig{
+			Enabled:              true,
+			Repo:                 "",
+			CheckIntervalMinutes: 30,
+			AllowPrerelease:      false,
 		},
 	}
 }

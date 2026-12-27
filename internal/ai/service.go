@@ -193,11 +193,6 @@ func (s *Service) Build24HourSchedule(ctx context.Context, lib *library.Service,
 	return schedule, sourceLabel, nil
 }
 
-type daypartSlot struct {
-	HourOffset int
-	MediaType  domain.MediaType
-}
-
 func (s *Service) suggestDaypartOrder(ctx context.Context, apiKey string, now time.Time, healthy []domain.LibraryItem) ([]domain.MediaType, error) {
 	counts := map[domain.MediaType]int{}
 	for _, it := range healthy {

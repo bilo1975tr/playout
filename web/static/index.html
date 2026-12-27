@@ -144,6 +144,24 @@
     </div>
   </header>
 
+  <!-- Auto-Update Notification Banner (hidden unless a new GitHub release is available or installing) -->
+  <div id="update-banner" class="hidden bg-amber-950/85 border-b border-amber-500/40">
+    <div class="w-full max-w-[1440px] mx-auto px-5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+      <div class="flex flex-col gap-0.5 min-w-0">
+        <div id="update-banner-title" class="font-bold text-amber-200">Yeni sürüm çıktı</div>
+        <div id="update-banner-meta" class="text-amber-100/80 mono truncate"></div>
+      </div>
+      <div class="flex items-center gap-2 shrink-0">
+        <a id="update-banner-link" href="#" target="_blank" rel="noopener noreferrer" class="hidden btn btn-neutral btn-sm">Sürüm Notları</a>
+        <button type="button" id="btn-banner-update" class="btn btn-primary btn-sm">Güncelle ve Yeniden Başlat</button>
+        <button type="button" id="btn-banner-dismiss" class="btn-ghost text-xs rounded">Gizle</button>
+      </div>
+    </div>
+    <div id="update-banner-progress-wrap" class="hidden w-full h-1 bg-black/40">
+      <div id="update-banner-progress" class="h-full bg-amber-400 transition-[width] duration-150" style="width:0%"></div>
+    </div>
+  </div>
+
   <div id="toast" role="status" aria-live="polite" class="hidden fixed bottom-5 right-5 z-50 px-4 py-3 rounded-md text-sm font-medium bg-[#1B2130] border border-white/15 text-white shadow-2xl max-w-md"></div>
 
   <!-- Main Workspace -->
@@ -1151,6 +1169,18 @@
           <div id="diag-grid" class="grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs"></div>
         </div>
 
+        <!-- Auto-Update (GitHub Releases) -->
+        <div class="pb-4 divider-b flex flex-wrap items-center justify-between gap-3">
+          <div class="min-w-0">
+            <h3 class="text-sm font-bold text-white">Uygulama Sürümü ve Otomatik Güncelleme</h3>
+            <div id="update-panel-meta" class="text-xs text-slate-400 mono mt-0.5">Sürüm bilgisi yükleniyor...</div>
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <button type="button" id="btn-update-check" class="btn btn-neutral btn-sm">Güncellemeyi Kontrol Et</button>
+            <button type="button" id="btn-update-apply" class="hidden btn btn-primary btn-sm">Şimdi Güncelle ve Yeniden Başlat</button>
+          </div>
+        </div>
+
         <!-- FFmpeg Console -->
         <div class="flex flex-col gap-2">
           <div class="flex items-center justify-between text-xs text-slate-400">
@@ -1793,7 +1823,7 @@
       } else if (s.media_health?.running) {
         if (!video.paused && video.readyState >= 2) {
           fallback.classList.add('hidden');
-          htmlOverlay.classList.add('hidden');
+          htmlOverlay.classList.toggle('hidden', window.__htmlOverlayEnabled === false);
         } else if (video.readyState === 0 || video.error) {
           nudgeHLS(false);
         }
@@ -2659,8 +2689,10 @@
     document.getElementById('form-logo').onsubmit = async (ev) => {
       ev.preventDefault();
       try {
-        const lx = Number(document.getElementById('logo-x').value) || 56;
-        const ly = Number(document.getElementById('logo-y').value) || 44;
+        const lxRaw = document.getElementById('logo-x').value;
+        const lyRaw = document.getElementById('logo-y').value;
+        const lx = lxRaw === '' ? 56 : Number(lxRaw);
+        const ly = lyRaw === '' ? 44 : Number(lyRaw);
         await Promise.all([
           apiCall('/api/overlays/logo', 'PUT', {
             enabled: document.getElementById('logo-enabled').checked,
@@ -2794,10 +2826,15 @@
         if (st.running) {
           clearInterval(rtukSyncTimer);
           rtukSyncTimer = setInterval(async () => {
-            const cur = await apiCall('/api/psa/sync/status');
-            if (!cur.running) {
+            try {
+              const cur = await apiCall('/api/psa/sync/status');
+              if (!cur.running) {
+                clearInterval(rtukSyncTimer); btn.disabled = false; btn.textContent = 'Toplu Çek';
+                loadPSA(); loadRTUKSummary(); showToast(`RTÜK tarama tamamlandı.`);
+              }
+            } catch (err) {
               clearInterval(rtukSyncTimer); btn.disabled = false; btn.textContent = 'Toplu Çek';
-              loadPSA(); loadRTUKSummary(); showToast(`RTÜK tarama tamamlandı.`);
+              showToast(err.message || 'RTÜK tarama durumu alınamadı.', true);
             }
           }, 1500);
         } else { btn.disabled = false; btn.textContent = 'Toplu Çek'; loadPSA(); loadRTUKSummary(); }
@@ -2968,9 +3005,179 @@
     document.getElementById('psa-start').value = today;
     document.getElementById('psa-end').value = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
 
+    // -----------------------------------------------------------------------
+    // GitHub Releases Auto-Updater
+    // -----------------------------------------------------------------------
+    let updateBannerDismissed = false;
+    let updatePollTimer = null;
+    let updateRestartingFromVersion = '';
+
+    function isSafeHttpsUrl(u) {
+      try {
+        const parsed = new URL(String(u || ''));
+        return parsed.protocol === 'https:';
+      } catch {
+        return false;
+      }
+    }
+
+    function renderUpdateUI(st) {
+      if (!st) return;
+      const banner = document.getElementById('update-banner');
+      const bTitle = document.getElementById('update-banner-title');
+      const bMeta = document.getElementById('update-banner-meta');
+      const bLink = document.getElementById('update-banner-link');
+      const bBtn = document.getElementById('btn-banner-update');
+      const bProgWrap = document.getElementById('update-banner-progress-wrap');
+      const bProg = document.getElementById('update-banner-progress');
+
+      const pMeta = document.getElementById('update-panel-meta');
+      const pApply = document.getElementById('btn-update-apply');
+
+      const cur = st.current_version || 'v8.0.0';
+      const lat = st.latest_version || '';
+      const repoLabel = st.repo ? ` · ${st.repo}` : '';
+
+      if (updateRestartingFromVersion && cur !== updateRestartingFromVersion) {
+        updateRestartingFromVersion = '';
+        updateBannerDismissed = false;
+        showToast(`${cur} sürümüne başarıyla güncellendi!`);
+      }
+
+      if (!st.configured) {
+        pMeta.textContent = `Mevcut: ${cur} · GitHub deposu henüz yapılandırılmadı.`;
+        pApply.classList.add('hidden');
+        banner.classList.add('hidden');
+        return;
+      }
+
+      if (st.state === 'downloading') {
+        pMeta.textContent = `İndiriliyor (${st.progress_pct || 0}%): ${lat}${repoLabel}`;
+        bTitle.textContent = `Güncelleme indiriliyor: ${lat} (%${st.progress_pct || 0})`;
+        bMeta.textContent = st.asset_name || '';
+        bBtn.disabled = true; bBtn.textContent = `İndiriliyor %${st.progress_pct || 0}`;
+        bProgWrap.classList.remove('hidden'); bProg.style.width = `${st.progress_pct || 0}%`;
+        banner.classList.remove('hidden'); pApply.classList.add('hidden');
+      } else if (st.state === 'verifying') {
+        pMeta.textContent = `Doğrulanıyor (SHA-256): ${lat}${repoLabel}`;
+        bTitle.textContent = `Güncelleme doğrulanıyor: ${lat}`;
+        bMeta.textContent = 'Dosya bütünlüğü kontrol ediliyor...';
+        bBtn.disabled = true; bBtn.textContent = 'Doğrulanıyor...';
+        bProgWrap.classList.remove('hidden'); bProg.style.width = '100%';
+        banner.classList.remove('hidden'); pApply.classList.add('hidden');
+      } else if (st.state === 'restarting') {
+        pMeta.textContent = `Uygulama ${lat} sürümüyle yeniden başlatılıyor...`;
+        bTitle.textContent = `Yeniden başlatılıyor: ${lat}`;
+        bMeta.textContent = 'Birkaç saniye içinde yeni sürümle açılacak.';
+        bBtn.disabled = true; bBtn.textContent = 'Yeniden Başlatılıyor...';
+        bProgWrap.classList.remove('hidden'); bProg.style.width = '100%';
+        banner.classList.remove('hidden'); pApply.classList.add('hidden');
+      } else if (st.update_available) {
+        pMeta.textContent = `Yeni sürüm çıktı: ${lat} (Mevcut: ${cur})${repoLabel}`;
+        pApply.classList.remove('hidden'); pApply.disabled = false;
+        if (!updateBannerDismissed) {
+          bTitle.textContent = `Yeni versiyon çıktı: ${lat}`;
+          bMeta.textContent = `Mevcut sürüm: ${cur}${st.release_name ? ' · ' + st.release_name : ''}`;
+          bBtn.disabled = false; bBtn.textContent = 'Güncelle ve Yeniden Başlat';
+          bProgWrap.classList.add('hidden');
+          if (isSafeHttpsUrl(st.release_url)) {
+            bLink.href = st.release_url; bLink.classList.remove('hidden');
+          } else {
+            bLink.classList.add('hidden');
+          }
+          banner.classList.remove('hidden');
+        }
+      } else if (st.state === 'checking') {
+        pMeta.textContent = `Mevcut: ${cur} · Güncellemeler kontrol ediliyor...${repoLabel}`;
+        pApply.classList.add('hidden');
+      } else if (st.state === 'error') {
+        pMeta.textContent = `Mevcut: ${cur} · ${st.error || 'Kontrol hatası'}${repoLabel}`;
+        pApply.classList.add('hidden');
+        if (!updateBannerDismissed && st.error) {
+          banner.classList.add('hidden');
+        }
+      } else {
+        pMeta.textContent = `Mevcut: ${cur} · Güncel sürümü kullanıyorsunuz.${repoLabel}`;
+        pApply.classList.add('hidden');
+        banner.classList.add('hidden');
+      }
+    }
+
+    async function loadUpdateStatus() {
+      try {
+        const st = await apiCall('/api/update/status');
+        renderUpdateUI(st);
+        return st;
+      } catch {
+        return null;
+      }
+    }
+
+    async function checkForUpdate(manual = false) {
+      const btn = document.getElementById('btn-update-check');
+      if (manual && btn) { btn.disabled = true; btn.textContent = 'Kontrol ediliyor...'; }
+      try {
+        const st = await apiCall('/api/update/check', 'POST', {});
+        updateBannerDismissed = false;
+        renderUpdateUI(st);
+        if (manual) {
+          if (st.update_available) showToast(`Yeni versiyon çıktı: ${st.latest_version}`);
+          else if (st.state === 'error') showToast(st.error || 'Güncelleme kontrol edilemedi.', true);
+          else showToast('Uygulama güncel.');
+        }
+      } catch (err) {
+        if (manual) showToast(err.message, true);
+      } finally {
+        if (manual && btn) { btn.disabled = false; btn.textContent = 'Güncellemeyi Kontrol Et'; }
+      }
+    }
+
+    function pollUpdateProgress(prevVersion) {
+      updateRestartingFromVersion = prevVersion || '';
+      clearInterval(updatePollTimer);
+      let sawOffline = false;
+      updatePollTimer = setInterval(async () => {
+        try {
+          const st = await apiCall('/api/update/status');
+          renderUpdateUI(st);
+          if (sawOffline || (updateRestartingFromVersion && st.current_version !== updateRestartingFromVersion)) {
+            clearInterval(updatePollTimer);
+            setTimeout(() => location.reload(), 600);
+          } else if (st.state === 'error') {
+            clearInterval(updatePollTimer);
+            updateRestartingFromVersion = '';
+            showToast(st.error || 'Güncelleme başarısız oldu.', true);
+          }
+        } catch {
+          sawOffline = true;
+        }
+      }, 1000);
+    }
+
+    async function applyAppUpdate() {
+      try {
+        const cur = await loadUpdateStatus();
+        const st = await apiCall('/api/update/apply', 'POST', {});
+        renderUpdateUI(st);
+        pollUpdateProgress(cur?.current_version || '');
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    document.getElementById('btn-update-check').onclick = () => checkForUpdate(true);
+    document.getElementById('btn-update-apply').onclick = applyAppUpdate;
+    document.getElementById('btn-banner-update').onclick = applyAppUpdate;
+    document.getElementById('btn-banner-dismiss').onclick = () => {
+      updateBannerDismissed = true;
+      document.getElementById('update-banner').classList.add('hidden');
+    };
+
     initHLS();
     loadStudioSettings();
     loadTurkeyCatalog();
+    loadUpdateStatus();
+    setInterval(loadUpdateStatus, 60 * 1000);
     apiCall('/api/state').then(renderState).catch(() => {});
     connectWS();
     connectStudioEvents();

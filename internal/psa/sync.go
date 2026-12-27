@@ -698,7 +698,8 @@ func extractTVSpotFromRAR(ctx context.Context, probeBin, rarPath, spotsDir strin
 	}
 	defer rr.Close()
 
-	prefix := strings.TrimSuffix(sanitizeBaseName(filepath.Base(rarPath)), filepath.Ext(rarPath))
+	sanitizedRAR := sanitizeBaseName(filepath.Base(rarPath))
+	prefix := strings.TrimSuffix(sanitizedRAR, filepath.Ext(sanitizedRAR))
 	var candidates []archiveCandidate
 	skippedAltBant := false
 
@@ -767,7 +768,8 @@ func extractTVSpotFromZIP(ctx context.Context, probeBin, zipPath, spotsDir strin
 	}
 	defer zr.Close()
 
-	prefix := strings.TrimSuffix(sanitizeBaseName(filepath.Base(zipPath)), filepath.Ext(zipPath))
+	sanitizedZIP := sanitizeBaseName(filepath.Base(zipPath))
+	prefix := strings.TrimSuffix(sanitizedZIP, filepath.Ext(sanitizedZIP))
 	var candidates []archiveCandidate
 	skippedAltBant := false
 

@@ -265,6 +265,9 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 			if kind == KindHTTP {
 				args = append(args, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5")
 			}
+			if kind == KindHLS {
+				args = append(args, "-f", "hls")
+			}
 			if kind == KindNDI {
 				args = append(args, "-f", "libndi_newtek")
 			}
@@ -571,6 +574,9 @@ func (e *FFmpegEngine) BuildFeederArgs(req PlayRequest, tsOffsetSec float64) ([]
 			args = append(args, "-fflags", "+genpts+discardcorrupt")
 			if kind == KindHTTP {
 				args = append(args, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5")
+			}
+			if kind == KindHLS {
+				args = append(args, "-f", "hls")
 			}
 			if kind == KindNDI {
 				args = append(args, "-f", "libndi_newtek")
@@ -1197,6 +1203,10 @@ func (e *FFmpegEngine) pumpFeederAndWatch(
 				e.mu.Unlock()
 				if stillActive {
 					if _, wErr := masterWriter.Write(buf[:n]); wErr != nil {
+						fCancel()
+						if fCmd.Process != nil {
+							_ = fCmd.Process.Kill()
+						}
 						break
 					}
 				}
