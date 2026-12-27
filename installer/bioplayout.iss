@@ -51,6 +51,10 @@ Name: "{app}\tools"
 Source: "..\dist\BioPlayout.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\configs\config.yaml"; DestDir: "{app}\configs"; Flags: onlyifdoesntexist uninsneveruninstall
 Source: "..\run.bat"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\bundle-tools\ffmpeg.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
+Source: "..\bundle-tools\ffprobe.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
+Source: "..\bundle-tools\yt-dlp.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
+Source: "..\bundle-tools\deno.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "-config configs\config.yaml"; WorkingDir: "{app}"

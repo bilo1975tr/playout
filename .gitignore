@@ -11,3 +11,5 @@ tools/
 *.new
 *.bak
 apply-update.ps1
+bundle-tools/
+data/runtime.port
