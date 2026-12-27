@@ -216,6 +216,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/asrun/rtuk-report", s.handleExportRTUKReport)
 
 	// GitHub Releases Auto-Updater & Desktop Shutdown
+	mux.HandleFunc("GET /api/app/ping", s.handleAppPing)
 	mux.HandleFunc("GET /api/update/status", s.handleUpdateStatus)
 	mux.HandleFunc("POST /api/update/check", s.handleUpdateCheck)
 	mux.HandleFunc("POST /api/update/apply", s.handleUpdateApply)
@@ -1245,6 +1246,13 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, st)
+}
+
+func (s *Server) handleAppPing(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{
+		"app":     "bioplayout",
+		"version": updater.Version,
+	})
 }
 
 func (s *Server) handleAppShutdown(w http.ResponseWriter, r *http.Request) {

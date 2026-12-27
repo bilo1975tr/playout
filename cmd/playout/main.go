@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -45,14 +47,18 @@ func main() {
 		log.Fatalf("config error: %v", err)
 	}
 
-	panelURL := buildLocalPanelURL(cfg.Server.ListenAddr)
-	if isAlreadyRunning(cfg.Server.ListenAddr) {
-		log.Printf("BIO Playout zaten calisiyor (%s), uygulama penceresi aciliyor.", panelURL)
-		if !*noBrowser {
-			openAppWindow(panelURL)
-		}
+	ln, actualPort, reopened, err := acquireListenerOrReopen(cfg.Server.ListenAddr, *noBrowser)
+	if reopened {
 		return
 	}
+	if err != nil {
+		log.Fatalf("listen error: %v", err)
+	}
+	defer func() {
+		_ = ln.Close()
+		removeRuntimePortFile()
+	}()
+	panelURL := fmt.Sprintf("http://127.0.0.1:%d/", actualPort)
 
 	if cfg.Overlay.LogoPath != "" {
 		if err := media.EnsureDefaultLogo(cfg.Overlay.LogoPath); err != nil {
@@ -146,7 +152,6 @@ func main() {
 	sched.Start(ctx)
 
 	httpServer := &http.Server{
-		Addr:              cfg.Server.ListenAddr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
@@ -159,7 +164,7 @@ func main() {
 	log.Printf("============================================================")
 
 	go func() {
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http server error: %v", err)
 		}
 	}()
@@ -246,29 +251,158 @@ func setupLogFile() func() {
 	return func() { _ = f.Close() }
 }
 
-func resolveListenPort(listenAddr string) string {
-	_, port, err := net.SplitHostPort(listenAddr)
-	if err != nil || port == "" {
-		port = strings.TrimPrefix(listenAddr, ":")
-		if port == "" {
-			port = "3000"
+const runtimePortFile = "data/runtime.port"
+
+func parseListenHostPort(listenAddr string) (host string, port int) {
+	h, pStr, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		pStr = strings.TrimPrefix(listenAddr, ":")
+	} else {
+		host = h
+	}
+	p, err := strconv.Atoi(strings.TrimSpace(pStr))
+	if err != nil || p <= 0 || p > 65535 {
+		p = 3000
+	}
+	return host, p
+}
+
+func buildListenAddr(host string, port int) string {
+	pStr := strconv.Itoa(port)
+	if host == "" {
+		return ":" + pStr
+	}
+	return net.JoinHostPort(host, pStr)
+}
+
+func readRuntimePort() int {
+	raw, err := os.ReadFile(runtimePortFile)
+	if err != nil {
+		return 0
+	}
+	p, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || p <= 0 || p > 65535 {
+		return 0
+	}
+	return p
+}
+
+func writeRuntimePort(port int) {
+	if err := os.MkdirAll("data", 0o755); err != nil {
+		return
+	}
+	_ = os.WriteFile(runtimePortFile, []byte(strconv.Itoa(port)), 0o644)
+}
+
+func removeRuntimePortFile() {
+	_ = os.Remove(runtimePortFile)
+}
+
+func isTCPPortBusy(port int) bool {
+	pStr := strconv.Itoa(port)
+	for _, host := range []string{"127.0.0.1", "::1"} {
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, pStr), 80*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return true
 		}
 	}
-	return port
+	return false
 }
 
-func isAlreadyRunning(listenAddr string) bool {
-	port := resolveListenPort(listenAddr)
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", port), 300*time.Millisecond)
-	if err != nil {
+func isBioPlayoutAt(port int) bool {
+	if port <= 0 || port > 65535 {
 		return false
 	}
-	_ = conn.Close()
-	return true
+	client := &http.Client{Timeout: 400 * time.Millisecond}
+
+	// Primary fingerprint check
+	pingURL := fmt.Sprintf("http://127.0.0.1:%d/api/app/ping", port)
+	if resp, err := client.Get(pingURL); err == nil {
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			var payload struct {
+				App string `json:"app"`
+			}
+			if json.NewDecoder(resp.Body).Decode(&payload) == nil && payload.App == "bioplayout" {
+				return true
+			}
+		}
+	}
+
+	// Backward compatibility with earlier releases without /api/app/ping
+	statusURL := fmt.Sprintf("http://127.0.0.1:%d/api/update/status", port)
+	if resp, err := client.Get(statusURL); err == nil {
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			var payload map[string]any
+			if json.NewDecoder(resp.Body).Decode(&payload) == nil {
+				_, hasVer := payload["current_version"].(string)
+				_, hasEnabled := payload["enabled"].(bool)
+				_, hasConf := payload["configured"].(bool)
+				_, hasState := payload["state"].(string)
+				if hasVer && hasEnabled && hasConf && hasState {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
-func buildLocalPanelURL(listenAddr string) string {
-	return fmt.Sprintf("http://localhost:%s/", resolveListenPort(listenAddr))
+func acquireListenerOrReopen(listenAddr string, noBrowser bool) (net.Listener, int, bool, error) {
+	host, basePort := parseListenHostPort(listenAddr)
+
+	// 1. Check previously recorded runtime port first (fast path when reopening)
+	if saved := readRuntimePort(); saved > 0 && isBioPlayoutAt(saved) {
+		panelURL := fmt.Sprintf("http://127.0.0.1:%d/", saved)
+		log.Printf("BIO Playout zaten calisiyor (%s), uygulama penceresi aciliyor.", panelURL)
+		if !noBrowser {
+			openAppWindow(panelURL)
+		}
+		return nil, saved, true, nil
+	}
+
+	// 2. Single fast pass: reopen if BIO Playout answers, skip ports occupied by other apps, otherwise bind first free port
+	for p := basePort; p <= basePort+50 && p <= 65535; p++ {
+		if isTCPPortBusy(p) {
+			if isBioPlayoutAt(p) {
+				writeRuntimePort(p)
+				panelURL := fmt.Sprintf("http://127.0.0.1:%d/", p)
+				log.Printf("BIO Playout zaten calisiyor (%s), uygulama penceresi aciliyor.", panelURL)
+				if !noBrowser {
+					openAppWindow(panelURL)
+				}
+				return nil, p, true, nil
+			}
+			log.Printf("Port %d baska bir uygulama tarafindan kullaniliyor, sonraki bos port deneniyor...", p)
+			continue
+		}
+		addr := buildListenAddr(host, p)
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			log.Printf("Port %d acilamadi (%v), sonraki bos port deneniyor...", p, err)
+			continue
+		}
+		writeRuntimePort(p)
+		if p != basePort {
+			log.Printf("Varsayilan port %d dolu oldugu icin BIO Playout port %d uzerinde baslatiliyor.", basePort, p)
+		}
+		return ln, p, false, nil
+	}
+
+	// 3. Fallback to OS-assigned ephemeral free port
+	ln, err := net.Listen("tcp", buildListenAddr(host, 0))
+	if err != nil {
+		return nil, 0, false, err
+	}
+	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		_ = ln.Close()
+		return nil, 0, false, errors.New("TCP portu alinamadi")
+	}
+	writeRuntimePort(tcpAddr.Port)
+	return ln, tcpAddr.Port, false, nil
 }
 
 func findWindowsAppBrowser() string {
