@@ -120,6 +120,7 @@ type Service struct {
 	status          Status
 	downloadURL     string
 	checksumURL     string
+	lastETag        string
 	applyInProgress bool
 	onChange        func(Status)
 	// Hook points for tests.
@@ -136,7 +137,7 @@ func NewService(opts Options) *Service {
 		opts.Repo = strings.TrimSpace(DefaultRepo)
 	}
 	if opts.Interval <= 0 {
-		opts.Interval = 30 * time.Minute
+		opts.Interval = 2 * time.Minute
 	}
 	if strings.TrimSpace(opts.APIBaseURL) == "" {
 		opts.APIBaseURL = "https://api.github.com"
@@ -187,9 +188,10 @@ func (s *Service) Start(ctx context.Context) {
 	if !s.opts.Enabled || !s.status.Configured {
 		return
 	}
+	log.Printf("Otomatik guncelleme aktif: depo=%s mevcut=%s aralik=%s", s.status.Repo, s.status.CurrentVersion, s.opts.Interval)
 	go func() {
 		// Short delay so initial server startup is never slowed down.
-		timer := time.NewTimer(8 * time.Second)
+		timer := time.NewTimer(3 * time.Second)
 		defer timer.Stop()
 		select {
 		case <-ctx.Done():
@@ -247,6 +249,8 @@ func (s *Service) Check(ctx context.Context) (Status, error) {
 	allowPre := s.opts.AllowPrerelease
 	baseURL := strings.TrimRight(s.opts.APIBaseURL, "/")
 	assetName := s.opts.AssetName
+	prevState := s.status.State
+	prevETag := s.lastETag
 	s.status.State = StateChecking
 	s.status.Error = ""
 	s.mu.Unlock()
@@ -266,6 +270,9 @@ func (s *Service) Check(ctx context.Context) (Status, error) {
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "BioPlayout/"+normalizeVersionLabel(s.opts.CurrentVersion))
+	if prevETag != "" {
+		req.Header.Set("If-None-Match", prevETag)
+	}
 
 	resp, err := s.client.Do(req)
 	if err != nil {
@@ -273,6 +280,24 @@ func (s *Service) Check(ctx context.Context) (Status, error) {
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusNotModified {
+		now := time.Now().UTC()
+		s.mu.Lock()
+		s.status.LastCheckedAt = &now
+		if prevState == "" || prevState == StateChecking || prevState == StateIdle {
+			if s.status.UpdateAvailable {
+				s.status.State = StateAvailable
+			} else {
+				s.status.State = StateUpToDate
+			}
+		} else {
+			s.status.State = prevState
+		}
+		st := s.status
+		s.mu.Unlock()
+		s.notify()
+		return st, nil
+	}
 	if resp.StatusCode == http.StatusNotFound {
 		now := time.Now().UTC()
 		s.mu.Lock()
@@ -287,6 +312,11 @@ func (s *Service) Check(ctx context.Context) (Status, error) {
 	}
 	if resp.StatusCode != http.StatusOK {
 		return s.failCheck(fmt.Errorf("GitHub API yanıt kodu: %d", resp.StatusCode))
+	}
+	if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
+		s.mu.Lock()
+		s.lastETag = etag
+		s.mu.Unlock()
 	}
 
 	var rel githubRelease
@@ -402,12 +432,18 @@ func (s *Service) Check(ctx context.Context) (Status, error) {
 	}
 	st := s.status
 	s.mu.Unlock()
+	if st.UpdateAvailable {
+		log.Printf("Yeni surum bulundu: %s (mevcut: %s)", st.LatestVersion, st.CurrentVersion)
+	} else if st.State == StateError && st.Error != "" {
+		log.Printf("Guncelleme kontrol uyarisi: %s", st.Error)
+	}
 	s.notify()
 	return st, nil
 }
 
 func (s *Service) failCheck(err error) (Status, error) {
 	now := time.Now().UTC()
+	log.Printf("Guncelleme kontrol hatasi: %v", err)
 	s.mu.Lock()
 	s.status.LastCheckedAt = &now
 	s.status.State = StateError

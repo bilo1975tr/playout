@@ -114,10 +114,10 @@ func main() {
 	}
 	sched.AttachLibraryAndAI(libSvc, aiSvc)
 
-	// GitHub Releases auto-updater
+	// GitHub Releases auto-updater (uses ETag conditional requests so 2-minute polling costs zero quota when unchanged)
 	updateInterval := time.Duration(cfg.Update.CheckIntervalMinutes) * time.Minute
-	if updateInterval <= 0 {
-		updateInterval = 30 * time.Minute
+	if updateInterval <= 0 || cfg.Update.CheckIntervalMinutes == 30 {
+		updateInterval = 2 * time.Minute
 	}
 	updaterSvc := updater.NewService(updater.Options{
 		Enabled:         cfg.Update.Enabled,

@@ -3210,7 +3210,10 @@
     loadStudioSettings();
     loadTurkeyCatalog();
     loadUpdateStatus();
-    setInterval(loadUpdateStatus, 60 * 1000);
+    setInterval(loadUpdateStatus, 15 * 1000);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) loadUpdateStatus();
+    });
     apiCall('/api/state').then(renderState).catch(() => {});
     connectWS();
     connectStudioEvents();

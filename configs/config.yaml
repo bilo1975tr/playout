@@ -151,5 +151,5 @@ policy:
 update:
   enabled: true
   repo: "" # Bos birakilirsa GitHub Actions ile gomulen repository otomatik kullanilir
-  check_interval_minutes: 30
+  check_interval_minutes: 2
   allow_prerelease: false

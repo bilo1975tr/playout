@@ -269,7 +269,7 @@ func Default() *Config {
 		Update: UpdateConfig{
 			Enabled:              true,
 			Repo:                 "",
-			CheckIntervalMinutes: 30,
+			CheckIntervalMinutes: 2,
 			AllowPrerelease:      false,
 		},
 	}
