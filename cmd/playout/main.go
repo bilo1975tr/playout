@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -169,15 +170,40 @@ func main() {
 		}
 	}()
 
+	var winTracker appWindowTracker
+	var tray *systemTray
+	openMainWindow := func() {
+		openAppWindowTracked(ctx, panelURL, &winTracker, func() {
+			if ctx.Err() == nil && tray != nil {
+				tray.ShowBalloon(
+					"BIO Playout",
+					"Uygulama sistem tepsisine küçültüldü ve arka planda çalışıyor. Tamamen kapatmak için simgeye sağ tıklayıp \"Uygulamayı Kapat\" seçin.",
+				)
+			}
+		})
+	}
+	tray = startSystemTray(trayOptions{
+		Tooltip:   "BIO Playout — Sistem tepsisinde çalışıyor",
+		OnOpen:    openMainWindow,
+		OnOverlay: func() { openAppWindow(panelURL + "overlay") },
+		OnQuit: func() {
+			log.Println("Sistem tepsisinden kapatma istendi.")
+			stop()
+		},
+	})
+	defer tray.Close()
+
 	if !*noBrowser {
 		go func() {
 			time.Sleep(600 * time.Millisecond)
-			openAppWindow(panelURL)
+			openMainWindow()
 		}()
 	}
 
 	<-ctx.Done()
 	log.Println("Shutting down BIO Playout Go engine...")
+	winTracker.Close()
+	tray.Close()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(shutdownCtx)
@@ -438,6 +464,95 @@ func findWindowsAppBrowser() string {
 	return ""
 }
 
+type appWindowTracker struct {
+	mu  sync.Mutex
+	cmd *exec.Cmd
+}
+
+func (w *appWindowTracker) Set(cmd *exec.Cmd) {
+	w.mu.Lock()
+	w.cmd = cmd
+	w.mu.Unlock()
+}
+
+func (w *appWindowTracker) ClearIf(cmd *exec.Cmd) {
+	w.mu.Lock()
+	if w.cmd == cmd {
+		w.cmd = nil
+	}
+	w.mu.Unlock()
+}
+
+func (w *appWindowTracker) Close() {
+	w.mu.Lock()
+	cmd := w.cmd
+	w.cmd = nil
+	w.mu.Unlock()
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+}
+
+func appWindowProfileDir() string {
+	dir := filepath.Join("data", "window-profile")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return ""
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		return abs
+	}
+	return dir
+}
+
+func openAppWindowTracked(ctx context.Context, targetURL string, tracker *appWindowTracker, onClosed func()) {
+	var cmd *exec.Cmd
+	dedicated := false
+	switch runtime.GOOS {
+	case "windows":
+		if browserBin := findWindowsAppBrowser(); browserBin != "" {
+			args := []string{
+				"--app=" + targetURL,
+				"--window-size=1440,900",
+				"--no-first-run",
+				"--no-default-browser-check",
+				"--disable-background-mode",
+			}
+			if profileDir := appWindowProfileDir(); profileDir != "" {
+				args = append(args, "--user-data-dir="+profileDir)
+				dedicated = true
+			}
+			cmd = exec.Command(browserBin, args...)
+		} else {
+			cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL)
+		}
+	case "darwin":
+		cmd = exec.Command("open", targetURL)
+	default:
+		cmd = exec.Command("xdg-open", targetURL)
+	}
+
+	startedAt := time.Now()
+	if err := cmd.Start(); err != nil {
+		log.Printf("Uygulama penceresi acilamadi (%s): %v", targetURL, err)
+		return
+	}
+	if !dedicated {
+		return
+	}
+	if tracker != nil {
+		tracker.Set(cmd)
+	}
+	go func() {
+		_ = cmd.Wait()
+		if tracker != nil {
+			tracker.ClearIf(cmd)
+		}
+		if ctx.Err() == nil && time.Since(startedAt) >= 2*time.Second && onClosed != nil {
+			onClosed()
+		}
+	}()
+}
+
 func openAppWindow(targetURL string) {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
@@ -456,3 +571,4 @@ func openAppWindow(targetURL string) {
 		log.Printf("Uygulama penceresi acilamadi (%s): %v", targetURL, err)
 	}
 }
+

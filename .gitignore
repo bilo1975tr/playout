@@ -13,3 +13,7 @@ tools/
 apply-update.ps1
 bundle-tools/
 data/runtime.port
+data/window-profile/
+cmd/playout/*.syso
+
+

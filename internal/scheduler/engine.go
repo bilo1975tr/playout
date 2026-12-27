@@ -177,7 +177,24 @@ func (e *Engine) Start(ctx context.Context) {
 				return
 			case <-sweepTicker.C:
 				if e.psa != nil {
-					e.psa.SweepExpired(time.Now().UTC())
+					nowUTC := time.Now().UTC()
+					e.psa.SweepExpired(nowUTC)
+					st := e.psa.AutoSettings()
+					if st.AutoMode && !e.psa.SyncStatus().Running {
+						interval := time.Duration(st.AutoSyncIntervalMin) * time.Minute
+						if interval <= 0 {
+							interval = 360 * time.Minute
+						}
+						if st.LastAutoSyncAt == nil || nowUTC.Sub(*st.LastAutoSyncAt) >= interval {
+							e.psa.MarkAutoSyncDone(nowUTC)
+							e.psa.StartBackgroundSync(psa.SyncOptions{
+								ChannelID:   e.cfg.Channel.ID,
+								AutoApprove: true,
+							}, func() {
+								e.notify()
+							})
+						}
+					}
 				}
 			case now := <-ticker.C:
 				e.tick(now.UTC())
@@ -250,8 +267,8 @@ func (e *Engine) tick(now time.Time) {
 	}
 
 	// 4. Optional automatic mid-program Bumper + RTÜK PSA break for long manually added films/shows
-	if e.policy.InterruptLongProgramsForPSA &&
-		e.psa != nil &&
+	if e.psa != nil &&
+		(e.policy.InterruptLongProgramsForPSA || e.psa.AutoSettings().AutoMode) &&
 		dur >= e.policy.LongProgramMinSec &&
 		cur.ParentItemID == "" &&
 		cur.MediaType != domain.MediaTypeFiller &&
@@ -263,23 +280,16 @@ func (e *Engine) tick(now time.Time) {
 		if interval <= 0 {
 			interval = 45 * time.Minute
 		}
-		if !e.lastPSAInjectedAt.IsZero() && now.Sub(e.lastPSAInjectedAt) >= interval {
-			curID := cur.ID
-			e.lastPSAInjectedAt = now
-			e.mu.Unlock()
-			if _, err := e.InjectPSABreak(curID, ""); err == nil {
+		due := (!e.lastPSAInjectedAt.IsZero() && now.Sub(e.lastPSAInjectedAt) >= interval) ||
+			(e.lastPSAInjectedAt.IsZero() && elapsed >= interval.Seconds())
+		if due {
+			if _, okSpot := e.psa.FindNextForAir(now, e.cfg.Channel.ID, "", domain.PSAVideoAudio); okSpot {
+				curID := cur.ID
+				e.lastPSAInjectedAt = now
+				e.mu.Unlock()
+				_, _ = e.InjectPSABreak(curID, "")
 				return
 			}
-			return
-		}
-		if e.lastPSAInjectedAt.IsZero() && elapsed >= interval.Seconds() {
-			curID := cur.ID
-			e.lastPSAInjectedAt = now
-			e.mu.Unlock()
-			if _, err := e.InjectPSABreak(curID, ""); err == nil {
-				return
-			}
-			return
 		}
 	}
 
@@ -840,16 +850,13 @@ func (e *Engine) InjectPSABreak(itemID, campaignID string) ([]domain.PlaylistIte
 		spot = c
 		foundSpot = true
 	} else {
-		for _, c := range e.psa.List() {
-			if c.Active && c.MediaType == domain.PSAVideoAudio && c.Status != "pending_review" && c.Status != "rejected" {
-				spot = c
-				foundSpot = true
-				break
-			}
+		if c, ok := e.psa.FindNextForAir(time.Now(), e.cfg.Channel.ID, "", domain.PSAVideoAudio); ok {
+			spot = c
+			foundSpot = true
 		}
 	}
 	if !foundSpot {
-		return nil, fmt.Errorf("onaylı ve aktif görüntülü RTÜK kamu spotu bulunamadı")
+		return nil, fmt.Errorf("şu anki saat penceresinde (08:00–22:00) yayınlanabilecek onaylı RTÜK kamu spotu bulunamadı")
 	}
 
 	e.mu.Lock()

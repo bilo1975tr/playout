@@ -192,12 +192,17 @@ func (s *Server) Handler() http.Handler {
 	// RTÜK & PSA
 	mux.HandleFunc("GET /api/psa", s.handleListPSA)
 	mux.HandleFunc("POST /api/psa", s.handleUpsertPSA)
+	mux.HandleFunc("GET /api/psa/summary", s.handlePSASummary)
+	mux.HandleFunc("GET /api/psa/rules", s.handlePSARules)
+	mux.HandleFunc("GET /api/psa/auto-mode", s.handleGetPSAAutoMode)
+	mux.HandleFunc("PUT /api/psa/auto-mode", s.handleSetPSAAutoMode)
 	mux.HandleFunc("GET /api/psa/catalog", s.handleListRTUKCatalog)
 	mux.HandleFunc("POST /api/psa/import", s.handleImportRTUKSpot)
 	mux.HandleFunc("POST /api/psa/sync", s.handleSyncPSA)
 	mux.HandleFunc("GET /api/psa/sync/status", s.handleSyncPSAStatus)
 	mux.HandleFunc("POST /api/psa/approve-all", s.handleApproveAllPSA)
 	mux.HandleFunc("POST /api/psa/queue-approved", s.handleQueueApprovedPSA)
+	mux.HandleFunc("POST /api/psa/{id}/approval", s.handleSetPSAApproval)
 	mux.HandleFunc("POST /api/psa/{id}/approve", s.handleApprovePSA)
 	mux.HandleFunc("POST /api/psa/{id}/reject", s.handleRejectPSA)
 	mux.HandleFunc("POST /api/psa/{id}/inject", s.handleInjectPSA)
@@ -692,6 +697,80 @@ func (s *Server) handleSyncPSAStatus(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, s.psa.SyncStatus())
 }
 
+func (s *Server) handlePSASummary(w http.ResponseWriter, _ *http.Request) {
+	if s.psa == nil {
+		writeError(w, http.StatusServiceUnavailable, "PSA servisi yok")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.psa.Summary(time.Now()))
+}
+
+func (s *Server) handlePSARules(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, psa.OfficialLawRules())
+}
+
+func (s *Server) handleGetPSAAutoMode(w http.ResponseWriter, _ *http.Request) {
+	if s.psa == nil {
+		writeError(w, http.StatusServiceUnavailable, "PSA servisi yok")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.psa.AutoSettings())
+}
+
+func (s *Server) handleSetPSAAutoMode(w http.ResponseWriter, r *http.Request) {
+	if s.psa == nil {
+		writeError(w, http.StatusServiceUnavailable, "PSA servisi yok")
+		return
+	}
+	var body struct {
+		AutoMode bool `json:"auto_mode"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "geçersiz JSON")
+		return
+	}
+	st := s.psa.SetAutoMode(body.AutoMode)
+	syncStarted := false
+	if body.AutoMode && !s.psa.SyncStatus().Running && len(s.psa.List()) == 0 {
+		s.psa.MarkAutoSyncDone(time.Now())
+		_, syncStarted = s.psa.StartBackgroundSync(psa.SyncOptions{
+			ChannelID:   s.cfg.Channel.ID,
+			AutoApprove: true,
+		}, func() {
+			s.Broadcast(s.scheduler.Snapshot())
+		})
+	}
+	s.Broadcast(s.scheduler.Snapshot())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"auto_mode":             st.AutoMode,
+		"auto_sync_interval_min": st.AutoSyncIntervalMin,
+		"last_auto_sync_at":     st.LastAutoSyncAt,
+		"sync_started":          syncStarted,
+	})
+}
+
+func (s *Server) handleSetPSAApproval(w http.ResponseWriter, r *http.Request) {
+	if s.psa == nil {
+		writeError(w, http.StatusServiceUnavailable, "PSA servisi yok")
+		return
+	}
+	id := r.PathValue("id")
+	var body struct {
+		Approved bool `json:"approved"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "geçersiz JSON")
+		return
+	}
+	updated, err := s.psa.SetApproval(id, body.Approved)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.Broadcast(s.scheduler.Snapshot())
+	writeJSON(w, http.StatusOK, updated)
+}
+
 func (s *Server) handleApprovePSA(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	updated, err := s.psa.Approve(id)
@@ -934,14 +1013,7 @@ func (s *Server) handleApproveAllPSA(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "PSA servisi yok")
 		return
 	}
-	approved := 0
-	for _, c := range s.psa.List() {
-		if c.Status == "pending_review" {
-			if _, err := s.psa.Approve(c.ID); err == nil {
-				approved++
-			}
-		}
-	}
+	approved := s.psa.ApproveAllPending()
 	s.Broadcast(s.scheduler.Snapshot())
 	writeJSON(w, http.StatusOK, map[string]int{"approved": approved})
 }

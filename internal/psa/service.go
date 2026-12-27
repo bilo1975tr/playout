@@ -14,26 +14,45 @@ import (
 	"bioplayout-go/internal/domain"
 )
 
-// Service enforces RTÜK public service announcement rules, duration limits, expiry, and quotas.
+// AutoSettings persists the RTÜK auto-sync & auto-scheduling toggle next to campaigns.
+type AutoSettings struct {
+	AutoMode            bool       `json:"auto_mode"`
+	AutoSyncIntervalMin int        `json:"auto_sync_interval_min"`
+	LastAutoSyncAt      *time.Time `json:"last_auto_sync_at,omitempty"`
+}
+
+// Service enforces RTÜK public service announcement rules, duration limits, expiry, quotas, and law rotation.
 type Service struct {
-	mu        sync.RWMutex
-	cfg       config.PSAConfig
-	storePath string
-	campaigns []domain.PSACampaign
+	mu               sync.RWMutex
+	cfg              config.PSAConfig
+	storePath        string
+	settingsPath     string
+	settings         AutoSettings
+	campaigns        []domain.PSACampaign
+	lastPlayedByLaw  map[int]string
+	lastPlayedGlobal string
 
 	syncMu  sync.Mutex
 	syncJob SyncJobStatus
 }
 
 func NewService(cfg config.PSAConfig, storePath string) (*Service, error) {
+	settingsPath := ""
+	if storePath != "" {
+		settingsPath = filepath.Join(filepath.Dir(storePath), "psa_settings.json")
+	}
 	s := &Service{
-		cfg:       cfg,
-		storePath: storePath,
+		cfg:             cfg,
+		storePath:       storePath,
+		settingsPath:    settingsPath,
+		settings:        AutoSettings{AutoSyncIntervalMin: 360},
+		lastPlayedByLaw: make(map[int]string),
 	}
 	if storePath != "" {
 		if err := s.load(); err != nil && !os.IsNotExist(err) {
 			return nil, err
 		}
+		s.loadSettings()
 	}
 	s.SweepExpired(time.Now().UTC())
 	return s, nil
@@ -138,19 +157,36 @@ func (s *Service) Upsert(c domain.PSACampaign) (domain.PSACampaign, error) {
 
 // Approve transitions a verified staging campaign into active approved broadcast rotation.
 func (s *Service) Approve(id string) (domain.PSACampaign, error) {
+	return s.SetApproval(id, true)
+}
+
+// Reject marks a staged or active PSA campaign as disabled/rejected so auto-mode won't air it.
+func (s *Service) Reject(id string) (domain.PSACampaign, error) {
+	return s.SetApproval(id, false)
+}
+
+// SetApproval enables or disables a single PSA campaign even when AutoMode is active.
+func (s *Service) SetApproval(id string, approved bool) (domain.PSACampaign, error) {
 	s.mu.Lock()
 	var updated domain.PSACampaign
 	found := false
 	for i := range s.campaigns {
 		if s.campaigns[i].ID == id {
-			if time.Now().UTC().After(s.campaigns[i].EndDate) {
+			if approved {
+				if time.Now().UTC().After(s.campaigns[i].EndDate) {
+					s.campaigns[i].Active = false
+					s.campaigns[i].Status = "expired"
+					updated = s.campaigns[i]
+					s.mu.Unlock()
+					s.save()
+					return updated, fmt.Errorf("süresi dolmuş spot onaylanamaz")
+				}
+				s.campaigns[i].Status = "approved"
+				s.campaigns[i].Active = true
+			} else {
+				s.campaigns[i].Status = "rejected"
 				s.campaigns[i].Active = false
-				s.campaigns[i].Status = "expired"
-				s.mu.Unlock()
-				return s.campaigns[i], fmt.Errorf("süresi dolmuş spot onaylanamaz")
 			}
-			s.campaigns[i].Status = "approved"
-			s.campaigns[i].Active = true
 			updated = s.campaigns[i]
 			found = true
 			break
@@ -164,26 +200,55 @@ func (s *Service) Approve(id string) (domain.PSACampaign, error) {
 	return updated, nil
 }
 
-// Reject marks a staged PSA campaign as rejected and inactive.
-func (s *Service) Reject(id string) (domain.PSACampaign, error) {
+// ApproveAllPending approves all pending_review campaigns without re-enabling user-rejected spots.
+func (s *Service) ApproveAllPending() int {
+	now := time.Now().UTC()
 	s.mu.Lock()
-	var updated domain.PSACampaign
-	found := false
+	approved := 0
 	for i := range s.campaigns {
-		if s.campaigns[i].ID == id {
-			s.campaigns[i].Status = "rejected"
-			s.campaigns[i].Active = false
-			updated = s.campaigns[i]
-			found = true
-			break
+		if s.campaigns[i].Status == "pending_review" && !now.After(s.campaigns[i].EndDate) {
+			s.campaigns[i].Status = "approved"
+			s.campaigns[i].Active = true
+			approved++
 		}
 	}
 	s.mu.Unlock()
-	if !found {
-		return domain.PSACampaign{}, fmt.Errorf("kampanya bulunamadı: %s", id)
+	if approved > 0 {
+		s.save()
 	}
-	s.save()
-	return updated, nil
+	return approved
+}
+
+// AutoSettings returns the current auto-sync & auto-scheduling settings.
+func (s *Service) AutoSettings() AutoSettings {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.settings
+}
+
+// SetAutoMode updates AutoMode and optionally approves pending_review spots (never touching rejected spots).
+func (s *Service) SetAutoMode(enabled bool) AutoSettings {
+	s.mu.Lock()
+	s.settings.AutoMode = enabled
+	if s.settings.AutoSyncIntervalMin <= 0 {
+		s.settings.AutoSyncIntervalMin = 360
+	}
+	out := s.settings
+	s.mu.Unlock()
+	s.saveSettings()
+	if enabled {
+		s.ApproveAllPending()
+	}
+	return out
+}
+
+// MarkAutoSyncDone records the timestamp of the latest automatic sync attempt.
+func (s *Service) MarkAutoSyncDone(t time.Time) {
+	ts := t.UTC()
+	s.mu.Lock()
+	s.settings.LastAutoSyncAt = &ts
+	s.mu.Unlock()
+	s.saveSettings()
 }
 
 // FindByDownloadOrHash checks if an official RTÜK spot has already been imported.
@@ -232,20 +297,40 @@ func (s *Service) SweepExpired(now time.Time) int {
 	return deactivated
 }
 
-// FindEligible returns the highest-priority active PSA campaign matching date, channel, category, interval, and quota.
+// FindEligible returns the highest-priority active PSA campaign with per-law round-robin rotation.
 func (s *Service) FindEligible(now time.Time, channelID, category string, mediaTypeFilter domain.PSAMediaType) (domain.PSACampaign, bool) {
+	return s.findNext(now, channelID, category, mediaTypeFilter, 0, false)
+}
+
+// FindNextForAir selects the next approved PSA respecting official 08:00-22:00 law windows,
+// prime-time deficits, and strict per-law round-robin rotation (never repeating the same video back-to-back).
+func (s *Service) FindNextForAir(now time.Time, channelID, category string, mediaTypeFilter domain.PSAMediaType) (domain.PSACampaign, bool) {
+	return s.findNext(now, channelID, category, mediaTypeFilter, 0, true)
+}
+
+// FindNextForLaw selects the next approved PSA strictly within lawNo using FIFO round-robin rotation
+// so consecutive airings for the same law play a1 -> a2 -> a3 -> a1.
+func (s *Service) FindNextForLaw(lawNo int, now time.Time, channelID string, mediaTypeFilter domain.PSAMediaType) (domain.PSACampaign, bool) {
+	return s.findNext(now, channelID, "", mediaTypeFilter, lawNo, false)
+}
+
+func (s *Service) findNext(now time.Time, channelID, category string, mediaTypeFilter domain.PSAMediaType, onlyLaw int, enforceWindow bool) (domain.PSACampaign, bool) {
 	s.SweepExpired(now)
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	var candidates []domain.PSACampaign
-
+	lawPlayed := make(map[int]int)
+	lawPrime := make(map[int]int)
+	var eligible []domain.PSACampaign
 	for _, c := range s.campaigns {
-		if !c.Active || c.Status == "pending_review" || c.Status == "rejected" {
+		if !c.Active || c.Status == "pending_review" || c.Status == "rejected" || c.Status == "expired" {
 			continue
 		}
 		if now.Before(c.StartDate) || now.After(c.EndDate) {
+			continue
+		}
+		if onlyLaw > 0 && c.LawNo != onlyLaw {
 			continue
 		}
 		if mediaTypeFilter != "" && c.MediaType != mediaTypeFilter {
@@ -257,54 +342,249 @@ func (s *Service) FindEligible(now time.Time, channelID, category string, mediaT
 		if category != "" && !matchesFilter(c.TargetCategories, category) {
 			continue
 		}
+		if enforceWindow && c.LawNo > 0 {
+			rule := RuleForLaw(c.LawNo)
+			if !rule.IsInValidWindow(now) {
+				continue
+			}
+		}
+		lawPlayed[c.LawNo] += c.PlayedTotalSec
+		lawPrime[c.LawNo] += c.PlayedPrimeTimeSec
+		eligible = append(eligible, c)
+	}
+
+	if len(eligible) == 0 {
+		return domain.PSACampaign{}, false
+	}
+
+	// Enforce per-spot MinIntervalMinutes when alternatives exist
+	var cooled []domain.PSACampaign
+	for _, c := range eligible {
 		if c.MinIntervalMinutes > 0 && c.LastPlayedAt != nil {
 			if now.Sub(*c.LastPlayedAt) < time.Duration(c.MinIntervalMinutes)*time.Minute {
 				continue
 			}
 		}
-		if c.MonthlyQuotaSec > 0 && c.PlayedTotalSec >= c.MonthlyQuotaSec {
-			continue
-		}
-		candidates = append(candidates, c)
+		cooled = append(cooled, c)
 	}
-
-	if len(candidates) == 0 {
+	if len(cooled) > 0 {
+		eligible = cooled
+	} else if !enforceWindow && onlyLaw == 0 {
+		// Preserve strict interval filtering on explicit FindEligible calls
 		return domain.PSACampaign{}, false
 	}
 
-	sort.Slice(candidates, func(i, j int) bool {
-		// Prefer prime-time deficit during prime time, then priority, then lowest completion ratio
-		if candidates[i].Priority != candidates[j].Priority {
-			return candidates[i].Priority > candidates[j].Priority
+	// Group by law number so we can pick the law with the biggest deficit AND rotate spots fairly within it.
+	byLaw := make(map[int][]domain.PSACampaign)
+	var lawKeys []int
+	for _, c := range eligible {
+		if _, exists := byLaw[c.LawNo]; !exists {
+			lawKeys = append(lawKeys, c.LawNo)
 		}
-		ri := quotaRatio(candidates[i])
-		rj := quotaRatio(candidates[j])
-		return ri < rj
+		byLaw[c.LawNo] = append(byLaw[c.LawNo], c)
+	}
+
+	lawUrgency := func(law int) float64 {
+		rule := RuleForLaw(law)
+		if rule.IsInPrimeWindow(now) && rule.PrimeTargetMin > 0 {
+			primeTarget := rule.PrimeTargetMin * 60
+			if lawPrime[law] < primeTarget {
+				return 2.0 + float64(primeTarget-lawPrime[law])/float64(primeTarget)
+			}
+		}
+		monthlyTarget := rule.MonthlyTargetMin * 60
+		if monthlyTarget <= 0 {
+			return 0.5
+		}
+		remaining := monthlyTarget - lawPlayed[law]
+		if remaining <= 0 {
+			return 0.1
+		}
+		return 1.0 + float64(remaining)/float64(monthlyTarget)
+	}
+
+	// Pick the best law, avoiding repeating the very last law if another law also has spots.
+	sort.Slice(lawKeys, func(i, j int) bool {
+		li, lj := lawKeys[i], lawKeys[j]
+		if onlyLaw == 0 && len(lawKeys) > 1 {
+			lastGlobalLaw := s.lawOfCampaignLocked(s.lastPlayedGlobal)
+			if li == lastGlobalLaw && lj != lastGlobalLaw {
+				return false
+			}
+			if lj == lastGlobalLaw && li != lastGlobalLaw {
+				return true
+			}
+		}
+		ui, uj := lawUrgency(li), lawUrgency(lj)
+		if ui != uj {
+			return ui > uj
+		}
+		return li < lj
 	})
 
-	return candidates[0], true
+	chosenLaw := lawKeys[0]
+	spots := byLaw[chosenLaw]
+	lastInLaw := s.lastPlayedByLaw[chosenLaw]
+
+	// Strict round-robin inside the chosen law:
+	// 1. Never repeat lastInLaw back-to-back if len(spots) > 1
+	// 2. Never-played spots first
+	// 3. Oldest LastPlayedAt first
+	// 4. Higher Priority, then deterministic ID order
+	sort.Slice(spots, func(i, j int) bool {
+		a, b := spots[i], spots[j]
+		if len(spots) > 1 {
+			if a.ID == lastInLaw && b.ID != lastInLaw {
+				return false
+			}
+			if b.ID == lastInLaw && a.ID != lastInLaw {
+				return true
+			}
+		}
+		if (a.LastPlayedAt == nil) != (b.LastPlayedAt == nil) {
+			return a.LastPlayedAt == nil
+		}
+		if a.LastPlayedAt != nil && b.LastPlayedAt != nil && !a.LastPlayedAt.Equal(*b.LastPlayedAt) {
+			return a.LastPlayedAt.Before(*b.LastPlayedAt)
+		}
+		if a.Priority != b.Priority {
+			return a.Priority > b.Priority
+		}
+		return a.ID < b.ID
+	})
+
+	return spots[0], true
 }
 
-// RecordPlay increments played duration counters and updates LastPlayedAt.
+func (s *Service) lawOfCampaignLocked(id string) int {
+	if id == "" {
+		return -1
+	}
+	for _, c := range s.campaigns {
+		if c.ID == id {
+			return c.LawNo
+		}
+	}
+	return -1
+}
+
+// RecordPlay increments played duration counters (counting legal quota only inside 08:00-22:00 TRT)
+// and updates per-law round-robin pointers.
 func (s *Service) RecordPlay(campaignID string, playedAt time.Time, durationSec int) {
 	if campaignID == "" || durationSec <= 0 {
 		return
 	}
 	s.mu.Lock()
-	inPrime := s.isInPrimeTime(playedAt)
 	for i := range s.campaigns {
 		if s.campaigns[i].ID == campaignID {
-			s.campaigns[i].PlayedTotalSec += durationSec
-			if inPrime {
-				s.campaigns[i].PlayedPrimeTimeSec += durationSec
+			rule := RuleForLaw(s.campaigns[i].LawNo)
+			inValid := s.campaigns[i].LawNo <= 0 || rule.IsInValidWindow(playedAt)
+			inPrime := rule.IsInPrimeWindow(playedAt) || s.isInPrimeTime(IstanbulTime(playedAt))
+			if inValid {
+				s.campaigns[i].PlayedTotalSec += durationSec
+				if inPrime {
+					s.campaigns[i].PlayedPrimeTimeSec += durationSec
+				}
 			}
 			ts := playedAt.UTC()
 			s.campaigns[i].LastPlayedAt = &ts
+			s.lastPlayedByLaw[s.campaigns[i].LawNo] = campaignID
+			s.lastPlayedGlobal = campaignID
 			break
 		}
 	}
 	s.mu.Unlock()
 	s.save()
+}
+
+// Summary computes real-time RTÜK compliance KPIs and per-law progress across all laws.
+func (s *Service) Summary(now time.Time) ComplianceSummary {
+	s.SweepExpired(now)
+	lt := IstanbulTime(now)
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	lawMap := make(map[int]*LawComplianceSummary)
+	for _, r := range OfficialLawRules() {
+		lawMap[r.LawNo] = &LawComplianceSummary{
+			LawNo:            r.LawNo,
+			Name:             r.Name,
+			MonthlyTargetMin: r.MonthlyTargetMin,
+			PrimeTargetMin:   r.PrimeTargetMin,
+			WindowLabel:      r.WindowLabel,
+			PrimeLabel:       r.PrimeLabel,
+			InWindowNow:      r.IsInValidWindow(now),
+			InPrimeNow:       r.IsInPrimeWindow(now),
+			Note:             r.Note,
+		}
+	}
+
+	out := ComplianceSummary{
+		AutoMode:       s.settings.AutoMode,
+		TotalCampaigns: len(s.campaigns),
+		LocalTimeLabel: lt.Format("15:04"),
+	}
+
+	for _, c := range s.campaigns {
+		st := c.Status
+		if st == "" {
+			if c.Active {
+				st = "approved"
+			} else {
+				st = "expired"
+			}
+		}
+		if c.Active && st != "pending_review" && st != "rejected" {
+			out.ActiveCampaigns++
+		}
+		if st == "pending_review" {
+			out.PendingReview++
+		}
+		if st == "rejected" {
+			out.RejectedCount++
+		}
+		out.TotalPlayedSec += c.PlayedTotalSec
+		out.PrimePlayedSec += c.PlayedPrimeTimeSec
+		if c.LawNo == 4207 {
+			out.Law4207PlayedSec += c.PlayedTotalSec
+		}
+
+		ls, ok := lawMap[c.LawNo]
+		if !ok {
+			r := RuleForLaw(c.LawNo)
+			ls = &LawComplianceSummary{
+				LawNo:            r.LawNo,
+				Name:             r.Name,
+				MonthlyTargetMin: r.MonthlyTargetMin,
+				PrimeTargetMin:   r.PrimeTargetMin,
+				WindowLabel:      r.WindowLabel,
+				PrimeLabel:       r.PrimeLabel,
+				InWindowNow:      r.IsInValidWindow(now),
+				InPrimeNow:       r.IsInPrimeWindow(now),
+				Note:             r.Note,
+			}
+			lawMap[c.LawNo] = ls
+		}
+		ls.SpotCount++
+		if c.Active && st != "pending_review" && st != "rejected" {
+			ls.ApprovedCount++
+		}
+		ls.PlayedSec += c.PlayedTotalSec
+		ls.PrimePlayedSec += c.PlayedPrimeTimeSec
+	}
+
+	for _, ls := range lawMap {
+		if ls.InWindowNow {
+			out.InAnyWindowNow = true
+		}
+		if ls.InPrimeNow {
+			out.InPrimeNow = true
+		}
+		out.Laws = append(out.Laws, *ls)
+	}
+	sortLawSummaries(out.Laws)
+	return out
 }
 
 // FindConflictFreeInsertIndex picks an insertion slot that prevents back-to-back PSAs or breaking locked/live items.
@@ -396,8 +676,25 @@ func (s *Service) load() error {
 			}
 		}
 	}
+	var globalLatest time.Time
+	lawLatest := make(map[int]time.Time)
 	s.mu.Lock()
 	s.campaigns = list
+	s.lastPlayedByLaw = make(map[int]string)
+	s.lastPlayedGlobal = ""
+	for _, c := range list {
+		if c.LastPlayedAt == nil {
+			continue
+		}
+		if c.LastPlayedAt.After(globalLatest) {
+			globalLatest = *c.LastPlayedAt
+			s.lastPlayedGlobal = c.ID
+		}
+		if prev, ok := lawLatest[c.LawNo]; !ok || c.LastPlayedAt.After(prev) {
+			lawLatest[c.LawNo] = *c.LastPlayedAt
+			s.lastPlayedByLaw[c.LawNo] = c.ID
+		}
+	}
 	s.mu.Unlock()
 	return nil
 }
@@ -414,4 +711,37 @@ func (s *Service) save() {
 	}
 	_ = os.MkdirAll(filepath.Dir(s.storePath), 0o755)
 	_ = os.WriteFile(s.storePath, raw, 0o644)
+}
+
+func (s *Service) loadSettings() {
+	if s.settingsPath == "" {
+		return
+	}
+	raw, err := os.ReadFile(s.settingsPath)
+	if err != nil {
+		return
+	}
+	var st AutoSettings
+	if json.Unmarshal(raw, &st) == nil {
+		if st.AutoSyncIntervalMin <= 0 {
+			st.AutoSyncIntervalMin = 360
+		}
+		s.mu.Lock()
+		s.settings = st
+		s.mu.Unlock()
+	}
+}
+
+func (s *Service) saveSettings() {
+	if s.settingsPath == "" {
+		return
+	}
+	s.mu.RLock()
+	raw, err := json.MarshalIndent(s.settings, "", "  ")
+	s.mu.RUnlock()
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(s.settingsPath), 0o755)
+	_ = os.WriteFile(s.settingsPath, raw, 0o644)
 }

@@ -13,6 +13,7 @@ import (
 
 	"bioplayout-go/internal/domain"
 	"bioplayout-go/internal/library"
+	"bioplayout-go/internal/psa"
 )
 
 const (
@@ -273,13 +274,41 @@ func materialize24hSchedule(
 		psaInterval = 45 * time.Minute
 	}
 
+	psaByLaw := make(map[int][]domain.PSACampaign)
+	var psaLaws []int
 	var activePSAs []domain.PSACampaign
 	for _, c := range psaCampaigns {
 		if c.Active && c.MediaType == domain.PSAVideoAudio && c.Status != "rejected" && c.Status != "pending_review" {
 			activePSAs = append(activePSAs, c)
+			if _, exists := psaByLaw[c.LawNo]; !exists {
+				psaLaws = append(psaLaws, c.LawNo)
+			}
+			psaByLaw[c.LawNo] = append(psaByLaw[c.LawNo], c)
 		}
 	}
-	psaIdx := 0
+	lawCursor := 0
+	spotCursorByLaw := make(map[int]int)
+	pickNextPSA := func(at time.Time) (domain.PSACampaign, bool) {
+		if len(psaLaws) == 0 {
+			return domain.PSACampaign{}, false
+		}
+		for i := 0; i < len(psaLaws); i++ {
+			idx := (lawCursor + i) % len(psaLaws)
+			law := psaLaws[idx]
+			if !psa.RuleForLaw(law).IsInValidWindow(at) {
+				continue
+			}
+			spots := psaByLaw[law]
+			if len(spots) == 0 {
+				continue
+			}
+			sIdx := spotCursorByLaw[law] % len(spots)
+			spotCursorByLaw[law] = sIdx + 1
+			lawCursor = (idx + 1) % len(psaLaws)
+			return spots[sIdx], true
+		}
+		return domain.PSACampaign{}, false
+	}
 	lastPSA := start.Add(-psaInterval / 2)
 
 	pickAnyProgram := func(preferred domain.MediaType) (domain.LibraryItem, bool) {
@@ -349,13 +378,23 @@ func materialize24hSchedule(
 			dur = 60
 		}
 
-		// Mid-program RTÜK PSA + bumper split for long movies/programs when enabled
-		needPSABreak := policy.InterruptLongProgramsForPSA &&
+		// Mid-program RTÜK PSA + bumper split for long movies/programs when enabled and inside legal hours
+		midOffsetSec := dur / 2
+		if midOffsetSec > psaInterval.Seconds() {
+			midOffsetSec = psaInterval.Seconds()
+		}
+		var midSpot domain.PSACampaign
+		hasMidSpot := false
+		if policy.InterruptLongProgramsForPSA &&
 			len(activePSAs) > 0 &&
 			dur >= longMinSec &&
 			prog.MediaType != domain.MediaTypeFiller &&
 			prog.MediaType != domain.MediaTypeAd &&
-			prog.MediaType != domain.MediaTypePSA
+			prog.MediaType != domain.MediaTypePSA {
+			midBreakAt := cursor.Add(time.Duration(midOffsetSec * float64(time.Second)))
+			midSpot, hasMidSpot = pickNextPSA(midBreakAt)
+		}
+		needPSABreak := hasMidSpot
 
 		if needPSABreak {
 			firstPartSec := dur / 2
@@ -412,8 +451,7 @@ func materialize24hSchedule(
 			}
 
 			// RTÜK PSA
-			spot := activePSAs[psaIdx%len(activePSAs)]
-			psaIdx++
+			spot := midSpot
 			lastPSA = cursor
 			pDur := float64(spot.DurationSec)
 			if pDur <= 0 {
@@ -503,29 +541,29 @@ func materialize24hSchedule(
 
 		// Between-program PSA & Ad + Gap Filler
 		if len(activePSAs) > 0 && cursor.Sub(lastPSA) >= psaInterval {
-			spot := activePSAs[psaIdx%len(activePSAs)]
-			psaIdx++
-			lastPSA = cursor
-			pDur := float64(spot.DurationSec)
-			if pDur <= 0 {
-				pDur = 30
+			if spot, okSpot := pickNextPSA(cursor); okSpot {
+				lastPSA = cursor
+				pDur := float64(spot.DurationSec)
+				if pDur <= 0 {
+					pDur = 30
+				}
+				ps := cursor
+				pe := cursor.Add(time.Duration(pDur * float64(time.Second)))
+				schedule = append(schedule, domain.PlaylistItem{
+					ID:            nextID("psa"),
+					Title:         fmt.Sprintf("[RTÜK %d] %s", spot.LawNo, spot.Title),
+					Source:        spot.SourcePath,
+					MediaType:     domain.MediaTypePSA,
+					Category:      "Kamu Spotu",
+					DurationSec:   pDur,
+					ScheduleMode:  domain.ScheduleSequential,
+					ScheduledAt:   &ps,
+					EndTime:       &pe,
+					Locked:        true,
+					PSACampaignID: spot.ID,
+				})
+				cursor = pe
 			}
-			ps := cursor
-			pe := cursor.Add(time.Duration(pDur * float64(time.Second)))
-			schedule = append(schedule, domain.PlaylistItem{
-				ID:            nextID("psa"),
-				Title:         fmt.Sprintf("[RTÜK %d] %s", spot.LawNo, spot.Title),
-				Source:        spot.SourcePath,
-				MediaType:     domain.MediaTypePSA,
-				Category:      "Kamu Spotu",
-				DurationSec:   pDur,
-				ScheduleMode:  domain.ScheduleSequential,
-				ScheduledAt:   &ps,
-				EndTime:       &pe,
-				Locked:        true,
-				PSACampaignID: spot.ID,
-			})
-			cursor = pe
 		}
 
 		if policy.FillGapsWithFiller {

@@ -4,6 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>BIO Playout — Yayın Otomasyon ve Kontrol Merkezi</title>
+  <link rel="icon" type="image/x-icon" href="/icon.ico" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
@@ -118,7 +121,9 @@
   <!-- Top Bar Contract: Brand · 5 single-line nav links · 1 primary CTA -->
   <header class="bg-[#0B0E14] divider-b sticky top-0 z-40">
     <div class="w-full max-w-[1440px] mx-auto px-5 h-16 flex items-center justify-between gap-8">
-      <a href="/" class="text-lg font-extrabold tracking-tight text-white whitespace-nowrap shrink-0">BIO Playout</a>
+      <a href="/" class="flex items-center shrink-0" aria-label="BIO Playout">
+        <img src="/logo.png" alt="BIO Playout" class="h-10 w-auto object-contain select-none" />
+      </a>
 
       <nav class="hidden md:flex items-center gap-7" aria-label="Ana navigasyon">
         <button type="button" data-nav="playout" class="nav-link active">Yayın Masası</button>
@@ -886,10 +891,22 @@
             </div>
           </form>
 
+          <!-- Auto-Mode Toggle -->
+          <div class="pb-4 divider-b flex flex-wrap items-center justify-between gap-3">
+            <label class="flex items-start gap-2.5 cursor-pointer select-none">
+              <input id="psa-auto-mode" type="checkbox" class="accent-amber-500 mt-1 w-4 h-4 shrink-0" />
+              <div>
+                <div class="text-sm font-semibold text-white">Otomatik Kamu Spotu Modu</div>
+                <div id="psa-auto-status" class="text-xs text-slate-400">Açıkken resmi katalogdan en küçük dosyadan başlayarak otomatik çeker, onaylar ve yasal saatlerde (08:00–22:00 / 17:00–22:00) her kanunun videolarını sırayla yayınlar. İşaretini kaldırdığınız spotlar yayınlanmaz.</div>
+              </div>
+            </label>
+            <span id="rtuk-window-badge" class="text-xs mono font-semibold text-slate-400 shrink-0">--:-- TRT</span>
+          </div>
+
           <!-- Monthly Compliance Summary -->
           <div class="grid grid-cols-2 sm:grid-cols-4 gap-4 pb-5 divider-b">
             <div>
-              <div class="text-xs text-slate-400">Aktif Kampanya</div>
+              <div class="text-xs text-slate-400">Aktif Spot</div>
               <div id="rtuk-sum-active" class="text-xl font-bold mono text-white mt-0.5">0</div>
             </div>
             <div>
@@ -897,13 +914,22 @@
               <div id="rtuk-sum-pending" class="text-xl font-bold mono text-amber-400 mt-0.5">0</div>
             </div>
             <div>
-              <div class="text-xs text-slate-400">4207 S. Kanun (Hedef 90 dk)</div>
+              <div class="text-xs text-slate-400">4207 S. Kanun (90 dk)</div>
               <div id="rtuk-sum-4207" class="text-xl font-bold mono text-white mt-0.5">0 / 90 dk</div>
             </div>
             <div>
               <div class="text-xs text-slate-400">Prime-Time (17–22)</div>
-              <div id="rtuk-sum-prime" class="text-xl font-bold mono text-white mt-0.5">0 sn</div>
+              <div id="rtuk-sum-prime" class="text-xl font-bold mono text-white mt-0.5">0 dk</div>
             </div>
+          </div>
+
+          <!-- Official Law-by-Law Quotas & Valid Hours -->
+          <div class="pb-4 divider-b flex flex-col gap-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-xs font-semibold text-white">Kanun Bazlı Zorunlu Süreler ve Yayın Saatleri</span>
+              <span class="text-[11px] text-slate-400">22:00–08:00 arası yayınlar kotadan sayılmaz</span>
+            </div>
+            <div id="rtuk-law-rules" class="grid grid-cols-1 md:grid-cols-2 gap-2.5"></div>
           </div>
 
           <!-- Official RTÜK Sync Actions -->
@@ -912,11 +938,11 @@
               <button type="button" id="btn-psa-catalog" class="btn btn-neutral btn-sm">Resmi Katalog</button>
               <select id="psa-sync-limit" class="field text-xs w-auto py-1.5">
                 <option value="0">Tümü</option>
-                <option value="10">10 Spot</option>
-                <option value="25">25 Spot</option>
+                <option value="10">10 Arşiv</option>
+                <option value="25">25 Arşiv</option>
               </select>
               <button type="button" id="btn-psa-sync" class="btn btn-primary btn-sm">Toplu Çek</button>
-              <button type="button" id="btn-psa-approve-all" class="btn btn-neutral btn-sm">Tümünü Onayla</button>
+              <button type="button" id="btn-psa-approve-all" class="btn btn-neutral btn-sm">Bekleyenleri Onayla</button>
               <button type="button" id="btn-psa-queue" class="btn btn-neutral btn-sm">Sıraya Ekle</button>
               <button type="button" id="btn-psa-sweep" class="btn btn-neutral btn-sm">Süresi Dolanlar</button>
             </div>
@@ -926,12 +952,39 @@
             </div>
           </div>
 
+          <!-- Live Sync Progress Panel -->
+          <div id="rtuk-sync-progress" class="hidden py-3 px-3.5 rounded-lg bg-[#0B0E14] border border-white/10 flex flex-col gap-2 text-xs">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span id="rtuk-sync-phase" class="font-semibold text-amber-400">Hazırlanıyor...</span>
+              <span id="rtuk-sync-counts" class="mono text-slate-300">0 / 0 arşiv · 0 video</span>
+            </div>
+            <div id="rtuk-sync-item" class="text-slate-300 truncate"></div>
+            <div class="flex items-center gap-3 mono text-slate-400">
+              <div class="flex-1 h-2 bg-slate-800 rounded overflow-hidden">
+                <div id="rtuk-sync-bar" class="h-full bg-amber-500 transition-all duration-150" style="width:0%"></div>
+              </div>
+              <span id="rtuk-sync-bytes" class="shrink-0">0%</span>
+            </div>
+            <div id="rtuk-sync-errors" class="hidden text-[11px] text-red-400 flex flex-col gap-0.5 max-h-24 overflow-y-auto"></div>
+          </div>
+
           <div id="rtuk-catalog-box" class="hidden py-3 divider-t divider-b flex flex-col gap-3">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <span class="text-xs font-semibold text-white">rtuk.gov.tr Resmi Katalog (<span id="rtuk-catalog-count">0</span>)</span>
               <input id="rtuk-catalog-search" type="text" class="field text-xs w-52 py-1.5" placeholder="Kurum, konu veya kanun..." />
             </div>
             <div id="rtuk-catalog-list" class="max-h-64 overflow-y-auto divide-y divide-white/5"></div>
+          </div>
+
+          <!-- Spot List Filter & Search -->
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-2">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button type="button" data-psa-filter="all" class="btn btn-primary btn-sm">Tümü</button>
+              <button type="button" data-psa-filter="approved" class="btn btn-neutral btn-sm">Onaylı</button>
+              <button type="button" data-psa-filter="rejected" class="btn btn-neutral btn-sm">Devre Dışı</button>
+              <button type="button" data-psa-filter="pending" class="btn btn-neutral btn-sm">Bekleyen</button>
+            </div>
+            <input id="psa-list-search" type="text" class="field text-xs w-56 py-1.5" placeholder="Kanun no, kurum veya spot ara..." />
           </div>
 
           <div id="psa-list" class="flex flex-col divide-y divide-white/5"></div>
@@ -1343,6 +1396,7 @@
     let hlsWarmupActive = false;
     let rtukSyncTimer = null;
     let rtukLastImportedCount = -1;
+    let psaFilter = 'all';
     let libraryScanTimer = null;
 
     let overlaySyncedOnce = false;
@@ -1435,7 +1489,7 @@
       });
       document.getElementById('mobile-nav')?.classList.add('hidden');
       if (sec === 'library') { loadLibrary(); loadAIStatus(); }
-      if (sec === 'graphics') { loadPSA(); loadRTUKSummary(); loadPresets(); }
+      if (sec === 'graphics') { loadPSA(); loadRTUKSummary(); loadPresets(); syncRTUKProgressOnLoad(); }
       if (sec === 'outputs') { loadSCTE(); }
       if (sec === 'reports') { loadDiagnostics(); }
     }
@@ -1447,7 +1501,7 @@
       document.querySelectorAll('[data-gsub]').forEach((b) => {
         b.classList.toggle('active', b.dataset.gsub === sub);
       });
-      if (sub === 'rtuk') { loadPSA(); loadRTUKSummary(); }
+      if (sub === 'rtuk') { loadPSA(); loadRTUKSummary(); syncRTUKProgressOnLoad(); }
       if (sub === 'lowerthird') loadPresets();
     }
 
@@ -2173,44 +2227,196 @@
       } catch {}
     }
 
+    function fmtMB(bytes) {
+      const n = Number(bytes) || 0;
+      if (n <= 0) return '';
+      if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
+      return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    }
+
+    function renderPSAList() {
+      const listEl = document.getElementById('psa-list');
+      if (!listEl) return;
+      const q = (document.getElementById('psa-list-search')?.value || '').trim().toLowerCase();
+      const filtered = (psaCache || []).filter((c) => {
+        const st = c.status || (c.active ? 'approved' : 'expired');
+        if (psaFilter === 'approved' && !(c.active && st !== 'pending_review' && st !== 'rejected')) return false;
+        if (psaFilter === 'rejected' && st !== 'rejected') return false;
+        if (psaFilter === 'pending' && st !== 'pending_review') return false;
+        if (q && !`${c.law_no} ${c.institution || ''} ${c.title || ''}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      listEl.innerHTML = filtered.map((c) => {
+        const pct = c.monthly_quota_sec > 0 ? Math.min(100, Math.round((c.played_total_sec / c.monthly_quota_sec) * 100)) : 0;
+        const st = c.status || (c.active ? 'approved' : 'expired');
+        const isApproved = c.active && st !== 'pending_review' && st !== 'rejected';
+        const isExpired = st === 'expired';
+        const stTxt = st === 'pending_review' ? '<span class="text-amber-400">Onay Bekliyor</span>'
+          : st === 'rejected' ? '<span class="text-red-400">Devre Dışı</span>'
+          : isExpired ? '<span class="text-slate-400">Süresi Doldu</span>'
+          : isApproved ? '<span class="text-emerald-400">Onaylı</span>' : '<span class="text-slate-400">Pasif</span>';
+        const lastPlayed = c.last_played_at && !String(c.last_played_at).startsWith('0001-')
+          ? ` · Son: ${new Date(c.last_played_at).toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' })}`
+          : '';
+        return `
+          <div class="py-3 flex flex-col gap-1.5 ${st === 'rejected' ? 'opacity-65' : ''}">
+            <div class="flex flex-wrap items-start justify-between gap-2">
+              <div class="flex items-start gap-2.5 min-w-0 flex-1">
+                <input type="checkbox" data-psa-toggle="${esc(c.id)}" ${isApproved ? 'checked' : ''} ${isExpired ? 'disabled' : ''} class="accent-amber-500 mt-1 w-4 h-4 shrink-0 cursor-pointer" title="Yayına dahil et / çıkar" />
+                <div class="min-w-0">
+                  <div class="text-xs text-slate-400">${c.law_no} S. Kanun · ${esc(c.institution)} · ${c.duration_sec} sn · ${stTxt}${esc(lastPlayed)}</div>
+                  <div class="text-sm font-semibold text-white mt-0.5 break-words">${esc(c.title)}</div>
+                </div>
+              </div>
+              <div class="flex items-center gap-2 shrink-0">
+                ${isApproved ? `<button type="button" data-psa-queue="${esc(c.id)}" class="btn btn-neutral btn-sm">Sıraya</button><button type="button" data-psa-now="${esc(c.id)}" class="btn btn-primary btn-sm">Şimdi</button>` : ''}
+              </div>
+            </div>
+            <div class="flex items-center gap-3 text-xs mono text-slate-400 pl-6">
+              <div class="flex-1 h-1.5 bg-[#0B0E14] rounded overflow-hidden"><div class="h-full bg-amber-500" style="width:${pct}%"></div></div>
+              <span>${c.played_total_sec} / ${c.monthly_quota_sec} sn (%${pct})</span>
+            </div>
+          </div>`;
+      }).join('') || '<div class="py-5 text-xs text-slate-400">Eşleşen kamu spotu bulunmuyor.</div>';
+    }
+
     async function loadPSA() {
       try {
         psaCache = await apiCall('/api/psa');
-        document.getElementById('psa-list').innerHTML = psaCache.map((c) => {
-          const pct = c.monthly_quota_sec > 0 ? Math.min(100, Math.round((c.played_total_sec / c.monthly_quota_sec) * 100)) : 0;
-          const st = c.status || (c.active ? 'approved' : 'expired');
-          const stTxt = st === 'pending_review' ? '<span class="text-amber-400">Onay Bekliyor</span>'
-            : st === 'rejected' ? '<span class="text-red-400">Reddedildi</span>'
-            : c.active ? '<span class="text-emerald-400">Aktif</span>' : '<span class="text-slate-400">Pasif</span>';
-          return `
-            <div class="py-3.5 flex flex-col gap-2">
-              <div class="flex flex-wrap items-start justify-between gap-2">
-                <div>
-                  <div class="text-xs text-slate-400">${c.law_no} Sayılı Kanun · ${esc(c.institution)} · ${c.duration_sec} sn · ${stTxt}</div>
-                  <div class="text-sm font-semibold text-white mt-0.5">${esc(c.title)}</div>
-                </div>
-                <div class="flex items-center gap-2">
-                  ${st === 'pending_review'
-                    ? `<button type="button" data-psa-approve="${esc(c.id)}" class="btn btn-primary btn-sm">Onayla</button><button type="button" data-psa-reject="${esc(c.id)}" class="btn btn-danger btn-sm">Reddet</button>`
-                    : `<button type="button" data-psa-queue="${esc(c.id)}" class="btn btn-neutral btn-sm">Sıraya</button><button type="button" data-psa-now="${esc(c.id)}" class="btn btn-primary btn-sm">Şimdi</button>`}
-                </div>
-              </div>
-              <div class="flex items-center gap-3 text-xs mono text-slate-400">
-                <div class="flex-1 h-1.5 bg-[#0B0E14] rounded overflow-hidden"><div class="h-full bg-amber-500" style="width:${pct}%"></div></div>
-                <span>${c.played_total_sec} / ${c.monthly_quota_sec} sn (%${pct})</span>
-              </div>
-            </div>`;
-        }).join('') || '<div class="py-5 text-xs text-slate-400">Kayıtlı kamu spotu bulunmuyor.</div>';
+        renderPSAList();
       } catch {}
     }
 
     async function loadRTUKSummary() {
       try {
-        const s = await apiCall('/api/studio/rtuk/summary');
+        const s = await apiCall('/api/psa/summary');
         document.getElementById('rtuk-sum-active').textContent = String(s.active_campaigns || 0);
         document.getElementById('rtuk-sum-pending').textContent = String(s.pending_review || 0);
-        document.getElementById('rtuk-sum-4207').textContent = `${Math.round((s.law_4207_played_sec || 0) / 60)} / 90 dk`;
-        document.getElementById('rtuk-sum-prime').textContent = `${s.prime_played_sec || 0} sn`;
+        document.getElementById('rtuk-sum-4207').textContent = `${Math.floor((s.law_4207_played_sec || 0) / 60)} / 90 dk`;
+        document.getElementById('rtuk-sum-prime').textContent = `${Math.floor((s.prime_played_sec || 0) / 60)} dk`;
+        const autoChk = document.getElementById('psa-auto-mode');
+        if (autoChk) autoChk.checked = !!s.auto_mode;
+        const winBadge = document.getElementById('rtuk-window-badge');
+        if (winBadge) {
+          const timeLbl = s.local_time_label ? `${s.local_time_label} TRT` : 'TRT';
+          winBadge.textContent = s.in_prime_now ? `${timeLbl} · Prime-Time` : s.in_any_window_now ? `${timeLbl} · Geçerli Saat` : `${timeLbl} · Kota Dışı (22–08)`;
+          winBadge.className = `text-xs mono font-semibold shrink-0 ${s.in_prime_now ? 'text-amber-400' : s.in_any_window_now ? 'text-emerald-400' : 'text-slate-400'}`;
+        }
+        const rulesEl = document.getElementById('rtuk-law-rules');
+        if (rulesEl) {
+          rulesEl.innerHTML = (s.laws || []).map((r) => {
+            const targetSec = (r.monthly_target_min || 0) * 60;
+            const playedMin = (r.played_sec || 0) / 60;
+            const primeMin = (r.prime_played_sec || 0) / 60;
+            const pct = targetSec > 0 ? Math.min(100, Math.round(((r.played_sec || 0) / targetSec) * 100)) : 0;
+            const winCls = r.in_prime_now ? 'text-amber-400' : r.in_window_now ? 'text-emerald-400' : 'text-slate-500';
+            const winTxt = r.in_prime_now ? 'Prime' : r.in_window_now ? 'Açık' : 'Kapalı';
+            return `
+              <div class="p-2.5 rounded-lg bg-[#0B0E14] border border-white/5 flex flex-col gap-1.5 text-xs">
+                <div class="flex items-start justify-between gap-2">
+                  <div class="min-w-0">
+                    <div class="font-semibold text-white truncate">${r.law_no} S. Kanun · ${esc(r.name)}</div>
+                    <div class="text-[11px] text-slate-400">Saat: ${esc(r.window_label || '08:00–22:00')}${r.prime_target_min > 0 ? ` · Prime (${esc(r.prime_label || '17:00–22:00')}): ${primeMin.toFixed(1)}/${r.prime_target_min} dk` : ''}</div>
+                  </div>
+                  <span class="${winCls} font-semibold shrink-0">${winTxt}</span>
+                </div>
+                <div class="flex items-center gap-2 mono text-[11px] text-slate-300">
+                  <div class="flex-1 h-1.5 bg-slate-800 rounded overflow-hidden"><div class="h-full bg-amber-500" style="width:${pct}%"></div></div>
+                  <span class="shrink-0">${playedMin.toFixed(1)}/${r.monthly_target_min} dk · ${r.approved_count}/${r.spot_count} spot</span>
+                </div>
+                ${r.note ? `<div class="text-[10px] text-slate-500 leading-snug">${esc(r.note)}</div>` : ''}
+              </div>`;
+          }).join('') || '<div class="text-xs text-slate-400">Kanun bilgisi yüklenemedi.</div>';
+        }
+      } catch {}
+    }
+
+    function renderRTUKSyncProgress(cur) {
+      const box = document.getElementById('rtuk-sync-progress');
+      const btn = document.getElementById('btn-psa-sync');
+      if (!box) return;
+      const phaseNames = {
+        catalog: 'Katalog okunuyor...',
+        sizing: 'Dosya boyutları ölçülüyor (en küçükten sıralanacak)...',
+        downloading: 'İndiriliyor (en küçük dosyadan başlayarak)',
+        extracting: 'Arşiv açılıyor ve tüm TV spotları çıkarılıyor',
+        done: 'Tamamlandı',
+        error: 'Hata oluştu',
+      };
+      const hasData = cur && (cur.running || cur.target_count > 0 || (cur.result && (cur.result.imported_count > 0 || cur.result.skipped_count > 0)) || cur.error);
+      if (!hasData) {
+        box.classList.add('hidden');
+        return;
+      }
+      box.classList.remove('hidden');
+      const ph = phaseNames[cur.phase] || (cur.running ? 'Çalışıyor...' : 'Tamamlandı');
+      const phEl = document.getElementById('rtuk-sync-phase');
+      phEl.textContent = ph;
+      phEl.className = `font-semibold ${cur.phase === 'error' || cur.error ? 'text-red-400' : cur.running ? 'text-amber-400' : 'text-emerald-400'}`;
+      const videoTotal = cur.video_count || cur.result?.imported_count || 0;
+      const skippedTotal = cur.result?.skipped_count || 0;
+      document.getElementById('rtuk-sync-counts').textContent = `${cur.attempted || 0} / ${cur.target_count || 0} arşiv · ${videoTotal} video eklendi · ${skippedTotal} atlandı`;
+      const lawPrefix = cur.current_law_no ? `[Kanun ${cur.current_law_no}] ` : '';
+      const archExtra = cur.current_archive_count > 0 ? ` (${cur.current_archive_count} video)` : '';
+      document.getElementById('rtuk-sync-item').textContent = cur.current_item ? `${lawPrefix}${cur.current_item}${archExtra}` : (cur.error || '');
+      let pct = cur.current_pct || 0;
+      if (!cur.running && !cur.error) pct = 100;
+      else if (cur.phase !== 'downloading' && cur.target_count > 0 && pct === 0) pct = Math.min(99, Math.round(((cur.attempted || 0) / cur.target_count) * 100));
+      document.getElementById('rtuk-sync-bar').style.width = `${Math.max(0, Math.min(100, pct))}%`;
+      const bytesTxt = cur.total_bytes > 0 ? `${fmtMB(cur.current_bytes)} / ${fmtMB(cur.total_bytes)} (%${pct})` : `%${pct}`;
+      document.getElementById('rtuk-sync-bytes').textContent = cur.phase === 'downloading' ? bytesTxt : (cur.target_count > 0 ? `${cur.attempted || 0}/${cur.target_count}` : bytesTxt);
+      const errs = cur.result?.errors || (cur.error ? [cur.error] : []);
+      const errEl = document.getElementById('rtuk-sync-errors');
+      if (errs.length > 0) {
+        errEl.classList.remove('hidden');
+        errEl.innerHTML = errs.slice(-5).map((e) => `<div>• ${esc(e)}</div>`).join('');
+      } else {
+        errEl.classList.add('hidden');
+        errEl.innerHTML = '';
+      }
+      if (btn) {
+        btn.disabled = !!cur.running;
+        btn.textContent = cur.running ? `Çekiliyor (${cur.attempted || 0}/${cur.target_count || '?'})` : 'Toplu Çek';
+      }
+    }
+
+    function pollRTUKSyncStatus() {
+      clearInterval(rtukSyncTimer);
+      rtukSyncTimer = setInterval(async () => {
+        try {
+          const cur = await apiCall('/api/psa/sync/status');
+          renderRTUKSyncProgress(cur);
+          const importedNow = cur.video_count || cur.result?.imported_count || 0;
+          if (importedNow !== rtukLastImportedCount) {
+            rtukLastImportedCount = importedNow;
+            loadPSA();
+            loadRTUKSummary();
+          }
+          if (!cur.running) {
+            clearInterval(rtukSyncTimer);
+            rtukSyncTimer = null;
+            loadPSA();
+            loadRTUKSummary();
+            showToast(cur.error ? `RTÜK tarama hatası: ${cur.error}` : `RTÜK tarama tamamlandı (${importedNow} video eklendi).`, !!cur.error);
+          }
+        } catch (err) {
+          clearInterval(rtukSyncTimer);
+          rtukSyncTimer = null;
+          const btn = document.getElementById('btn-psa-sync');
+          if (btn) { btn.disabled = false; btn.textContent = 'Toplu Çek'; }
+          showToast(err.message || 'RTÜK tarama durumu alınamadı.', true);
+        }
+      }, 1000);
+    }
+
+    async function syncRTUKProgressOnLoad() {
+      try {
+        const cur = await apiCall('/api/psa/sync/status');
+        renderRTUKSyncProgress(cur);
+        if (cur && cur.running && !rtukSyncTimer) {
+          rtukLastImportedCount = cur.video_count || cur.result?.imported_count || 0;
+          pollRTUKSyncStatus();
+        }
       } catch {}
     }
 
@@ -2219,15 +2425,18 @@
       const filtered = rtukCatalogCache.map((it, idx) => ({ it, idx })).filter(({ it }) =>
         !q || `${it.law_no} ${it.institution} ${it.title}`.toLowerCase().includes(q)
       );
-      document.getElementById('rtuk-catalog-list').innerHTML = filtered.map(({ it, idx }) => `
+      document.getElementById('rtuk-catalog-list').innerHTML = filtered.map(({ it, idx }) => {
+        const sz = it.size_bytes > 0 ? ` · ${fmtMB(it.size_bytes)}` : '';
+        return `
         <div class="py-2 flex items-center justify-between gap-2 text-xs">
           <div class="min-w-0">
-            <div class="text-slate-400">${it.law_no} S. Kanun · ${esc(it.institution)}</div>
+            <div class="text-slate-400">${it.law_no} S. Kanun · ${esc(it.institution)}${esc(sz)}</div>
             <div class="font-medium text-white truncate">${esc(it.title)}</div>
           </div>
           ${it.imported ? '<span class="text-emerald-400 font-semibold shrink-0">İndirildi</span>'
             : `<button type="button" data-cat-import="${idx}" class="btn btn-neutral btn-sm">İndir</button>`}
-        </div>`).join('') || '<div class="py-3 text-xs text-slate-400">Eşleşen kayıt yok.</div>';
+        </div>`;
+      }).join('') || '<div class="py-3 text-xs text-slate-400">Eşleşen kayıt yok.</div>';
     }
 
     async function loadDiagnostics() {
@@ -2347,6 +2556,15 @@
       if (t.dataset.scteDel) { try { await apiCall(`/api/studio/scte/${encodeURIComponent(t.dataset.scteDel)}`, 'DELETE'); loadSCTE(); } catch (err) { showToast(err.message, true); } }
       if (t.dataset.tplLoad) { try { const r = await apiCall(`/api/studio/templates/${encodeURIComponent(t.dataset.tplLoad)}/load`, 'POST', { replace: true }); showToast(`${r.added} öğe yüklendi.`); closeModal('modal-templates'); } catch (err) { showToast(err.message, true); } }
       if (t.dataset.tplDel) { try { await apiCall(`/api/studio/templates/${encodeURIComponent(t.dataset.tplDel)}`, 'DELETE'); loadTemplates(); } catch (err) { showToast(err.message, true); } }
+      if (t.dataset.psaFilter) {
+        psaFilter = t.dataset.psaFilter;
+        document.querySelectorAll('[data-psa-filter]').forEach((b) => {
+          b.classList.toggle('btn-primary', b.dataset.psaFilter === psaFilter);
+          b.classList.toggle('btn-neutral', b.dataset.psaFilter !== psaFilter);
+        });
+        renderPSAList();
+        return;
+      }
       if (t.dataset.psaApprove) { try { await apiCall(`/api/psa/${encodeURIComponent(t.dataset.psaApprove)}/approve`, 'POST', {}); loadPSA(); loadRTUKSummary(); } catch (err) { showToast(err.message, true); } }
       if (t.dataset.psaReject) { try { await apiCall(`/api/psa/${encodeURIComponent(t.dataset.psaReject)}/reject`, 'POST', {}); loadPSA(); loadRTUKSummary(); } catch (err) { showToast(err.message, true); } }
       if (t.dataset.psaQueue) { try { await apiCall(`/api/psa/${encodeURIComponent(t.dataset.psaQueue)}/inject`, 'POST', { override: false }); showToast('Sıraya eklendi.'); } catch (err) { showToast(err.message, true); } }
@@ -2364,6 +2582,14 @@
 
     document.addEventListener('change', async (ev) => {
       const t = ev.target;
+      if (t.dataset.psaToggle) {
+        try {
+          await apiCall(`/api/psa/${encodeURIComponent(t.dataset.psaToggle)}/approval`, 'POST', { approved: t.checked });
+          loadPSA(); loadRTUKSummary();
+          showToast(t.checked ? 'Spot yayına dahil edildi.' : 'Spot devre dışı bırakıldı (yayınlanmayacak).');
+        } catch (err) { t.checked = !t.checked; showToast(err.message, true); }
+        return;
+      }
       if (t.dataset.layerToggle) { try { await apiCall(`/api/overlays/layers/${encodeURIComponent(t.dataset.layerToggle)}`, 'PUT', { visible: t.checked }); } catch (err) { showToast(err.message, true); } }
       if (t.dataset.libType) {
         const it = (libraryCache.items || []).find((x) => x.id === t.dataset.libType);
@@ -2818,7 +3044,17 @@
       }
     };
     document.getElementById('rtuk-catalog-search').oninput = renderRTUKCatalog;
-    document.getElementById('btn-psa-approve-all').onclick = async () => { try { const r = await apiCall('/api/psa/approve-all', 'POST', {}); showToast(`${r.approved || 0} spot onaylandı.`); loadPSA(); loadRTUKSummary(); } catch (err) { showToast(err.message, true); } };
+    document.getElementById('psa-list-search').oninput = renderPSAList;
+    document.getElementById('psa-auto-mode').onchange = async (ev) => {
+      const enabled = !!ev.target.checked;
+      try {
+        const res = await apiCall('/api/psa/auto-mode', 'PUT', { auto_mode: enabled });
+        loadPSA(); loadRTUKSummary();
+        showToast(enabled ? 'Otomatik Kamu Spotu Modu açıldı.' : 'Otomatik Kamu Spotu Modu kapatıldı.');
+        if (res.sync_started) syncRTUKProgressOnLoad();
+      } catch (err) { ev.target.checked = !enabled; showToast(err.message, true); }
+    };
+    document.getElementById('btn-psa-approve-all').onclick = async () => { try { const r = await apiCall('/api/psa/approve-all', 'POST', {}); showToast(`${r.approved || 0} bekleyen spot onaylandı (devre dışı bırakılanlara dokunulmadı).`); loadPSA(); loadRTUKSummary(); } catch (err) { showToast(err.message, true); } };
     document.getElementById('btn-psa-queue').onclick = async () => { try { const r = await apiCall('/api/psa/queue-approved', 'POST', {}); showToast(`${r.queued || 0} spot sıraya eklendi.`); } catch (err) { showToast(err.message, true); } };
     document.getElementById('btn-psa-sweep').onclick = async () => { try { const r = await apiCall('/api/psa/sweep', 'POST', {}); showToast(`${r.deactivated || 0} kampanya pasife alındı.`); loadPSA(); loadRTUKSummary(); } catch (err) { showToast(err.message, true); } };
     document.getElementById('btn-psa-sync').onclick = async (ev) => {
@@ -2826,21 +3062,14 @@
       btn.disabled = true; btn.textContent = 'Başlatılıyor...';
       try {
         const st = await apiCall('/api/psa/sync', 'POST', { max_items: Number(document.getElementById('psa-sync-limit').value) || 0, async: true });
+        rtukLastImportedCount = st.video_count || st.result?.imported_count || 0;
+        renderRTUKSyncProgress(st);
         if (st.running) {
-          clearInterval(rtukSyncTimer);
-          rtukSyncTimer = setInterval(async () => {
-            try {
-              const cur = await apiCall('/api/psa/sync/status');
-              if (!cur.running) {
-                clearInterval(rtukSyncTimer); btn.disabled = false; btn.textContent = 'Toplu Çek';
-                loadPSA(); loadRTUKSummary(); showToast(`RTÜK tarama tamamlandı.`);
-              }
-            } catch (err) {
-              clearInterval(rtukSyncTimer); btn.disabled = false; btn.textContent = 'Toplu Çek';
-              showToast(err.message || 'RTÜK tarama durumu alınamadı.', true);
-            }
-          }, 1500);
-        } else { btn.disabled = false; btn.textContent = 'Toplu Çek'; loadPSA(); loadRTUKSummary(); }
+          pollRTUKSyncStatus();
+        } else {
+          btn.disabled = false; btn.textContent = 'Toplu Çek';
+          loadPSA(); loadRTUKSummary();
+        }
       } catch (err) { btn.disabled = false; btn.textContent = 'Toplu Çek'; showToast(err.message, true); }
     };
     document.getElementById('form-psa-create').onsubmit = async (ev) => {

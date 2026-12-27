@@ -17,8 +17,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"bioplayout-go/internal/domain"
@@ -50,6 +52,7 @@ type RTUKSpotEntry struct {
 	Title        string `json:"title"`
 	DecisionDate string `json:"decision_date"`
 	DownloadURL  string `json:"download_url"`
+	SizeBytes    int64  `json:"size_bytes,omitempty"`
 }
 
 // RTUKCatalogItem represents an official RTÜK spot entry annotated with local import status.
@@ -77,16 +80,23 @@ type SyncResult struct {
 	Imported      []domain.PSACampaign `json:"imported,omitempty"`
 }
 
-// SyncJobStatus tracks a running or completed background RTÜK sync job.
+// SyncJobStatus tracks a running or completed background RTÜK sync job with live progress.
 type SyncJobStatus struct {
-	Running     bool       `json:"running"`
-	StartedAt   time.Time  `json:"started_at,omitempty"`
-	FinishedAt  *time.Time `json:"finished_at,omitempty"`
-	CurrentItem string     `json:"current_item,omitempty"`
-	Attempted   int        `json:"attempted"`
-	TargetCount int        `json:"target_count"`
-	Result      SyncResult `json:"result"`
-	Error       string     `json:"error,omitempty"`
+	Running             bool       `json:"running"`
+	Phase               string     `json:"phase,omitempty"` // catalog | sizing | downloading | extracting | done | error
+	StartedAt           time.Time  `json:"started_at,omitempty"`
+	FinishedAt          *time.Time `json:"finished_at,omitempty"`
+	CurrentItem         string     `json:"current_item,omitempty"`
+	CurrentLawNo        int        `json:"current_law_no,omitempty"`
+	CurrentBytes        int64      `json:"current_bytes,omitempty"`
+	TotalBytes          int64      `json:"total_bytes,omitempty"`
+	CurrentPct          int        `json:"current_pct,omitempty"`
+	CurrentArchiveCount int        `json:"current_archive_count,omitempty"`
+	VideoCount          int        `json:"video_count,omitempty"`
+	Attempted           int        `json:"attempted"`
+	TargetCount         int        `json:"target_count"`
+	Result              SyncResult `json:"result"`
+	Error               string     `json:"error,omitempty"`
 }
 
 // ValidateOfficialRTUKURL enforces strict HTTPS + rtuk.gov.tr domain lock to block untrusted third-party sources.
@@ -388,36 +398,52 @@ func (s *Service) StartBackgroundSync(opts SyncOptions, onProgress func()) (Sync
 	}
 	s.syncJob = SyncJobStatus{
 		Running:     true,
+		Phase:       "catalog",
 		StartedAt:   time.Now().UTC(),
 		TargetCount: opts.MaxItems,
+		CurrentItem: "RTÜK resmi kataloğu okunuyor...",
 	}
 	s.syncMu.Unlock()
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Minute)
 		defer cancel()
-		res, err := s.syncOfficialWithProgress(ctx, opts, func(curItem string, attempted, targetCount int, partial SyncResult) {
+		res, err := s.syncOfficialWithProgress(ctx, opts, func(snap SyncJobStatus) {
 			s.syncMu.Lock()
-			s.syncJob.CurrentItem = curItem
-			s.syncJob.Attempted = attempted
-			if targetCount > 0 {
-				s.syncJob.TargetCount = targetCount
+			s.syncJob.Phase = snap.Phase
+			s.syncJob.CurrentItem = snap.CurrentItem
+			s.syncJob.CurrentLawNo = snap.CurrentLawNo
+			s.syncJob.CurrentBytes = snap.CurrentBytes
+			s.syncJob.TotalBytes = snap.TotalBytes
+			s.syncJob.CurrentPct = snap.CurrentPct
+			s.syncJob.CurrentArchiveCount = snap.CurrentArchiveCount
+			s.syncJob.VideoCount = snap.VideoCount
+			s.syncJob.Attempted = snap.Attempted
+			if snap.TargetCount > 0 {
+				s.syncJob.TargetCount = snap.TargetCount
 			}
-			s.syncJob.Result = partial
+			s.syncJob.Result = snap.Result
 			s.syncMu.Unlock()
 			if onProgress != nil {
 				onProgress()
 			}
 		})
 		fin := time.Now().UTC()
+		s.MarkAutoSyncDone(fin)
 		s.syncMu.Lock()
 		s.syncJob.Running = false
 		s.syncJob.FinishedAt = &fin
 		s.syncJob.CurrentItem = ""
+		s.syncJob.CurrentBytes = 0
+		s.syncJob.TotalBytes = 0
+		s.syncJob.CurrentPct = 0
 		if err != nil {
+			s.syncJob.Phase = "error"
 			s.syncJob.Error = err.Error()
 		} else {
+			s.syncJob.Phase = "done"
 			s.syncJob.Result = res
+			s.syncJob.VideoCount = res.ImportedCount
 			s.syncJob.Error = ""
 		}
 		s.syncMu.Unlock()
@@ -437,7 +463,7 @@ func (s *Service) SyncOfficial(ctx context.Context, opts SyncOptions) (SyncResul
 func (s *Service) syncOfficialWithProgress(
 	ctx context.Context,
 	opts SyncOptions,
-	onProgress func(curItem string, attempted, targetCount int, partial SyncResult),
+	onProgress func(snap SyncJobStatus),
 ) (SyncResult, error) {
 	syncURL, err := s.officialSyncURL()
 	if err != nil {
@@ -446,6 +472,12 @@ func (s *Service) syncOfficialWithProgress(
 	quarantineDir, spotsDir, err := s.ensureSyncDirs()
 	if err != nil {
 		return SyncResult{}, err
+	}
+
+	emit := func(snap SyncJobStatus) {
+		if onProgress != nil {
+			onProgress(snap)
+		}
 	}
 
 	client := s.newOfficialHTTPClient()
@@ -478,67 +510,209 @@ func (s *Service) syncOfficialWithProgress(
 		FoundCount: len(entries),
 	}
 
-	pendingCount := 0
+	var pending []RTUKSpotEntry
 	for _, entry := range entries {
-		if _, exists := s.FindByDownloadOrHash(entry.DownloadURL, ""); !exists {
-			pendingCount++
+		if _, exists := s.FindByDownloadOrHash(entry.DownloadURL, ""); exists {
+			res.SkippedCount++
+			continue
 		}
+		pending = append(pending, entry)
+	}
+
+	// Probe archive sizes concurrently so we download the smallest files first!
+	if len(pending) > 0 {
+		emit(SyncJobStatus{
+			Phase:       "sizing",
+			CurrentItem: fmt.Sprintf("%d dosya bulundu, boyutlar kontrol ediliyor...", len(pending)),
+			TargetCount: len(pending),
+			Result:      res,
+		})
+		probeArchiveSizes(ctx, client, pending)
+		sort.SliceStable(pending, func(i, j int) bool {
+			si, sj := pending[i].SizeBytes, pending[j].SizeBytes
+			if si <= 0 {
+				si = math.MaxInt64
+			}
+			if sj <= 0 {
+				sj = math.MaxInt64
+			}
+			if si != sj {
+				return si < sj
+			}
+			return pending[i].LawNo < pending[j].LawNo
+		})
 	}
 
 	unlimited := opts.MaxItems <= 0
 	maxItems := opts.MaxItems
-	targetCount := maxItems
-	if unlimited {
-		maxItems = len(entries)
-		targetCount = pendingCount
-	} else if pendingCount < targetCount {
-		targetCount = pendingCount
+	targetCount := len(pending)
+	if !unlimited && maxItems < targetCount {
+		targetCount = maxItems
 	}
 
 	channelID := opts.ChannelID
 	if channelID == "" {
 		channelID = "bio-tv-1"
 	}
+	autoApprove := opts.AutoApprove || s.cfg.AutoApproveVerified || s.AutoSettings().AutoMode
 
-	if onProgress != nil {
-		onProgress("", 0, targetCount, res)
-	}
+	emit(SyncJobStatus{
+		Phase:       "downloading",
+		CurrentItem: "İndirme başlatılıyor (en küçük dosyalardan)...",
+		TargetCount: targetCount,
+		VideoCount:  res.ImportedCount,
+		Result:      res,
+	})
 
-	processed := 0
+	processedArchives := 0
 	attempts := 0
-	for _, entry := range entries {
-		if ctx.Err() != nil || processed >= maxItems {
+	for _, entry := range pending {
+		if ctx.Err() != nil {
+			break
+		}
+		if !unlimited && processedArchives >= maxItems {
 			break
 		}
 		if !unlimited && attempts >= maxItems*3 {
 			break
 		}
-		if _, exists := s.FindByDownloadOrHash(entry.DownloadURL, ""); exists {
-			res.SkippedCount++
-			continue
-		}
 
 		attempts++
-		if onProgress != nil {
-			onProgress(entry.Institution+" — "+entry.Title, attempts, targetCount, res)
-		}
-		camp, err := s.downloadAndVerifyEntry(ctx, client, entry, quarantineDir, spotsDir, channelID, opts.AutoApprove || s.cfg.AutoApproveVerified)
+		label := fmt.Sprintf("[Kanun %d] %s — %s", entry.LawNo, entry.Institution, entry.Title)
+		emit(SyncJobStatus{
+			Phase:        "downloading",
+			CurrentItem:  label,
+			CurrentLawNo: entry.LawNo,
+			TotalBytes:   entry.SizeBytes,
+			Attempted:    attempts,
+			TargetCount:  targetCount,
+			VideoCount:   res.ImportedCount,
+			Result:       res,
+		})
+
+		lastEmit := time.Time{}
+		camps, err := s.downloadAndVerifyEntryAll(
+			ctx, client, entry, quarantineDir, spotsDir, channelID, autoApprove,
+			func(phase string, gotBytes, totalBytes int64, archiveVideos int) {
+				now := time.Now()
+				if phase == "downloading" && !lastEmit.IsZero() && now.Sub(lastEmit) < 150*time.Millisecond && gotBytes < totalBytes {
+					return
+				}
+				lastEmit = now
+				pct := 0
+				if totalBytes > 0 {
+					pct = int(float64(gotBytes) / float64(totalBytes) * 100)
+					if pct > 100 {
+						pct = 100
+					}
+				}
+				emit(SyncJobStatus{
+					Phase:               phase,
+					CurrentItem:         label,
+					CurrentLawNo:        entry.LawNo,
+					CurrentBytes:        gotBytes,
+					TotalBytes:          totalBytes,
+					CurrentPct:          pct,
+					CurrentArchiveCount: archiveVideos,
+					VideoCount:          res.ImportedCount,
+					Attempted:           attempts,
+					TargetCount:         targetCount,
+					Result:              res,
+				})
+			},
+		)
 		if err != nil {
-			res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", entry.Institution, err))
-			if onProgress != nil {
-				onProgress(entry.Institution, attempts, targetCount, res)
+			res.Errors = append(res.Errors, fmt.Sprintf("[Kanun %d] %s: %v", entry.LawNo, entry.Institution, err))
+			if len(res.Errors) > 25 {
+				res.Errors = res.Errors[len(res.Errors)-25:]
 			}
+			emit(SyncJobStatus{
+				Phase:        "downloading",
+				CurrentItem:  label,
+				CurrentLawNo: entry.LawNo,
+				Attempted:    attempts,
+				TargetCount:  targetCount,
+				VideoCount:   res.ImportedCount,
+				Result:       res,
+			})
 			continue
 		}
-		res.Imported = append(res.Imported, camp)
-		res.ImportedCount++
-		processed++
-		if onProgress != nil {
-			onProgress(entry.Institution, attempts, targetCount, res)
-		}
+		res.Imported = append(res.Imported, camps...)
+		res.ImportedCount += len(camps)
+		processedArchives++
+		emit(SyncJobStatus{
+			Phase:               "downloading",
+			CurrentItem:         fmt.Sprintf("%s (%d video eklendi)", label, len(camps)),
+			CurrentLawNo:        entry.LawNo,
+			CurrentArchiveCount: len(camps),
+			VideoCount:          res.ImportedCount,
+			Attempted:           attempts,
+			TargetCount:         targetCount,
+			Result:              res,
+		})
 	}
 
 	return res, nil
+}
+
+func probeArchiveSizes(ctx context.Context, client *http.Client, entries []RTUKSpotEntry) {
+	workers := 6
+	if len(entries) < workers {
+		workers = len(entries)
+	}
+	ch := make(chan int, len(entries))
+	for i := range entries {
+		ch <- i
+	}
+	close(ch)
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range ch {
+				if ctx.Err() != nil {
+					return
+				}
+				hCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+				req, err := http.NewRequestWithContext(hCtx, http.MethodHead, entries[idx].DownloadURL, nil)
+				if err != nil {
+					cancel()
+					continue
+				}
+				req.Header.Set("User-Agent", "BIOPlayout-RTUK-Sync/1.0")
+				resp, err := client.Do(req)
+				cancel()
+				if err != nil {
+					continue
+				}
+				_ = resp.Body.Close()
+				if resp.ContentLength > 0 {
+					entries[idx].SizeBytes = resp.ContentLength
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+type progressReader struct {
+	r       io.Reader
+	total   int64
+	current int64
+	onRead  func(got, total int64)
+}
+
+func (p *progressReader) Read(buf []byte) (int, error) {
+	n, err := p.r.Read(buf)
+	if n > 0 {
+		p.current += int64(n)
+		if p.onRead != nil {
+			p.onRead(p.current, p.total)
+		}
+	}
+	return n, err
 }
 
 func (s *Service) downloadAndVerifyEntry(
@@ -548,23 +722,46 @@ func (s *Service) downloadAndVerifyEntry(
 	quarantineDir, spotsDir, channelID string,
 	autoApprove bool,
 ) (domain.PSACampaign, error) {
-	if err := ValidateOfficialRTUKURL(entry.DownloadURL); err != nil {
+	camps, err := s.downloadAndVerifyEntryAll(ctx, client, entry, quarantineDir, spotsDir, channelID, autoApprove, nil)
+	if err != nil {
 		return domain.PSACampaign{}, err
+	}
+	if len(camps) == 0 {
+		return domain.PSACampaign{}, fmt.Errorf("geçerli yeni TV spotu eklenemedi")
+	}
+	return camps[0], nil
+}
+
+func (s *Service) downloadAndVerifyEntryAll(
+	ctx context.Context,
+	client *http.Client,
+	entry RTUKSpotEntry,
+	quarantineDir, spotsDir, channelID string,
+	autoApprove bool,
+	onPhase func(phase string, gotBytes, totalBytes int64, archiveVideos int),
+) ([]domain.PSACampaign, error) {
+	if err := ValidateOfficialRTUKURL(entry.DownloadURL); err != nil {
+		return nil, err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, entry.DownloadURL, nil)
 	if err != nil {
-		return domain.PSACampaign{}, err
+		return nil, err
 	}
 	req.Header.Set("User-Agent", "BIOPlayout-RTUK-Sync/1.0")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return domain.PSACampaign{}, err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return domain.PSACampaign{}, fmt.Errorf("indirme HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("indirme HTTP %d", resp.StatusCode)
+	}
+
+	totalBytes := resp.ContentLength
+	if totalBytes <= 0 && entry.SizeBytes > 0 {
+		totalBytes = entry.SizeBytes
 	}
 
 	rawBase := sanitizeBaseName(filepath.Base(entry.DownloadURL))
@@ -574,38 +771,52 @@ func (s *Service) downloadAndVerifyEntry(
 	quarantinePath := filepath.Join(quarantineDir, rawBase)
 	qf, err := os.Create(quarantinePath)
 	if err != nil {
-		return domain.PSACampaign{}, err
+		return nil, err
 	}
-	n, copyErr := io.Copy(qf, io.LimitReader(resp.Body, maxArchiveBytes+1))
+	reader := io.LimitReader(resp.Body, maxArchiveBytes+1)
+	if onPhase != nil {
+		reader = &progressReader{
+			r:     reader,
+			total: totalBytes,
+			onRead: func(got, tot int64) {
+				onPhase("downloading", got, tot, 0)
+			},
+		}
+	}
+	n, copyErr := io.Copy(qf, reader)
 	_ = qf.Close()
 	if copyErr != nil {
 		_ = os.Remove(quarantinePath)
-		return domain.PSACampaign{}, copyErr
+		return nil, copyErr
 	}
 	if n > maxArchiveBytes {
 		_ = os.Remove(quarantinePath)
-		return domain.PSACampaign{}, fmt.Errorf("arşiv boyut sınırı (1024 MB) aşıldı")
+		return nil, fmt.Errorf("arşiv boyut sınırı (1024 MB) aşıldı")
 	}
 	defer func() { _ = os.Remove(quarantinePath) }()
+
+	if onPhase != nil {
+		onPhase("extracting", n, n, 0)
+	}
 
 	probeBin := s.cfg.FFprobeBinary
 	if probeBin == "" {
 		probeBin = "ffprobe"
 	}
 
-	mediaPath, detail, err := extractTVSpotToSpotsDir(ctx, probeBin, quarantinePath, spotsDir)
+	extracted, err := extractAllTVSpotsToSpotsDir(ctx, probeBin, quarantinePath, spotsDir)
 	if err != nil {
-		return domain.PSACampaign{}, fmt.Errorf("arşiv doğrulama/açma hatası: %w", err)
+		return nil, fmt.Errorf("arşiv doğrulama/açma hatası: %w", err)
+	}
+	if onPhase != nil {
+		onPhase("extracting", n, n, len(extracted))
 	}
 
-	shaHex, err := fileSHA256(mediaPath)
-	if err != nil {
-		_ = os.Remove(mediaPath)
-		return domain.PSACampaign{}, err
-	}
-	if _, dup := s.FindByDownloadOrHash("", shaHex); dup {
-		_ = os.Remove(mediaPath)
-		return domain.PSACampaign{}, fmt.Errorf("aynı SHA-256 özetiyle spot zaten mevcut")
+	rule := RuleForLaw(entry.LawNo)
+	monthlyQuotaSec := rule.MonthlyTargetMin * 60
+	primeQuotaSec := rule.PrimeTargetMin * 60
+	if monthlyQuotaSec <= 0 {
+		monthlyQuotaSec = 5400
 	}
 
 	status := "pending_review"
@@ -616,32 +827,68 @@ func (s *Service) downloadAndVerifyEntry(
 	}
 
 	now := time.Now().UTC()
-	camp := domain.PSACampaign{
-		ID:                 fmt.Sprintf("rtuk-%s", shaHex[:10]),
-		LawNo:              entry.LawNo,
-		Institution:        entry.Institution,
-		Title:              entry.Title,
-		MediaType:          domain.PSAVideoAudio,
-		SourcePath:         filepath.ToSlash(mediaPath),
-		DownloadURL:        entry.DownloadURL,
-		DecisionDate:       entry.DecisionDate,
-		SHA256:             shaHex,
-		Status:             status,
-		Verified:           true,
-		FFprobeInfo:        detail.Summary,
-		DurationSec:        detail.DurationSec,
-		StartDate:          now.Add(-time.Hour),
-		EndDate:            now.Add(90 * 24 * time.Hour),
-		TargetChannels:     []string{channelID},
-		TargetCategories:   []string{"Belgesel", "Haber", "Kültür", "Genel", "Dizi"},
-		MonthlyQuotaSec:    5400,
-		PrimeTimeQuotaSec:  1800,
-		MinIntervalMinutes: 15,
-		Priority:           10,
-		Active:             active,
+	var imported []domain.PSACampaign
+	dupCount := 0
+	for _, ex := range extracted {
+		shaHex, err := fileSHA256(ex.DestPath)
+		if err != nil {
+			_ = os.Remove(ex.DestPath)
+			continue
+		}
+		if _, dup := s.FindByDownloadOrHash("", shaHex); dup {
+			_ = os.Remove(ex.DestPath)
+			dupCount++
+			continue
+		}
+
+		title := entry.Title
+		if len(extracted) > 1 {
+			baseName := strings.TrimSuffix(filepath.Base(ex.ArchiveName), filepath.Ext(ex.ArchiveName))
+			baseName = strings.TrimSpace(strings.ReplaceAll(baseName, "_", " "))
+			if baseName != "" {
+				title = fmt.Sprintf("%s — %s", entry.Title, baseName)
+			}
+		}
+
+		camp := domain.PSACampaign{
+			ID:                 fmt.Sprintf("rtuk-%s", shaHex[:10]),
+			LawNo:              entry.LawNo,
+			Institution:        entry.Institution,
+			Title:              title,
+			MediaType:          domain.PSAVideoAudio,
+			SourcePath:         filepath.ToSlash(ex.DestPath),
+			DownloadURL:        entry.DownloadURL,
+			DecisionDate:       entry.DecisionDate,
+			SHA256:             shaHex,
+			Status:             status,
+			Verified:           true,
+			FFprobeInfo:        ex.Probe.Summary,
+			DurationSec:        ex.Probe.DurationSec,
+			StartDate:          now.Add(-time.Hour),
+			EndDate:            now.Add(90 * 24 * time.Hour),
+			TargetChannels:     []string{channelID},
+			TargetCategories:   []string{"Belgesel", "Haber", "Kültür", "Genel", "Dizi"},
+			MonthlyQuotaSec:    monthlyQuotaSec,
+			PrimeTimeQuotaSec:  primeQuotaSec,
+			MinIntervalMinutes: 15,
+			Priority:           10,
+			Active:             active,
+		}
+		saved, saveErr := s.Upsert(camp)
+		if saveErr != nil {
+			_ = os.Remove(ex.DestPath)
+			continue
+		}
+		imported = append(imported, saved)
 	}
 
-	return s.Upsert(camp)
+	if len(imported) == 0 {
+		if dupCount > 0 {
+			return nil, fmt.Errorf("bu arşivdeki %d video zaten daha önce eklenmiş", dupCount)
+		}
+		return nil, fmt.Errorf("arşivden geçerli TV spotu kaydedilemedi")
+	}
+	return imported, nil
 }
 
 type probedMedia struct {
@@ -662,40 +909,45 @@ type archiveCandidate struct {
 	Score       int
 }
 
-func extractTVSpotToSpotsDir(ctx context.Context, probeBin, archivePath, spotsDir string) (string, probedMedia, error) {
+func extractAllTVSpotsToSpotsDir(ctx context.Context, probeBin, archivePath, spotsDir string) ([]archiveCandidate, error) {
 	ext := strings.ToLower(filepath.Ext(archivePath))
 	switch ext {
 	case ".mp4", ".mov", ".mkv", ".mpg", ".mpeg", ".avi", ".m4v", ".ts", ".mxf":
 		if isAltBantName(filepath.Base(archivePath)) {
-			return "", probedMedia{}, fmt.Errorf("alt bant dosyası atlandı")
+			return nil, fmt.Errorf("alt bant dosyası atlandı")
 		}
 		dest := filepath.Join(spotsDir, sanitizeBaseName(filepath.Base(archivePath)))
 		if err := copyLimitedFile(archivePath, dest, maxExtractedBytes); err != nil {
-			return "", probedMedia{}, err
+			return nil, err
 		}
 		detail, err := probeMediaDetail(ctx, probeBin, dest)
 		if err != nil {
 			_ = os.Remove(dest)
-			return "", probedMedia{}, err
+			return nil, err
 		}
 		if isAltBantMedia(filepath.Base(archivePath), detail) {
 			_ = os.Remove(dest)
-			return "", probedMedia{}, fmt.Errorf("alt bant / alfa katman dosyası TV spotu olarak alınmadı")
+			return nil, fmt.Errorf("alt bant / alfa katman dosyası TV spotu olarak alınmadı")
 		}
-		return dest, detail, nil
+		return []archiveCandidate{{
+			ArchiveName: filepath.Base(archivePath),
+			DestPath:    dest,
+			Probe:       detail,
+			Score:       scoreTVSpotCandidate(filepath.Base(archivePath), detail),
+		}}, nil
 	case ".rar":
-		return extractTVSpotFromRAR(ctx, probeBin, archivePath, spotsDir)
+		return extractAllTVSpotsFromRAR(ctx, probeBin, archivePath, spotsDir)
 	case ".zip":
-		return extractTVSpotFromZIP(ctx, probeBin, archivePath, spotsDir)
+		return extractAllTVSpotsFromZIP(ctx, probeBin, archivePath, spotsDir)
 	default:
-		return "", probedMedia{}, fmt.Errorf("desteklenmeyen dosya uzantısı: %s", ext)
+		return nil, fmt.Errorf("desteklenmeyen dosya uzantısı: %s", ext)
 	}
 }
 
-func extractTVSpotFromRAR(ctx context.Context, probeBin, rarPath, spotsDir string) (string, probedMedia, error) {
+func extractAllTVSpotsFromRAR(ctx context.Context, probeBin, rarPath, spotsDir string) ([]archiveCandidate, error) {
 	rr, err := rardecode.OpenReader(rarPath)
 	if err != nil {
-		return "", probedMedia{}, err
+		return nil, err
 	}
 	defer rr.Close()
 
@@ -713,7 +965,7 @@ func extractTVSpotFromRAR(ctx context.Context, probeBin, rarPath, spotsDir strin
 			if len(candidates) > 0 {
 				break
 			}
-			return "", probedMedia{}, err
+			return nil, err
 		}
 		if hdr.IsDir {
 			continue
@@ -730,7 +982,7 @@ func extractTVSpotFromRAR(ctx context.Context, probeBin, rarPath, spotsDir strin
 		dest := filepath.Join(spotsDir, fmt.Sprintf("%s_%d_%s", prefix, len(candidates)+1, base))
 		out, err := os.Create(dest)
 		if err != nil {
-			return "", probedMedia{}, err
+			continue
 		}
 		n, copyErr := io.Copy(out, io.LimitReader(rr, maxExtractedBytes+1))
 		_ = out.Close()
@@ -759,13 +1011,22 @@ func extractTVSpotFromRAR(ctx context.Context, probeBin, rarPath, spotsDir strin
 		})
 	}
 
-	return pickBestTVSpotCandidate(candidates, skippedAltBant, "RAR")
+	if len(candidates) == 0 {
+		if skippedAltBant {
+			return nil, fmt.Errorf("RAR arşivinde yalnızca alt bant/grafik dosyası bulundu, geçerli TV kamu spotu yok")
+		}
+		return nil, fmt.Errorf("RAR arşivi içinde geçerli TV video dosyası bulunamadı")
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return candidates[i].ArchiveName < candidates[j].ArchiveName
+	})
+	return candidates, nil
 }
 
-func extractTVSpotFromZIP(ctx context.Context, probeBin, zipPath, spotsDir string) (string, probedMedia, error) {
+func extractAllTVSpotsFromZIP(ctx context.Context, probeBin, zipPath, spotsDir string) ([]archiveCandidate, error) {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
-		return "", probedMedia{}, err
+		return nil, err
 	}
 	defer zr.Close()
 
@@ -825,31 +1086,16 @@ func extractTVSpotFromZIP(ctx context.Context, probeBin, zipPath, spotsDir strin
 		})
 	}
 
-	return pickBestTVSpotCandidate(candidates, skippedAltBant, "ZIP")
-}
-
-func pickBestTVSpotCandidate(candidates []archiveCandidate, skippedAltBant bool, archiveKind string) (string, probedMedia, error) {
 	if len(candidates) == 0 {
 		if skippedAltBant {
-			return "", probedMedia{}, fmt.Errorf("%s arşivinde yalnızca alt bant/grafik dosyası bulundu, geçerli TV kamu spotu yok", archiveKind)
+			return nil, fmt.Errorf("ZIP arşivinde yalnızca alt bant/grafik dosyası bulundu, geçerli TV kamu spotu yok")
 		}
-		return "", probedMedia{}, fmt.Errorf("%s arşivi içinde geçerli TV video dosyası bulunamadı", archiveKind)
+		return nil, fmt.Errorf("ZIP arşivi içinde geçerli TV video dosyası bulunamadı")
 	}
-	bestIdx := 0
-	for i := 1; i < len(candidates); i++ {
-		if candidates[i].Score > candidates[bestIdx].Score {
-			bestIdx = i
-		} else if candidates[i].Score == candidates[bestIdx].Score && candidates[i].Probe.DurationSec > candidates[bestIdx].Probe.DurationSec {
-			bestIdx = i
-		}
-	}
-	winner := candidates[bestIdx]
-	for i, c := range candidates {
-		if i != bestIdx {
-			_ = os.Remove(c.DestPath)
-		}
-	}
-	return winner.DestPath, winner.Probe, nil
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return candidates[i].ArchiveName < candidates[j].ArchiveName
+	})
+	return candidates, nil
 }
 
 func isAltBantName(rawName string) bool {

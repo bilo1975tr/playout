@@ -96,6 +96,10 @@ jobs:
           GOARCH: "amd64"
         run: |
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          if (Test-Path "installer\bioplayout.ico") {
+            go install github.com/akavel/rsrc@latest
+            rsrc -arch amd64 -ico "installer\bioplayout.ico" -o "cmd\playout\rsrc_windows_amd64.syso"
+          }
           $ldflags = "-s -w -H=windowsgui -X bioplayout-go/internal/updater.Version=${{ steps.ver.outputs.tag }} -X bioplayout-go/internal/updater.DefaultRepo=${{ github.repository }}"
           go build -trimpath -ldflags "$ldflags" -o "dist\BioPlayout.exe" ./cmd/playout
           Copy-Item "dist\BioPlayout.exe" "dist\BioPlayout-windows-amd64.exe" -Force

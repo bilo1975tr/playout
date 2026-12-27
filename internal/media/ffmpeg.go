@@ -10,6 +10,7 @@ import (
 	"image/color"
 	"image/png"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"os/exec"
@@ -24,6 +25,7 @@ import (
 	"bioplayout-go/internal/config"
 	"bioplayout-go/internal/domain"
 	"bioplayout-go/internal/proc"
+	"bioplayout-go/web"
 )
 
 // PlayRequest describes a single playback/transcode job for the media engine.
@@ -2032,7 +2034,7 @@ func buildBroadcastFilterComplex(baseFilter string, width, height, logoInputIdx 
 	return strings.Join(chains, ";"), curLabel
 }
 
-// EnsureDefaultLogo writes a clean default PNG channel logo if no logo file exists at targetPath.
+// EnsureDefaultLogo writes the bundled BIO Playout PNG channel logo if no logo file exists at targetPath.
 func EnsureDefaultLogo(targetPath string) error {
 	if strings.TrimSpace(targetPath) == "" {
 		return nil
@@ -2042,6 +2044,9 @@ func EnsureDefaultLogo(targetPath string) error {
 	}
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
 		return err
+	}
+	if raw, err := fs.ReadFile(web.StaticFS, "static/logo.png"); err == nil && len(raw) > 0 {
+		return os.WriteFile(targetPath, raw, 0o644)
 	}
 	return writeSampleLogoPNG(targetPath)
 }
