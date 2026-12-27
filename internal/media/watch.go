@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"bioplayout-go/internal/domain"
+	"bioplayout-go/internal/proc"
 )
 
 // WatchInfo describes how a broadcast output target can be monitored locally.
@@ -317,7 +318,9 @@ func findVLCBinary() string {
 }
 
 func queryWindowsRegistryInstallDir(key string) string {
-	out, err := exec.Command("reg", "query", key, "/v", "InstallDir").Output()
+	cmd := exec.Command("reg", "query", key, "/v", "InstallDir")
+	proc.HideWindow(cmd)
+	out, err := cmd.Output()
 	if err != nil {
 		return ""
 	}

@@ -54,7 +54,7 @@ jobs:
           GOARCH: "amd64"
         run: |
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
-          $ldflags = "-s -w -X bioplayout-go/internal/updater.Version=${{ steps.ver.outputs.tag }} -X bioplayout-go/internal/updater.DefaultRepo=${{ github.repository }}"
+          $ldflags = "-s -w -H=windowsgui -X bioplayout-go/internal/updater.Version=${{ steps.ver.outputs.tag }} -X bioplayout-go/internal/updater.DefaultRepo=${{ github.repository }}"
           go build -trimpath -ldflags "$ldflags" -o "dist\BioPlayout.exe" ./cmd/playout
           Copy-Item "dist\BioPlayout.exe" "dist\BioPlayout-windows-amd64.exe" -Force
 

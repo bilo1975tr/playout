@@ -1162,9 +1162,12 @@
 
         <!-- System Diagnostics Grid -->
         <div class="pb-4 divider-b flex flex-col gap-3">
-          <div class="flex items-center justify-between">
+          <div class="flex items-center justify-between gap-2">
             <h3 class="text-sm font-bold text-white">Sistem ve Motor Tanılama</h3>
-            <button type="button" id="btn-refresh-diag" class="btn btn-neutral btn-sm">Yenile</button>
+            <div class="flex items-center gap-2 shrink-0">
+              <button type="button" id="btn-refresh-diag" class="btn btn-neutral btn-sm">Yenile</button>
+              <button type="button" id="btn-app-shutdown" class="btn btn-danger btn-sm">Uygulamayı Kapat</button>
+            </div>
           </div>
           <div id="diag-grid" class="grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs"></div>
         </div>
@@ -3172,6 +3175,36 @@
       updateBannerDismissed = true;
       document.getElementById('update-banner').classList.add('hidden');
     };
+
+    let shutdownConfirmTimer = null;
+    let shutdownConfirmArmed = false;
+    const shutdownBtn = document.getElementById('btn-app-shutdown');
+    if (shutdownBtn) {
+      shutdownBtn.onclick = async () => {
+        if (!shutdownConfirmArmed) {
+          shutdownConfirmArmed = true;
+          shutdownBtn.textContent = 'Emin misiniz? Kapat';
+          clearTimeout(shutdownConfirmTimer);
+          shutdownConfirmTimer = setTimeout(() => {
+            shutdownConfirmArmed = false;
+            shutdownBtn.textContent = 'Uygulamayı Kapat';
+          }, 4000);
+          return;
+        }
+        clearTimeout(shutdownConfirmTimer);
+        shutdownConfirmArmed = false;
+        shutdownBtn.disabled = true;
+        shutdownBtn.textContent = 'Kapatılıyor...';
+        try {
+          await apiCall('/api/app/shutdown', 'POST', {});
+          showToast('BIO Playout güvenli şekilde kapatılıyor.');
+        } catch (err) {
+          shutdownBtn.disabled = false;
+          shutdownBtn.textContent = 'Uygulamayı Kapat';
+          showToast(err.message, true);
+        }
+      };
+    }
 
     initHLS();
     loadStudioSettings();

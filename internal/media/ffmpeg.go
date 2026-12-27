@@ -23,6 +23,7 @@ import (
 
 	"bioplayout-go/internal/config"
 	"bioplayout-go/internal/domain"
+	"bioplayout-go/internal/proc"
 )
 
 // PlayRequest describes a single playback/transcode job for the media engine.
@@ -894,6 +895,7 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 		e.cleanStaleHLSOutputsLocked()
 		mCtx, mCancel := context.WithCancel(ctx)
 		mCmd := exec.CommandContext(mCtx, e.cfg.FFmpegBinary, masterArgs...)
+		proc.HideWindow(mCmd)
 		if runtime.GOOS != "windows" {
 			if tz := strings.TrimSpace(req.Overlay.Clock.Timezone); tz != "" {
 				mCmd.Env = append(os.Environ(), "TZ="+tz)
@@ -970,6 +972,7 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 			ytSourceURL,
 		)
 		ytCmd := exec.CommandContext(fCtx, ytExecBin, ytArgs...)
+		proc.HideWindow(ytCmd)
 		pr, pw := io.Pipe()
 		ytReader = pr
 		ytCmd.Stdout = pw
@@ -1011,6 +1014,7 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 	}
 
 	fCmd := exec.CommandContext(fCtx, e.cfg.FFmpegBinary, feederArgs...)
+	proc.HideWindow(fCmd)
 	if ytReader != nil {
 		fCmd.Stdin = ytReader
 	}
@@ -1401,7 +1405,9 @@ func DetectCapabilities(ffmpegBin, ytDlpBin string) domain.MediaCapabilities {
 	}
 	if _, err := exec.LookPath(fallbackStr(ffmpegBin, "ffmpeg")); err == nil {
 		caps.FFmpegAvailable = true
-		if out, err := exec.Command(fallbackStr(ffmpegBin, "ffmpeg"), "-hide_banner", "-formats").CombinedOutput(); err == nil {
+		capCmd := exec.Command(fallbackStr(ffmpegBin, "ffmpeg"), "-hide_banner", "-formats")
+		proc.HideWindow(capCmd)
+		if out, err := capCmd.CombinedOutput(); err == nil {
 			text := string(out)
 			caps.HasNDI = strings.Contains(text, "libndi_newtek")
 			caps.HasTeeMuxer = strings.Contains(text, " tee ")
@@ -1531,13 +1537,15 @@ func probeFileHasAudio(ffprobeBin, path string) (hasAudio bool, checked bool) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, ffprobeBin,
+	probeCmd := exec.CommandContext(ctx, ffprobeBin,
 		"-v", "error",
 		"-select_streams", "a",
 		"-show_entries", "stream=codec_type",
 		"-of", "default=nk=1:nw=1",
 		path,
-	).Output()
+	)
+	proc.HideWindow(probeCmd)
+	out, err := probeCmd.Output()
 	if err != nil {
 		return true, false
 	}

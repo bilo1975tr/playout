@@ -21,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"bioplayout-go/internal/proc"
 )
 
 // Build-time variables overridden via -ldflags in GitHub Actions release builds:
@@ -709,6 +711,7 @@ func (s *Service) launchWindowsUpdater(exePath, stagedPath, backupPath string) e
 	}
 
 	cmd := exec.Command("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", scriptPath)
+	proc.HideWindow(cmd)
 	cmd.Dir = exeDir
 	if err := cmd.Start(); err != nil {
 		_ = os.Remove(scriptPath)
@@ -718,14 +721,16 @@ func (s *Service) launchWindowsUpdater(exePath, stagedPath, backupPath string) e
 }
 
 func (s *Service) safeRestartArgs() []string {
+	var args []string
 	cfg := strings.TrimSpace(s.opts.ConfigPath)
-	if cfg == "" {
-		return nil
+	if cfg != "" {
+		if abs, err := filepath.Abs(cfg); err == nil {
+			cfg = abs
+		}
+		args = append(args, "-config", cfg)
 	}
-	if abs, err := filepath.Abs(cfg); err == nil {
-		cfg = abs
-	}
-	return []string{"-config", cfg}
+	args = append(args, "-no-browser")
+	return args
 }
 
 func (s *Service) fetchExpectedSHA256(ctx context.Context, csURL, assetName string) (string, error) {

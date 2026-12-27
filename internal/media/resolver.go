@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"bioplayout-go/internal/proc"
 )
 
 // SourceKind classifies the ingest transport/format.
@@ -117,7 +119,9 @@ func ytDlpRuntimeArgsForBin(ytBin string) []string {
 	ytDlpCapsMu.Unlock()
 	if !ok {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		out, _ := exec.CommandContext(ctx, ytBin, "--help").CombinedOutput()
+		helpCmd := exec.CommandContext(ctx, ytBin, "--help")
+		proc.HideWindow(helpCmd)
+		out, _ := helpCmd.CombinedOutput()
 		cancel()
 		text := string(out)
 		caps = ytDlpCaps{
@@ -165,6 +169,7 @@ func runYtDlpWithFallback(ctx context.Context, ytBin string, tailArgs []string) 
 		full = append(full, prefix...)
 		full = append(full, tailArgs...)
 		cmd := exec.CommandContext(ctx, ytBin, full...)
+		proc.HideWindow(cmd)
 		var outBuf, errBuf bytes.Buffer
 		cmd.Stdout = &outBuf
 		cmd.Stderr = &errBuf
@@ -384,6 +389,7 @@ func probeDurationWithFFprobe(ctx context.Context, ffprobeBin, target string) (f
 		"-of", "default=noprint_wrappers=1:nokey=1",
 		target,
 	)
+	proc.HideWindow(cmd)
 	var out, errBuf bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errBuf

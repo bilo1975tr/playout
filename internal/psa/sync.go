@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"bioplayout-go/internal/domain"
+	"bioplayout-go/internal/proc"
 	"github.com/nwaples/rardecode/v2"
 )
 
@@ -942,6 +943,7 @@ func probeMediaDetail(ctx context.Context, ffprobeBin, mediaPath string) (probed
 		"-of", "json",
 		mediaPath,
 	)
+	proc.HideWindow(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return probedMedia{}, err

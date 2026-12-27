@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"bioplayout-go/internal/domain"
+	"bioplayout-go/internal/proc"
 )
 
 var videoExtensions = map[string]bool{
@@ -768,12 +769,14 @@ func (s *Service) defaultFFprobe(ctx context.Context, source string) ProbeResult
 		return ProbeResult{Healthy: false, Error: "ffprobe bulunamadı ve dosya doğrulanamadı"}
 	}
 
-	out, err := exec.CommandContext(ctx, s.ffprobeBin,
+	cmd := exec.CommandContext(ctx, s.ffprobeBin,
 		"-v", "error",
 		"-show_entries", "format=duration:stream=codec_type,codec_name,width,height",
 		"-of", "json",
 		source,
-	).Output()
+	)
+	proc.HideWindow(cmd)
+	out, err := cmd.Output()
 	if err != nil {
 		return ProbeResult{Healthy: false, Error: fmt.Sprintf("FFprobe okuma hatası: %v", err)}
 	}

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"bioplayout-go/internal/proc"
 )
 
 const (
@@ -106,6 +108,7 @@ func (c *ytCache) Prewarm(ytBin, rawURL string) {
 			strings.TrimSpace(rawURL),
 		)
 		cmd := exec.CommandContext(ctx, ytBin, args...)
+		proc.HideWindow(cmd)
 		if err := cmd.Run(); err != nil {
 			_ = os.Remove(tmpPath)
 			return
