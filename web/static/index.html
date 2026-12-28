@@ -1100,6 +1100,7 @@
             </div>
             <button type="button" id="btn-save-outputs" class="btn btn-primary btn-sm">Çıkışları Uygula</button>
           </div>
+          <div id="outputs-warnings" class="hidden p-2.5 rounded bg-amber-950/60 border border-amber-600/40 text-xs text-amber-200"></div>
           <div id="outputs-list" class="flex flex-col divide-y divide-white/5"></div>
           <form id="form-add-output" class="pt-3 divider-t grid grid-cols-1 sm:grid-cols-12 gap-2">
             <select id="new-out-type" class="sm:col-span-3 field text-xs">
@@ -2023,8 +2024,15 @@
       const mh = s.media_health || {};
       document.getElementById('ff-meta').textContent = `PID: ${mh.running ? (mh.pid || 'DRY') : 'DURDU'} · Restart: ${mh.restart_count || 0} · Failover: ${mh.failover_count || 0}`;
       const wb = document.getElementById('ff-warnings');
-      if (mh.warnings && mh.warnings.length) { wb.textContent = mh.warnings.join(' | '); wb.classList.remove('hidden'); }
-      else wb.classList.add('hidden');
+      const owb = document.getElementById('outputs-warnings');
+      if (mh.warnings && mh.warnings.length) {
+        const wText = mh.warnings.join(' | ');
+        wb.textContent = wText; wb.classList.remove('hidden');
+        if (owb) { owb.textContent = wText; owb.classList.remove('hidden'); }
+      } else {
+        wb.classList.add('hidden');
+        if (owb) owb.classList.add('hidden');
+      }
       document.getElementById('ff-command').textContent = mh.last_command || 'Komut bekleniyor';
       document.getElementById('ff-stderr').textContent = (mh.recent_stderr || []).join('\n') || 'Hata veya uyarı yok.';
     }
@@ -2170,7 +2178,7 @@
           </label>
           <input data-out-url="${idx}" class="sm:col-span-4 field mono text-xs" value="${esc(o.url || '')}" placeholder="Hedef URL" />
           ${o.type === 'ndi'
-            ? `<input data-out-bridge="${idx}" class="sm:col-span-3 field mono text-xs" value="${esc(o.bridge_url || '')}" placeholder="Bridge URL" />`
+            ? `<input data-out-bridge="${idx}" class="sm:col-span-3 field mono text-xs" value="${esc(o.bridge_url || '')}" placeholder="Bridge URL (udp://... veya srt://...)" title="Dahili FFmpeg'de libndi_newtek yoksa NDI köprüsü için UDP/SRT adresi girin" />`
             : `<input data-out-key="${idx}" type="password" class="sm:col-span-3 field mono text-xs" value="${esc(o.stream_key || '')}" placeholder="Stream Key" ${['hls', 'srt', 'udp'].includes(o.type) ? 'disabled' : ''} />`}
           <div class="sm:col-span-2 flex items-center justify-end gap-2">
             ${o.type === 'hls' && o.enabled ? '<a href="/player" target="bio_playout_player" class="btn btn-neutral btn-sm">İzle</a>' : ''}

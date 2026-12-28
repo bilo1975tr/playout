@@ -376,17 +376,19 @@ func (p *hlsProxy) handleRequest(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *hlsProxy) fetchWithRetry(ctx context.Context, targetURL string, isSegment bool, rangeHeader string) (*http.Response, error) {
-	attempts := 2
+	attempts := 4
 	if isSegment {
-		attempts = 3
+		attempts = 4
 	}
+	backoffs := []time.Duration{0, 250 * time.Millisecond, 500 * time.Millisecond, 1000 * time.Millisecond}
 	var lastErr error
 	for i := 0; i < attempts; i++ {
 		if i > 0 {
+			wait := backoffs[i]
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
-			case <-time.After(200 * time.Millisecond):
+			case <-time.After(wait):
 			}
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
@@ -403,7 +405,7 @@ func (p *hlsProxy) fetchWithRetry(ctx context.Context, targetURL string, isSegme
 			lastErr = err
 			continue
 		}
-		if resp.StatusCode >= 500 && i+1 < attempts {
+		if (resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests) && i+1 < attempts {
 			_ = resp.Body.Close()
 			lastErr = fmt.Errorf("upstream status %d", resp.StatusCode)
 			continue

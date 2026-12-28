@@ -1290,7 +1290,7 @@ func (e *FFmpegEngine) computeOverlaySignatureLocked(req PlayRequest) string {
 	fmt.Fprintf(&b, "%s|%d|%s|%s|%s|", e.profile.Resolution, e.profile.FPS, e.profile.Preset, e.profile.VideoBitrate, e.profile.AudioBitrate)
 	for _, o := range e.outputs {
 		if o.Enabled {
-			fmt.Fprintf(&b, "%s:%s:%s|", o.ID, o.Type, o.URL)
+			fmt.Fprintf(&b, "%s:%s:%s:%s:%s|", o.ID, o.Type, o.URL, o.BridgeURL, o.StreamKey)
 		}
 	}
 	if strings.EqualFold(e.cfg.OverlayMode, "html5") {
