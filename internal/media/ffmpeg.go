@@ -260,7 +260,7 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 		isPushLive := kind == KindRTMP || kind == KindSRT || kind == KindUDP || kind == KindRTSP || kind == KindNDI
 		isNetworkPull := kind == KindHLS || kind == KindHTTP
 		isPipe := strings.HasPrefix(strings.ToLower(resolvedSource), "pipe:")
-		if !isPushLive && kind != KindHLS && !isPipe {
+		if !isPushLive && !isPipe {
 			args = append(args, "-re")
 		}
 		if isPushLive || isNetworkPull || isPipe {
@@ -562,7 +562,7 @@ func (e *FFmpegEngine) BuildFeederArgs(req PlayRequest, tsOffsetSec float64) ([]
 		isPushLive := kind == KindRTMP || kind == KindSRT || kind == KindUDP || kind == KindRTSP || kind == KindNDI
 		isNetworkPull := kind == KindHLS || kind == KindHTTP
 		isPipe := strings.HasPrefix(strings.ToLower(resolvedSource), "pipe:")
-		if !isPushLive && kind != KindHLS && !isPipe {
+		if !isPushLive && !isPipe {
 			args = append(args, "-re")
 		}
 		if isPushLive || isNetworkPull || isPipe {
