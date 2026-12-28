@@ -60,7 +60,7 @@ func TestBuildArgsWithLogoAndTrim(t *testing.T) {
 		"-i " + logoPath,
 		"overlay=main_w-overlay_w-48:27",
 		"-c:a aac -ac 2",
-		"-f hls -hls_time 0.5",
+		"-f hls -hls_time 2",
 	} {
 		if !strings.Contains(joined, mustContain) {
 			t.Errorf("expected FFmpeg args to contain %q, got: %s", mustContain, joined)
@@ -95,7 +95,7 @@ func TestBuildArgsMultiOutputSimulcast(t *testing.T) {
 		"-i rtmp://10.0.0.5/live/cam1",
 		"-c:a aac -ac 2",
 		"-flags +global_header -f tee",
-		"hls_time=0.5",
+		"hls_time=2",
 		"rtmps://live-api-s.facebook.com:443/rtmp/FB_KEY",
 		"rtmp://a.rtmp.youtube.com/live2/YT_KEY",
 		"[f=mpegts:bsfs/v=dump_extra:mpegts_flags=resend_headers:onfail=ignore]udp://239.0.0.1:1234?pkt_size=1316",

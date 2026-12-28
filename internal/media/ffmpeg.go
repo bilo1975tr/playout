@@ -260,7 +260,7 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 		isPushLive := kind == KindRTMP || kind == KindSRT || kind == KindUDP || kind == KindRTSP || kind == KindNDI
 		isNetworkPull := kind == KindHLS || kind == KindHTTP
 		isPipe := strings.HasPrefix(strings.ToLower(resolvedSource), "pipe:")
-		if !isPushLive {
+		if !isPushLive && kind != KindHLS && !isPipe {
 			args = append(args, "-re")
 		}
 		if isPushLive || isNetworkPull || isPipe {
@@ -347,15 +347,7 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 	}
 
 	// Video scaling filter according to AspectMode ("fit", "fill", "stretch") + optional burn-in overlays
-	var baseFilter string
-	switch profile.AspectMode {
-	case "fill":
-		baseFilter = fmt.Sprintf("[0:v]scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,fps=%d,format=yuv420p[base]", width, height, width, height, fps)
-	case "stretch":
-		baseFilter = fmt.Sprintf("[0:v]scale=%d:%d,fps=%d,format=yuv420p[base]", width, height, fps)
-	default: // "fit"
-		baseFilter = fmt.Sprintf("[0:v]scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,fps=%d,format=yuv420p[base]", width, height, width, height, fps)
-	}
+	baseFilter := aspectScaleFilter(profile.AspectMode, width, height, fps, "", "base")
 
 	if html5Overlay {
 		args = append(args, "-filter_complex", baseFilter, "-map", "[base]")
@@ -417,11 +409,11 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 	}
 
 	// Single-output direct encoding (cleaner for standalone HLS/RTMP) vs Multi-output FFmpeg Tee Muxer
-	// 0.5s GOP + 0.5s HLS segments give near-instant start in browser and VLC when Play is clicked.
-	gop := maxInt(1, fps/2)
+	// 2s GOP + 2s HLS segments avoid NTFS thrashing, cut encoder CPU, and prevent browser preview stalls.
+	gop := maxInt(1, fps*2)
 	bufSize := doubleBitrate(vBitrate)
 	encodeArgs := []string{
-		"-c:v", "libx264", "-preset", preset, "-tune", "zerolatency",
+		"-c:v", "libx264", "-preset", preset, "-threads", "0",
 		"-g", fmt.Sprintf("%d", gop), "-keyint_min", fmt.Sprintf("%d", gop), "-sc_threshold", "0",
 		"-b:v", vBitrate, "-maxrate", vBitrate, "-bufsize", bufSize,
 		"-c:a", "aac", "-ac", "2", "-b:a", aBitrate, "-ar", "48000",
@@ -433,9 +425,9 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 		_ = os.MkdirAll(filepath.Dir(target), 0o755)
 		args = append(args,
 			"-f", "hls",
-			"-hls_time", "0.5",
-			"-hls_list_size", "24",
-			"-hls_delete_threshold", "8",
+			"-hls_time", "2",
+			"-hls_list_size", "15",
+			"-hls_delete_threshold", "10",
 			"-hls_flags", "delete_segments+independent_segments+temp_file",
 			target,
 		)
@@ -457,7 +449,7 @@ func buildOutputBranch(o domain.OutputTarget, hlsDir string, caps domain.MediaCa
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return "", "", fmt.Errorf("HLS dizini oluşturulamadı: %w", err)
 		}
-		return fmt.Sprintf("[f=hls:hls_time=0.5:hls_list_size=24:hls_delete_threshold=8:hls_flags=delete_segments+independent_segments+temp_file:onfail=ignore]%s", target), "", nil
+		return fmt.Sprintf("[f=hls:hls_time=2:hls_list_size=15:hls_delete_threshold=10:hls_flags=delete_segments+independent_segments+temp_file:onfail=ignore]%s", target), "", nil
 
 	case "youtube", "facebook", "twitch", "rtmp":
 		dest := combineRTMPDest(o.Type, o.URL, o.StreamKey)
@@ -555,7 +547,7 @@ func (e *FFmpegEngine) BuildFeederArgs(req PlayRequest, tsOffsetSec float64) ([]
 
 	width, height := parseResolution(profile.Resolution)
 	fps := fallbackInt(profile.FPS, 25)
-	gop := maxInt(1, fps)
+	gop := maxInt(1, fps*2)
 
 	args := []string{"-hide_banner", "-loglevel", "warning", "-y"}
 
@@ -570,7 +562,7 @@ func (e *FFmpegEngine) BuildFeederArgs(req PlayRequest, tsOffsetSec float64) ([]
 		isPushLive := kind == KindRTMP || kind == KindSRT || kind == KindUDP || kind == KindRTSP || kind == KindNDI
 		isNetworkPull := kind == KindHLS || kind == KindHTTP
 		isPipe := strings.HasPrefix(strings.ToLower(resolvedSource), "pipe:")
-		if !isPushLive {
+		if !isPushLive && kind != KindHLS && !isPipe {
 			args = append(args, "-re")
 		}
 		if isPushLive || isNetworkPull || isPipe {
@@ -643,15 +635,7 @@ func (e *FFmpegEngine) BuildFeederArgs(req PlayRequest, tsOffsetSec float64) ([]
 		}
 	}
 
-	var vf string
-	switch profile.AspectMode {
-	case "fill":
-		vf = fmt.Sprintf("[0:v]setpts=PTS-STARTPTS,scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,fps=%d,format=yuv420p[vout]", width, height, width, height, fps)
-	case "stretch":
-		vf = fmt.Sprintf("[0:v]setpts=PTS-STARTPTS,scale=%d:%d,fps=%d,format=yuv420p[vout]", width, height, fps)
-	default:
-		vf = fmt.Sprintf("[0:v]setpts=PTS-STARTPTS,scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,fps=%d,format=yuv420p[vout]", width, height, width, height, fps)
-	}
+	vf := aspectScaleFilter(profile.AspectMode, width, height, fps, "setpts=PTS-STARTPTS,", "vout")
 	args = append(args, "-filter_complex", vf, "-map", "[vout]")
 
 	if useLavfi {
@@ -663,7 +647,7 @@ func (e *FFmpegEngine) BuildFeederArgs(req PlayRequest, tsOffsetSec float64) ([]
 	}
 
 	args = append(args,
-		"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "18",
+		"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "21", "-threads", "0",
 		"-g", fmt.Sprintf("%d", gop), "-keyint_min", fmt.Sprintf("%d", gop), "-sc_threshold", "0",
 		"-c:a", "aac", "-ac", "2", "-b:a", "256k", "-ar", "48000",
 		"-muxpreload", "0", "-muxdelay", "0",
@@ -705,7 +689,7 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 		}
 	}
 
-	baseFilter := fmt.Sprintf("[0:v]fps=%d,format=yuv420p[base]", fps)
+	baseFilter := fmt.Sprintf("[0:v]fps=%d,format=yuv420p,setsar=1[base]", fps)
 	var filterComplex, finalVideoLabel string
 	if html5Overlay {
 		filterComplex = baseFilter + ";[0:a]aresample=async=1:first_pts=0[aout]"
@@ -753,10 +737,10 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 		return args, nil
 	}
 
-	gop := maxInt(1, fps/2)
+	gop := maxInt(1, fps*2)
 	bufSize := doubleBitrate(vBitrate)
 	args = append(args,
-		"-c:v", "libx264", "-preset", preset, "-tune", "zerolatency",
+		"-c:v", "libx264", "-preset", preset, "-threads", "0",
 		"-g", fmt.Sprintf("%d", gop), "-keyint_min", fmt.Sprintf("%d", gop), "-sc_threshold", "0",
 		"-b:v", vBitrate, "-maxrate", vBitrate, "-bufsize", bufSize,
 		"-c:a", "aac", "-ac", "2", "-b:a", aBitrate, "-ar", "48000",
@@ -767,9 +751,9 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 		_ = os.MkdirAll(filepath.Dir(target), 0o755)
 		args = append(args,
 			"-f", "hls",
-			"-hls_time", "0.5",
-			"-hls_list_size", "24",
-			"-hls_delete_threshold", "8",
+			"-hls_time", "2",
+			"-hls_list_size", "15",
+			"-hls_delete_threshold", "10",
 			"-hls_flags", "delete_segments+independent_segments+temp_file",
 			target,
 		)
@@ -2090,3 +2074,17 @@ func writeSampleLogoPNG(path string) error {
 	defer f.Close()
 	return png.Encode(f, img)
 }
+
+// aspectScaleFilter normalizes non-square SAR pixels first, then applies fit/fill/stretch cleanly without cropping in fit mode.
+func aspectScaleFilter(aspectMode string, width, height, fps int, prefix, outLabel string) string {
+	sarFix := `scale=if(gt(sar\,0.1)\,trunc(iw*sar/2)*2\,iw):ih`
+	switch aspectMode {
+	case "fill":
+		return fmt.Sprintf("[0:v]%s%s,scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,setsar=1,fps=%d,format=yuv420p[%s]", prefix, sarFix, width, height, width, height, fps, outLabel)
+	case "stretch":
+		return fmt.Sprintf("[0:v]%sscale=%d:%d,setsar=1,fps=%d,format=yuv420p[%s]", prefix, width, height, fps, outLabel)
+	default: // "fit"
+		return fmt.Sprintf("[0:v]%s%s,scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps=%d,format=yuv420p[%s]", prefix, sarFix, width, height, width, height, fps, outLabel)
+	}
+}
+

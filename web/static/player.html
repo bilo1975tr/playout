@@ -31,7 +31,9 @@
 </head>
 <body class="min-h-screen flex flex-col">
   <header class="border-b border-white/10 bg-[#0B0E14] px-6 py-3.5 flex items-center justify-between gap-6">
-    <a href="/" class="text-base font-extrabold text-white whitespace-nowrap shrink-0">BIO Playout</a>
+    <a href="/" class="flex items-center shrink-0" aria-label="BIO Playout">
+      <img src="/logo.png" alt="BIO Playout" class="h-8 w-auto object-contain select-none" />
+    </a>
     <span class="hidden md:block text-xs text-slate-400 truncate mono" id="stream-meta">HLS Canlı Monitör</span>
     <div class="flex items-center gap-2 shrink-0">
       <button type="button" id="btn-safe" onclick="toggleSafeArea()" class="px-3 py-1.5 rounded bg-[#151A24] border border-white/10 text-xs font-semibold text-slate-200 hover:bg-[#1E2533] whitespace-nowrap">Güvenli Alan: Kapalı</button>
@@ -205,23 +207,23 @@
           enableWorker: true,
           liveDurationInfinity: true,
           lowLatencyMode: false,
-          liveSyncDurationCount: 4,
-          liveMaxLatencyDurationCount: 16,
-          maxBufferLength: 10,
-          maxMaxBufferLength: 20,
-          backBufferLength: 10,
-          maxBufferHole: 0.5,
-          highBufferWatchdogPeriod: 2,
-          nudgeOffset: 0.1,
-          nudgeMaxRetry: 8,
-          manifestLoadingTimeOut: 8000,
+          liveSyncDurationCount: 3,
+          liveMaxLatencyDurationCount: 10,
+          maxBufferLength: 16,
+          maxMaxBufferLength: 30,
+          backBufferLength: 15,
+          maxBufferHole: 0.8,
+          highBufferWatchdogPeriod: 3,
+          nudgeOffset: 0.15,
+          nudgeMaxRetry: 10,
+          manifestLoadingTimeOut: 10000,
           manifestLoadingMaxRetry: 20,
-          manifestLoadingRetryDelay: 350,
-          levelLoadingTimeOut: 8000,
+          manifestLoadingRetryDelay: 500,
+          levelLoadingTimeOut: 10000,
           levelLoadingMaxRetry: 20,
-          fragLoadingTimeOut: 10000,
-          fragLoadingMaxRetry: 10,
-          fragLoadingRetryDelay: 350,
+          fragLoadingTimeOut: 12000,
+          fragLoadingMaxRetry: 12,
+          fragLoadingRetryDelay: 500,
         });
         hls = inst;
         inst.loadSource(targetSrc);
@@ -239,33 +241,37 @@
         inst.on(Hls.Events.ERROR, (_, data) => {
           if (inst !== hls) return;
           if (!data.fatal) {
+            // Avoid jumping on every transient stall; only rescue if playback fell behind the live window.
             if (data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR ||
                 data.details === Hls.ErrorDetails.BUFFER_NUDGE_ON_STALL) {
-              seekToSafeEdge();
+              const b = video.buffered;
+              if (b && b.length > 0 && video.currentTime < b.start(0) - 0.5) {
+                seekToSafeEdge();
+              }
             }
             return;
           }
           if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
             networkFailCount++;
-            if (networkFailCount <= 3) {
-              try { inst.startLoad(); } catch { scheduleReload(600, true); }
+            if (networkFailCount <= 4) {
+              try { inst.startLoad(); } catch { scheduleReload(800, true); }
             } else {
               networkFailCount = 0;
               waitMsg.classList.remove('hidden');
-              scheduleReload(800, true);
+              scheduleReload(1000, true);
             }
           } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
             mediaFailCount++;
-            if (mediaFailCount <= 2) {
-              try { inst.recoverMediaError(); } catch { scheduleReload(600, true); }
+            if (mediaFailCount <= 3) {
+              try { inst.recoverMediaError(); } catch { scheduleReload(800, true); }
             } else {
               mediaFailCount = 0;
               waitMsg.classList.remove('hidden');
-              scheduleReload(800, true);
+              scheduleReload(1000, true);
             }
           } else {
             waitMsg.classList.remove('hidden');
-            scheduleReload(1000, true);
+            scheduleReload(1200, true);
           }
         });
       } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
@@ -285,11 +291,11 @@
           return;
         }
         const stuckMs = now - lastMoveAt;
-        if (stuckMs > 10000) {
+        if (stuckMs > 18000) {
           stallRebuilds++;
           lastMoveAt = now;
-          scheduleReload(Math.min(1500, 400 + stallRebuilds * 200), true);
-        } else if (stuckMs > 4500) {
+          scheduleReload(Math.min(2000, 600 + stallRebuilds * 250), true);
+        } else if (stuckMs > 8000 && video.readyState < 3) {
           if (!seekToSafeEdge() && hls) {
             try { hls.startLoad(); } catch {}
           }
@@ -299,7 +305,7 @@
 
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible' && hls && !video.paused) {
-        if (Number.isFinite(hls.liveSyncPosition) && hls.liveSyncPosition - video.currentTime > 6) {
+        if (Number.isFinite(hls.liveSyncPosition) && hls.liveSyncPosition - video.currentTime > 12) {
           seekToSafeEdge();
         }
         video.play().catch(() => {});

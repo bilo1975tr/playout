@@ -1575,23 +1575,23 @@
           enableWorker: true,
           liveDurationInfinity: true,
           lowLatencyMode: false,
-          liveSyncDurationCount: 4,
-          liveMaxLatencyDurationCount: 16,
-          maxBufferLength: 10,
-          maxMaxBufferLength: 20,
-          backBufferLength: 10,
-          maxBufferHole: 0.5,
-          highBufferWatchdogPeriod: 2,
-          nudgeOffset: 0.1,
-          nudgeMaxRetry: 8,
-          manifestLoadingTimeOut: 8000,
+          liveSyncDurationCount: 3,
+          liveMaxLatencyDurationCount: 10,
+          maxBufferLength: 16,
+          maxMaxBufferLength: 30,
+          backBufferLength: 15,
+          maxBufferHole: 0.8,
+          highBufferWatchdogPeriod: 3,
+          nudgeOffset: 0.15,
+          nudgeMaxRetry: 10,
+          manifestLoadingTimeOut: 10000,
           manifestLoadingMaxRetry: 20,
-          manifestLoadingRetryDelay: 350,
-          levelLoadingTimeOut: 8000,
+          manifestLoadingRetryDelay: 500,
+          levelLoadingTimeOut: 10000,
           levelLoadingMaxRetry: 20,
-          fragLoadingTimeOut: 10000,
-          fragLoadingMaxRetry: 10,
-          fragLoadingRetryDelay: 350,
+          fragLoadingTimeOut: 12000,
+          fragLoadingMaxRetry: 12,
+          fragLoadingRetryDelay: 500,
         });
         hlsInstance.loadSource(src);
         hlsInstance.attachMedia(video);
@@ -1606,20 +1606,37 @@
         hlsInstance.on(Hls.Events.ERROR, (_, data) => {
           if (hlsWarmupActive) return;
           if (!data.fatal) {
-            if ((data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR ||
-                 data.details === Hls.ErrorDetails.BUFFER_NUDGE_ON_STALL) &&
-                hlsInstance && Number.isFinite(hlsInstance.liveSyncPosition) && hlsInstance.liveSyncPosition > 0) {
-              try { video.currentTime = hlsInstance.liveSyncPosition; video.play().catch(() => {}); } catch {}
+            // Only jump forward if playback truly fell behind the sliding live window;
+            // jumping on every transient stall causes visible freezing/skipping loops.
+            if (data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR ||
+                data.details === Hls.ErrorDetails.BUFFER_NUDGE_ON_STALL) {
+              const b = video.buffered;
+              if (b && b.length > 0 && video.currentTime < b.start(0) - 0.5) {
+                try {
+                  video.currentTime = Number.isFinite(hlsInstance?.liveSyncPosition) && hlsInstance.liveSyncPosition > 0
+                    ? hlsInstance.liveSyncPosition
+                    : b.start(0) + 0.2;
+                  video.play().catch(() => {});
+                } catch {}
+              }
             }
             return;
           }
-          if (data.type === Hls.ErrorTypes.NETWORK_ERROR && ++netFails <= 3) {
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR && ++netFails <= 4) {
             try { hlsInstance.startLoad(); } catch {}
-          } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && ++mediaFails <= 2) {
+          } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && ++mediaFails <= 3) {
             try { hlsInstance.recoverMediaError(); } catch {}
           } else {
             netFails = 0; mediaFails = 0;
-            setTimeout(() => { if (hlsInstance && !hlsWarmupActive) hlsInstance.loadSource('/hls/live.m3u8?v=' + Date.now()); }, 600);
+            setTimeout(() => { if (hlsInstance && !hlsWarmupActive) hlsInstance.loadSource('/hls/live.m3u8?v=' + Date.now()); }, 1000);
+          }
+        });
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible' && hlsInstance && !video.paused && !hlsWarmupActive) {
+            const syncPos = hlsInstance.liveSyncPosition;
+            if (Number.isFinite(syncPos) && syncPos - video.currentTime > 12) {
+              try { video.currentTime = syncPos; video.play().catch(() => {}); } catch {}
+            }
           }
         });
       } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
@@ -1630,7 +1647,8 @@
     function nudgeHLS(force) {
       if (hlsWarmupActive && !force) return;
       const now = Date.now();
-      if (!force && now - lastHLSNudgeAt < 4500) return;
+      if (!force && now - lastHLSNudgeAt < 10000) return;
+      if (!force && hlsInstance && Array.isArray(hlsInstance.levels) && hlsInstance.levels.length > 0) return;
       lastHLSNudgeAt = now;
       if (hlsInstance) {
         try { hlsInstance.loadSource('/hls/live.m3u8?v=' + now); } catch {}
@@ -1642,7 +1660,7 @@
       hlsWarmupActive = true;
       const video = document.getElementById('hls-video');
       try {
-        for (let attempt = 0; attempt < 30; attempt++) {
+        for (let attempt = 0; attempt < 60; attempt++) {
           if (token !== hlsWarmupToken) return;
           try {
             const res = await fetch('/hls/live.m3u8', { method: 'HEAD', cache: 'no-store' });
@@ -1655,7 +1673,7 @@
               return;
             }
           } catch {}
-          await new Promise((r) => setTimeout(r, 180));
+          await new Promise((r) => setTimeout(r, 200));
         }
       } finally {
         if (token === hlsWarmupToken) hlsWarmupActive = false;
@@ -1881,7 +1899,7 @@
         if (!video.paused && video.readyState >= 2) {
           fallback.classList.add('hidden');
           htmlOverlay.classList.toggle('hidden', window.__htmlOverlayEnabled === false);
-        } else if (video.readyState === 0 || video.error) {
+        } else if ((video.readyState === 0 && !video.seeking) || video.error) {
           nudgeHLS(false);
         }
       }

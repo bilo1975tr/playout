@@ -231,6 +231,12 @@ func (s *Server) Handler() http.Handler {
 	if s.cfg.Media.HLSDir != "" {
 		hlsFS := http.StripPrefix("/hls/", http.FileServer(http.Dir(filepath.Clean(s.cfg.Media.HLSDir))))
 		mux.Handle("GET /hls/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			low := strings.ToLower(r.URL.Path)
+			if strings.HasSuffix(low, ".m3u8") {
+				w.Header().Set("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
+			} else if strings.HasSuffix(low, ".ts") {
+				w.Header().Set("Content-Type", "video/mp2t")
+			}
 			w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 			w.Header().Set("Access-Control-Allow-Origin", "*")
 			hlsFS.ServeHTTP(w, r)
