@@ -498,9 +498,16 @@ func (p *hlsProxy) handleRequest(w http.ResponseWriter, r *http.Request) {
 	// Serve full OR ranged segment hits immediately from the per-session prefetch cache
 	// (including FFmpeg's default "Range: bytes=0-" requests, which previously bypassed caching).
 	if isSegment && !strings.HasSuffix(lowerAction, ".key") {
+		waitStart := time.Now()
 		cached, ok := sess.waitForInflightSegment(r.Context(), targetURL)
-		if ok && serveCachedSegment(w, r, cached, rangeHdr) {
-			return
+		if ok {
+			if waited := time.Since(waitStart); waited > 400*time.Millisecond {
+				log.Printf("[HLS-PROXY] Prefetch bekleme: sid=%s action=%s bytes=%d waited=%v url=%s",
+					sid, action, len(cached.data), waited.Round(time.Millisecond), redactLogURL(targetURL))
+			}
+			if serveCachedSegment(w, r, cached, rangeHdr) {
+				return
+			}
 		}
 	}
 
@@ -563,8 +570,8 @@ func (p *hlsProxy) handleRequest(w http.ResponseWriter, r *http.Request) {
 				log.Printf("[HLS-PROXY] Segment aktarma hatasi: sid=%s action=%s bytes=%d elapsed=%v err=%v",
 					sid, action, copied, dur.Round(time.Millisecond), copyErr)
 			}
-		} else if dur > 2*time.Second {
-			log.Printf("[HLS-PROXY] YAVAS segment: sid=%s action=%s status=%d bytes=%d elapsed=%v url=%s",
+		} else if dur > 400*time.Millisecond {
+			log.Printf("[HLS-PROXY] YAVAS segment (cache=MISS): sid=%s action=%s status=%d bytes=%d elapsed=%v url=%s",
 				sid, action, status, copied, dur.Round(time.Millisecond), redactLogURL(targetURL))
 		}
 		return

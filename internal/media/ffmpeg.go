@@ -190,7 +190,7 @@ func (e *FFmpegEngine) ensureNDILoopbackPortLocked(id string) (int, bool) {
 	if port, ok := e.ndiPorts[id]; ok && port > 0 {
 		return port, true
 	}
-	port, err := allocateLoopbackUDPPort()
+	port, err := allocateLoopbackTCPPort()
 	if err != nil {
 		return 0, false
 	}
@@ -225,12 +225,14 @@ func (e *FFmpegEngine) reconcileNDISenders(outputs []domain.OutputTarget, profil
 			toStop = append(toStop, s)
 			stopReasons = append(stopReasons, fmt.Sprintf("%s:disabled", s.name))
 			delete(e.ndiSenders, id)
+			delete(e.ndiPorts, id)
 			continue
 		}
 		if forceRestart {
 			toStop = append(toStop, s)
 			stopReasons = append(stopReasons, fmt.Sprintf("%s:forceRestart", s.name))
 			delete(e.ndiSenders, id)
+			delete(e.ndiPorts, id)
 			continue
 		}
 		port := e.ndiPorts[id]
@@ -239,6 +241,7 @@ func (e *FFmpegEngine) reconcileNDISenders(outputs []domain.OutputTarget, profil
 			toStop = append(toStop, s)
 			stopReasons = append(stopReasons, fmt.Sprintf("%s:format_veya_durum_degisti", s.name))
 			delete(e.ndiSenders, id)
+			delete(e.ndiPorts, id)
 		}
 	}
 	ffBin := e.cfg.FFmpegBinary
@@ -258,11 +261,11 @@ func (e *FFmpegEngine) reconcileNDISenders(outputs []domain.OutputTarget, profil
 			continue
 		}
 		if !okPort {
-			log.Printf("[NDI] HATA: loopback UDP portu ayrilamadi (id=%s)", id)
+			log.Printf("[NDI] HATA: loopback TCP portu ayrilamadi (id=%s)", id)
 			continue
 		}
 		name := fallbackStr(strings.TrimSpace(o.URL), fallbackStr(strings.TrimSpace(o.Name), "BIO_PLAYOUT_1"))
-		log.Printf("[NDI] Gonderici baslatiliyor: id=%s name=%s udp=127.0.0.1:%d %dx%d@%dfps", id, name, port, width, height, fps)
+		log.Printf("[NDI] Gonderici baslatiliyor: id=%s name=%s tcp=127.0.0.1:%d %dx%d@%dfps", id, name, port, width, height, fps)
 		sender, err := startNDISender(id, name, port, width, height, fps, ffBin)
 		if err != nil {
 			log.Printf("[NDI] HATA: gonderici baslatilamadi (%s): %v", name, err)
@@ -431,7 +434,7 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 		isPushLive := kind == KindRTMP || kind == KindSRT || kind == KindUDP || kind == KindRTSP || kind == KindNDI
 		isNetworkPull := kind == KindHLS || kind == KindHTTP
 		isPipe := strings.HasPrefix(strings.ToLower(resolvedSource), "pipe:")
-		if !isPushLive && !isPipe {
+		if !isPushLive {
 			args = append(args, "-re")
 		}
 		if isPushLive || isNetworkPull || isPipe {
@@ -545,6 +548,7 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 		enabled = []domain.OutputTarget{{ID: "fallback-null", Type: "null", Enabled: true}}
 	}
 
+	useGlobalHeader := hasRTMPOutputTarget(enabled)
 	var teeBranches []string
 	var warnings []string
 
@@ -556,10 +560,10 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 			port, ok := e.ensureNDILoopbackPortLocked(key)
 			e.mu.Unlock()
 			if ok {
-				ndiAddr = fmt.Sprintf("udp://127.0.0.1:%d?pkt_size=1316", port)
+				ndiAddr = fmt.Sprintf("tcp://127.0.0.1:%d?tcp_nodelay=1", port)
 			}
 		}
-		branch, warn, err := buildOutputBranchWithNDI(o, hlsDir, caps, ndiAddr)
+		branch, warn, err := buildOutputBranchWithMode(o, hlsDir, caps, ndiAddr, useGlobalHeader)
 		if warn != "" {
 			warnings = append(warnings, warn)
 		}
@@ -618,8 +622,12 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 	}
 
 	// Multi-output tee muxer with per-output FIFO threads so one slow/offline target never stalls the others.
+	// Only force +global_header when an RTMP/FLV target is present; keeping in-band SPS/PPS for HLS/NDI/UDP/SRT
+	// prevents hardware encoders (especially AMD AMF) from dropping headers needed by MPEG-TS decoders.
+	if useGlobalHeader {
+		args = append(args, "-flags", "+global_header")
+	}
 	args = append(args,
-		"-flags", "+global_header",
 		"-f", "tee",
 		"-use_fifo", "1",
 		"-fifo_options", "queue_size=1024:drop_pkts_on_overflow=1:restart_with_keyframe=1:attempt_recovery=1:recovery_wait_time=1:recover_any_error=1",
@@ -629,10 +637,18 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 }
 
 func buildOutputBranch(o domain.OutputTarget, hlsDir string, caps domain.MediaCapabilities) (branch string, warn string, err error) {
-	return buildOutputBranchWithNDI(o, hlsDir, caps, "")
+	return buildOutputBranchWithMode(o, hlsDir, caps, "", true)
 }
 
 func buildOutputBranchWithNDI(o domain.OutputTarget, hlsDir string, caps domain.MediaCapabilities, ndiLoopbackAddr string) (branch string, warn string, err error) {
+	return buildOutputBranchWithMode(o, hlsDir, caps, ndiLoopbackAddr, true)
+}
+
+func buildOutputBranchWithMode(o domain.OutputTarget, hlsDir string, caps domain.MediaCapabilities, ndiLoopbackAddr string, useGlobalHeader bool) (branch string, warn string, err error) {
+	mpegtsOpts := "f=mpegts:mpegts_flags=resend_headers:onfail=ignore"
+	if useGlobalHeader {
+		mpegtsOpts = "f=mpegts:bsfs/v=dump_extra:mpegts_flags=resend_headers:onfail=ignore"
+	}
 	switch strings.ToLower(o.Type) {
 	case "null":
 		return "[f=null:onfail=ignore]/dev/null", "", nil
@@ -659,7 +675,7 @@ func buildOutputBranchWithNDI(o domain.OutputTarget, hlsDir string, caps domain.
 		if strings.ToLower(o.Type) == "udp" {
 			targetURL = ensureUDPPacketSize(targetURL)
 		}
-		return fmt.Sprintf("[f=mpegts:bsfs/v=dump_extra:mpegts_flags=resend_headers:onfail=ignore]%s", targetURL), "", nil
+		return fmt.Sprintf("[%s]%s", mpegtsOpts, targetURL), "", nil
 
 	case "ndi":
 		if caps.HasNDI {
@@ -668,11 +684,11 @@ func buildOutputBranchWithNDI(o domain.OutputTarget, hlsDir string, caps domain.
 		}
 		if strings.TrimSpace(o.BridgeURL) != "" {
 			bridge := ensureUDPPacketSize(strings.TrimSpace(o.BridgeURL))
-			return fmt.Sprintf("[f=mpegts:bsfs/v=dump_extra:mpegts_flags=resend_headers:onfail=ignore]%s", bridge),
+			return fmt.Sprintf("[%s]%s", mpegtsOpts, bridge),
 				"FFmpeg'de native NDI SDK yok; NDI çıkışı Bridge URL üzerinden MPEG-TS olarak gönderiliyor.", nil
 		}
 		if ndiLoopbackAddr != "" {
-			return fmt.Sprintf("[f=mpegts:bsfs/v=dump_extra:mpegts_flags=resend_headers:onfail=ignore]%s", ndiLoopbackAddr), "", nil
+			return fmt.Sprintf("[%s]%s", mpegtsOpts, ndiLoopbackAddr), "", nil
 		}
 		return "", "NDI için gerekli bileşen (NDI 6 Runtime) kurulu değil. Çıkışlar sekmesinden \"NDI Bileşenini Kur\" düğmesine basın veya Bridge URL girin.", nil
 
@@ -758,7 +774,8 @@ func (e *FFmpegEngine) BuildFeederArgs(req PlayRequest, tsOffsetSec float64) ([]
 		isPushLive := kind == KindRTMP || kind == KindSRT || kind == KindUDP || kind == KindRTSP || kind == KindNDI
 		isNetworkPull := kind == KindHLS || kind == KindHTTP
 		isPipe := strings.HasPrefix(strings.ToLower(resolvedSource), "pipe:")
-		if !isPushLive && !isPipe {
+		// Enforce real-time pacing (-re) on pipe:0 (yt-dlp VOD streams) so downloads cannot burst 5x-170x into Stage-1/Stage-2.
+		if !isPushLive {
 			args = append(args, "-re")
 		}
 		if isPushLive || isNetworkPull || isPipe {
@@ -912,6 +929,7 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 		enabled = []domain.OutputTarget{{ID: "fallback-null", Type: "null", Enabled: true}}
 	}
 
+	useGlobalHeader := hasRTMPOutputTarget(enabled)
 	var teeBranches []string
 	var warnings []string
 	for _, o := range enabled {
@@ -922,10 +940,10 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 			port, ok := e.ensureNDILoopbackPortLocked(key)
 			e.mu.Unlock()
 			if ok {
-				ndiAddr = fmt.Sprintf("udp://127.0.0.1:%d?pkt_size=1316", port)
+				ndiAddr = fmt.Sprintf("tcp://127.0.0.1:%d?tcp_nodelay=1", port)
 			}
 		}
-		branch, warn, err := buildOutputBranchWithNDI(o, hlsDir, caps, ndiAddr)
+		branch, warn, err := buildOutputBranchWithMode(o, hlsDir, caps, ndiAddr, useGlobalHeader)
 		if warn != "" {
 			warnings = append(warnings, warn)
 		}
@@ -950,7 +968,7 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 		return args, nil
 	}
 
-	encodeArgs, _, encWarn := buildVideoEncodeArgs(caps, profile, width, height, fps, vBitrate, preset, enabled, false)
+	encodeArgs, encName, encWarn := buildVideoEncodeArgs(caps, profile, width, height, fps, vBitrate, preset, enabled, false)
 	if encWarn != "" {
 		warnings = append(warnings, encWarn)
 		log.Printf("[OUT] UYARI (Encoder): %s", redactLogText(encWarn))
@@ -958,6 +976,7 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 		e.warnings = append([]string(nil), warnings...)
 		e.mu.Unlock()
 	}
+	log.Printf("[STAGE2] Encoder secildi: %s %dx%d@%dfps vbit=%s globalHeader=%v", encName, width, height, fps, vBitrate, useGlobalHeader)
 	args = append(args, encodeArgs...)
 	args = append(args,
 		"-c:a", "aac", "-ac", "2", "-b:a", aBitrate, "-ar", "48000",
@@ -978,8 +997,10 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 		return args, nil
 	}
 
+	if useGlobalHeader {
+		args = append(args, "-flags", "+global_header")
+	}
 	args = append(args,
-		"-flags", "+global_header",
 		"-f", "tee",
 		"-use_fifo", "1",
 		"-fifo_options", "queue_size=1024:drop_pkts_on_overflow=1:restart_with_keyframe=1:attempt_recovery=1:recovery_wait_time=1:recover_any_error=1",
@@ -1798,6 +1819,16 @@ func (e *FFmpegEngine) computeOverlaySignatureLocked(req PlayRequest) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+// PrepareShutdown marks the engine stopping BEFORE HTTP shutdown or OS console signals
+// kill child processes so Windows 0xc000013a exits never trigger a spurious failover.
+func (e *FFmpegEngine) PrepareShutdown() {
+	e.mu.Lock()
+	e.stopping = true
+	e.feederSeq++
+	e.masterSeq++
+	e.mu.Unlock()
+}
+
 // Stop terminates both Stage-1 feeder and Stage-2 master FFmpeg processes cleanly.
 func (e *FFmpegEngine) Stop() error {
 	e.startMu.Lock()
@@ -1927,15 +1958,28 @@ func DetectCapabilities(ffmpegBin, ytDlpBin string) domain.MediaCapabilities {
 					wg.Add(1)
 					go func(idx int, codec string) {
 						defer wg.Done()
-						ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+						ctx, cancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)
 						defer cancel()
-						probe := exec.CommandContext(ctx, ff,
+						probeArgs := []string{
 							"-hide_banner", "-loglevel", "error",
-							"-f", "lavfi", "-i", "color=black:s=640x360:d=0.04",
-							"-frames:v", "1", "-c:v", codec, "-f", "null", "-",
-						)
+							"-f", "lavfi", "-i", "testsrc=size=640x360:rate=25:duration=0.2",
+							"-frames:v", "5", "-pix_fmt", "yuv420p",
+							"-c:v", codec,
+						}
+						if codec == "h264_amf" || codec == "hevc_amf" {
+							probeArgs = append(probeArgs,
+								"-usage", "transcoding", "-quality", "speed", "-rc", "cbr",
+								"-aud", "1", "-bf", "0", "-g", "50",
+								"-b:v", "2000k", "-maxrate", "2000k", "-bufsize", "4000k",
+							)
+							if codec == "hevc_amf" {
+								probeArgs = append(probeArgs, "-header_insertion_mode", "idr")
+							}
+						}
+						probeArgs = append(probeArgs, "-f", "mpegts", "pipe:1")
+						probe := exec.CommandContext(ctx, ff, probeArgs...)
 						proc.HideWindow(probe)
-						if err := probe.Run(); err == nil {
+						if out, err := probe.Output(); err == nil && len(out) > 0 {
 							results[idx] = true
 						}
 					}(i, enc)
@@ -2140,10 +2184,16 @@ func buildVideoEncodeArgs(caps domain.MediaCapabilities, profile domain.VideoPro
 				"-bf", "0", "-g", gopStr, "-keyint_min", gopStr,
 			}, chosen, strings.Join(warnings, " ")
 		case "h264_amf", "hevc_amf":
-			return []string{
-				"-c:v", chosen, "-usage", "ultralowlatency", "-quality", "speed", "-rc", "cqp",
-				"-qp_i", "19", "-qp_p", "19", "-bf", "0", "-g", gopStr,
-			}, chosen, strings.Join(warnings, " ")
+			amfArgs := []string{
+				"-c:v", chosen, "-pix_fmt", "yuv420p",
+				"-usage", "transcoding", "-quality", "speed", "-rc", "cqp",
+				"-qp_i", "19", "-qp_p", "19", "-vbaq", "0",
+				"-aud", "1", "-bf", "0", "-g", gopStr,
+			}
+			if chosen == "hevc_amf" {
+				amfArgs = append(amfArgs, "-header_insertion_mode", "idr")
+			}
+			return amfArgs, chosen, strings.Join(warnings, " ")
 		default:
 			return []string{
 				"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "19", "-threads", "0",
@@ -2167,11 +2217,16 @@ func buildVideoEncodeArgs(caps domain.MediaCapabilities, profile domain.VideoPro
 			"-b:v", vBitrate, "-maxrate", vBitrate, "-bufsize", bufSize,
 		}, chosen, strings.Join(warnings, " ")
 	case "h264_amf", "hevc_amf":
-		return []string{
-			"-c:v", chosen, "-usage", "ultralowlatency", "-quality", "speed", "-rc", "cbr",
-			"-bf", "0", "-g", gopStr, "-keyint_min", gopStr,
+		amfArgs := []string{
+			"-c:v", chosen, "-pix_fmt", "yuv420p",
+			"-usage", "transcoding", "-quality", "speed", "-rc", "cbr",
+			"-aud", "1", "-bf", "0", "-g", gopStr, "-keyint_min", gopStr,
 			"-b:v", vBitrate, "-maxrate", vBitrate, "-bufsize", bufSize,
-		}, chosen, strings.Join(warnings, " ")
+		}
+		if chosen == "hevc_amf" {
+			amfArgs = append(amfArgs, "-header_insertion_mode", "idr")
+		}
+		return amfArgs, chosen, strings.Join(warnings, " ")
 	case "libx265":
 		cpuPreset := "ultrafast"
 		if preset == "superfast" || preset == "veryfast" || preset == "ultrafast" {

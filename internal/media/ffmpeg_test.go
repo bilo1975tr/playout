@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -197,6 +198,9 @@ func TestBuildArgsBurnsAllBroadcastOverlays(t *testing.T) {
 	}
 
 	hlsDir := filepath.Join(tmpDir, "C:hls_dir")
+	if runtime.GOOS == "windows" {
+		hlsDir = filepath.Join(tmpDir, "hls_dir")
+	}
 	hlsPath := filepath.Join(hlsDir, "live.m3u8")
 	tsOut := filepath.Join(tmpDir, "out.ts")
 	eng := NewFFmpegEngine(config.MediaConfig{
@@ -273,10 +277,14 @@ func TestBuildArgsBurnsAllBroadcastOverlays(t *testing.T) {
 		t.Fatalf("unexpected Windows filter path escape: %s", got)
 	}
 
+	wantSubDir := `C\:hls_dir/`
+	if runtime.GOOS == "windows" {
+		wantSubDir = `hls_dir/`
+	}
 	joined := strings.Join(args, " ")
 	for _, mustContain := range []string{
 		"localtime",
-		`C\:hls_dir/`,
+		wantSubDir,
 		"weather_l_0.txt'",
 		"weather_l_1.txt'",
 		"lt_title.txt'",
@@ -544,5 +552,88 @@ func TestBuildVideoEncodeArgsGPUAndH265(t *testing.T) {
 	}
 }
 
+func TestBuildVideoEncodeArgsAMFSafetyAndGlobalHeader(t *testing.T) {
+	capsAMF := domain.MediaCapabilities{
+		VideoEncoders: []string{"h264_amf", "hevc_amf"},
+		HasNDIRuntime: true,
+	}
 
+	s1Args, s1Enc, _ := buildVideoEncodeArgs(capsAMF, domain.VideoProfile{
+		VideoCodec:    "h264",
+		HardwareAccel: "auto",
+	}, 1920, 1080, 60, "", "ultrafast", nil, true)
+	if s1Enc != "h264_amf" {
+		t.Fatalf("expected h264_amf Stage-1, got %s", s1Enc)
+	}
+	s1Joined := strings.Join(s1Args, " ")
+	for _, want := range []string{"-pix_fmt yuv420p", "-usage transcoding", "-vbaq 0", "-aud 1"} {
+		if !strings.Contains(s1Joined, want) {
+			t.Errorf("expected AMF Stage-1 args to contain %q, got: %s", want, s1Joined)
+		}
+	}
 
+	s2Args, s2Enc, _ := buildVideoEncodeArgs(capsAMF, domain.VideoProfile{
+		VideoCodec:    "h264",
+		HardwareAccel: "auto",
+	}, 1920, 1080, 60, "4500k", "veryfast", []domain.OutputTarget{{Type: "hls", Enabled: true}, {Type: "ndi", Enabled: true}}, false)
+	if s2Enc != "h264_amf" {
+		t.Fatalf("expected h264_amf Stage-2, got %s", s2Enc)
+	}
+	s2Joined := strings.Join(s2Args, " ")
+	for _, want := range []string{"-pix_fmt yuv420p", "-usage transcoding", "-aud 1", "-rc cbr"} {
+		if !strings.Contains(s2Joined, want) {
+			t.Errorf("expected AMF Stage-2 args to contain %q, got: %s", want, s2Joined)
+		}
+	}
+	if strings.Contains(s2Joined, "-header_insertion_mode") {
+		t.Errorf("did not expect -header_insertion_mode on h264_amf (unused AVOption in FFmpeg 9.1): %s", s2Joined)
+	}
+
+	hevcArgs, hevcEnc, _ := buildVideoEncodeArgs(capsAMF, domain.VideoProfile{
+		VideoCodec:    "h265",
+		HardwareAccel: "auto",
+	}, 3840, 2160, 50, "35000k", "veryfast", []domain.OutputTarget{{Type: "ndi", Enabled: true}}, false)
+	if hevcEnc != "hevc_amf" {
+		t.Fatalf("expected hevc_amf Stage-2, got %s", hevcEnc)
+	}
+	if !strings.Contains(strings.Join(hevcArgs, " "), "-header_insertion_mode idr") {
+		t.Errorf("expected -header_insertion_mode idr on hevc_amf: %v", hevcArgs)
+	}
+
+	// HLS + UDP (no RTMP) must omit +global_header and bsfs/v=dump_extra so MPEG-TS carries in-band SPS/PPS.
+	tmpDir := t.TempDir()
+	engNoRTMP := NewFFmpegEngine(config.MediaConfig{
+		Resolution: "1920x1080",
+		FPS:        60,
+		HLSDir:     tmpDir,
+		Outputs: []domain.OutputTarget{
+			{ID: "hls", Name: "HLS", Type: "hls", Enabled: true, URL: filepath.Join(tmpDir, "live.m3u8")},
+			{ID: "udp", Name: "UDP", Type: "udp", Enabled: true, URL: "udp://127.0.0.1:64505"},
+		},
+	})
+	masterNoRTMP, err := engNoRTMP.BuildMasterArgs(PlayRequest{Item: domain.PlaylistItem{ID: "amf-1"}})
+	if err != nil {
+		t.Fatalf("BuildMasterArgs (no RTMP) failed: %v", err)
+	}
+	mnrJoined := strings.Join(masterNoRTMP, " ")
+	if strings.Contains(mnrJoined, "+global_header") {
+		t.Errorf("did not expect +global_header without RTMP target, got: %s", mnrJoined)
+	}
+	if strings.Contains(mnrJoined, "bsfs/v=dump_extra") {
+		t.Errorf("did not expect bsfs/v=dump_extra without RTMP target, got: %s", mnrJoined)
+	}
+	if !strings.Contains(mnrJoined, "[f=mpegts:mpegts_flags=resend_headers:onfail=ignore]udp://127.0.0.1:64505?pkt_size=1316") {
+		t.Errorf("expected clean MPEG-TS branch without dump_extra, got: %s", mnrJoined)
+	}
+
+	// Verify pipe:0 YouTube Stage-1 feeder enforces -re real-time pacing.
+	pipeArgs, err := engNoRTMP.BuildFeederArgs(PlayRequest{
+		Item: domain.PlaylistItem{ID: "yt-pipe", Source: "pipe:0"},
+	}, 0)
+	if err != nil {
+		t.Fatalf("BuildFeederArgs(pipe:0) failed: %v", err)
+	}
+	if !strings.Contains(strings.Join(pipeArgs, " "), " -re ") {
+		t.Errorf("expected Stage-1 pipe:0 feeder to include -re pacing, got: %v", pipeArgs)
+	}
+}

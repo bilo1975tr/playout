@@ -178,9 +178,10 @@ func main() {
 		caps.FFmpegAvailable, cfg.Media.FFmpegBinary, caps.HasYtDlp, caps.HasTeeMuxer,
 		caps.HasNDI, caps.HasNDIRuntime, caps.NDIRuntimePath, caps.HardwareDecode,
 		caps.VideoEncoders, caps.PreferredH264, caps.PreferredH265, caps.Protocols)
+	effProf := mediaEng.Profile()
 	log.Printf("[BOOT] profile: res=%s fps=%d vbit=%s abit=%s codec=%s hw=%s preset=%s aspect=%s overlay_mode=%s stall_timeout=%ds",
-		cfg.Media.Resolution, cfg.Media.FPS, cfg.Media.VideoBitrate, cfg.Media.AudioBitrate,
-		cfg.Media.VideoCodec, cfg.Media.HardwareAccel, cfg.Media.Preset, cfg.Media.AspectMode, cfg.Media.OverlayMode, cfg.Policy.StallTimeoutSec)
+		effProf.Resolution, effProf.FPS, effProf.VideoBitrate, effProf.AudioBitrate,
+		effProf.VideoCodec, effProf.HardwareAccel, effProf.Preset, effProf.AspectMode, cfg.Media.OverlayMode, cfg.Policy.StallTimeoutSec)
 
 	go func() {
 		if err := httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -221,6 +222,7 @@ func main() {
 	<-ctx.Done()
 	shutdownAt := time.Now()
 	log.Println("[SHUTDOWN] Shutting down BIO Playout Go engine...")
+	mediaEng.PrepareShutdown()
 	winTracker.Close()
 	tray.Close()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
