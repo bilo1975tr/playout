@@ -106,7 +106,14 @@ func (c *hlsCache) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		raw, err := os.ReadFile(fullPath)
 		if err != nil {
-			if hasCached && now.Sub(cached.fetchedAt) < 5*time.Second {
+			if os.IsNotExist(err) {
+				c.mu.Lock()
+				delete(c.entries, rel)
+				c.mu.Unlock()
+				http.NotFound(w, r)
+				return
+			}
+			if hasCached && now.Sub(cached.fetchedAt) < 2*time.Second {
 				c.writeResponse(w, r, cached, "no-cache, no-store, must-revalidate")
 				return
 			}
@@ -132,29 +139,34 @@ func (c *hlsCache) serve(w http.ResponseWriter, r *http.Request) {
 
 	info, err := os.Stat(fullPath)
 	if err != nil {
-		if hasCached {
-			c.writeResponse(w, r, cached, "public, max-age=10")
+		if hasCached && !os.IsNotExist(err) {
+			c.writeResponse(w, r, cached, "no-cache, no-store, must-revalidate")
 			return
+		}
+		if os.IsNotExist(err) && hasCached {
+			c.mu.Lock()
+			delete(c.entries, rel)
+			c.mu.Unlock()
 		}
 		http.NotFound(w, r)
 		return
 	}
 	if hasCached && cached.size == info.Size() && cached.modTime.Equal(info.ModTime()) {
-		c.writeResponse(w, r, cached, "public, max-age=10")
+		c.writeResponse(w, r, cached, "no-cache, no-store, must-revalidate")
 		return
 	}
 	const maxCachedSegBytes = 6 * 1024 * 1024
 	if info.Size() > maxCachedSegBytes {
 		w.Header().Set("Content-Type", contentType)
-		w.Header().Set("Cache-Control", "public, max-age=10")
+		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		http.ServeFile(w, r, fullPath)
 		return
 	}
 	raw, err := os.ReadFile(fullPath)
 	if err != nil {
-		if hasCached {
-			c.writeResponse(w, r, cached, "public, max-age=10")
+		if hasCached && !os.IsNotExist(err) {
+			c.writeResponse(w, r, cached, "no-cache, no-store, must-revalidate")
 			return
 		}
 		http.NotFound(w, r)
@@ -178,7 +190,7 @@ func (c *hlsCache) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	c.entries[rel] = entry
 	c.mu.Unlock()
-	c.writeResponse(w, r, entry, "public, max-age=10")
+	c.writeResponse(w, r, entry, "no-cache, no-store, must-revalidate")
 }
 
 func (c *hlsCache) writeResponse(w http.ResponseWriter, r *http.Request, entry hlsCacheEntry, cacheControl string) {

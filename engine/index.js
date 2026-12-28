@@ -562,8 +562,7 @@ export function createBuiltinEngine({ rootDir, configPath }) {
     const contentType = mimeMap[ext];
     if (!contentType) return res.status(404).end();
 
-    const isPlaylist = ext === '.m3u8';
-    const cacheControl = isPlaylist ? 'no-cache, no-store, must-revalidate' : 'public, max-age=10';
+    const cacheControl = 'no-cache, no-store, must-revalidate';
     res.setHeader('Content-Type', contentType);
     res.setHeader('Cache-Control', cacheControl);
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -578,10 +577,15 @@ export function createBuiltinEngine({ rootDir, configPath }) {
         }
         return req.method === 'HEAD' ? res.status(200).end() : res.status(200).send(data);
       }
-    } catch {}
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        hlsCache.delete(cleanRel);
+        return res.status(404).end();
+      }
+    }
 
     const cached = hlsCache.get(cleanRel);
-    if (cached && Date.now() - cached.ts < 5000) {
+    if (cached && Date.now() - cached.ts < 2000) {
       return req.method === 'HEAD' ? res.status(200).end() : res.status(200).send(cached.data);
     }
     return res.status(404).end();

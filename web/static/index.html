@@ -1609,6 +1609,32 @@
       if (window.Hls && Hls.isSupported()) {
         let netFails = 0;
         let mediaFails = 0;
+        let lastLevelSig = '';
+        let lastLevelAdvanceAt = Date.now();
+        let lastManifestBody = '';
+        let reloadPending = false;
+        const safeReloadWhenManifestAdvances = (delayMs = 1000) => {
+          if (reloadPending || hlsWarmupActive) return;
+          reloadPending = true;
+          const check = async () => {
+            if (!hlsInstance || hlsWarmupActive) { reloadPending = false; return; }
+            try {
+              const res = await fetch('/hls/live.m3u8?v=' + Date.now(), { cache: 'no-store' });
+              if (res.ok) {
+                const body = await res.text();
+                if (body && body.includes('.ts') && body !== lastManifestBody) {
+                  lastManifestBody = body;
+                  lastLevelAdvanceAt = Date.now();
+                  reloadPending = false;
+                  hlsInstance.loadSource('/hls/live.m3u8?v=' + Date.now());
+                  return;
+                }
+              }
+            } catch {}
+            setTimeout(check, 1200);
+          };
+          setTimeout(check, delayMs);
+        };
         hlsInstance = new Hls({
           enableWorker: true,
           liveDurationInfinity: true,
@@ -1635,7 +1661,19 @@
         hlsInstance.attachMedia(video);
         hlsInstance.on(Hls.Events.MANIFEST_PARSED, () => {
           netFails = 0;
+          lastLevelAdvanceAt = Date.now();
           video.play().catch(() => {});
+        });
+        hlsInstance.on(Hls.Events.LEVEL_UPDATED, (_, data) => {
+          const frags = data?.details?.fragments;
+          if (!Array.isArray(frags) || frags.length === 0) return;
+          const tail = frags[frags.length - 1];
+          const sig = `${data.details.endSN}:${tail.relurl || ''}`;
+          if (sig !== lastLevelSig) {
+            lastLevelSig = sig;
+            lastLevelAdvanceAt = Date.now();
+            if (typeof data.details.m3u8 === 'string') lastManifestBody = data.details.m3u8;
+          }
         });
         hlsInstance.on(Hls.Events.FRAG_BUFFERED, () => {
           netFails = 0;
@@ -1648,6 +1686,12 @@
             // jumping on every transient stall causes visible freezing/skipping loops.
             if (data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR ||
                 data.details === Hls.ErrorDetails.BUFFER_NUDGE_ON_STALL) {
+              if (Date.now() - lastLevelAdvanceAt > 12000) {
+                fallback.classList.remove('hidden');
+                syncHtmlOverlayVisibility();
+                safeReloadWhenManifestAdvances(1200);
+                return;
+              }
               const b = video.buffered;
               if (b && b.length > 0 && video.currentTime < b.start(0) - 0.5) {
                 try {
@@ -1666,7 +1710,9 @@
             try { hlsInstance.recoverMediaError(); } catch {}
           } else {
             netFails = 0; mediaFails = 0;
-            setTimeout(() => { if (hlsInstance && !hlsWarmupActive) hlsInstance.loadSource('/hls/live.m3u8?v=' + Date.now()); }, 1000);
+            fallback.classList.remove('hidden');
+            syncHtmlOverlayVisibility();
+            safeReloadWhenManifestAdvances(1000);
           }
         });
         document.addEventListener('visibilitychange', () => {
@@ -3223,6 +3269,9 @@
           video_codec: document.getElementById('prof-codec').value,
           hardware_accel: document.getElementById('prof-hwaccel').value,
         });
+        if (latestState && ['PLAYING', 'FAILOVER', 'EMERGENCY'].includes(latestState.state)) {
+          waitForHLSManifestAndPlay();
+        }
         showToast('Video profili güncellendi.');
       } catch (err) { showToast(err.message, true); }
     };
@@ -3261,6 +3310,9 @@
         outputsDirty = false;
         renderOutputsList();
         loadNDIStatus();
+        if (latestState && ['PLAYING', 'FAILOVER', 'EMERGENCY'].includes(latestState.state)) {
+          waitForHLSManifestAndPlay();
+        }
         showToast('Çıkışlar uygulandı.');
       } catch (err) { showToast(err.message, true); }
     };

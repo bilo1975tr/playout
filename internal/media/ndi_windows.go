@@ -255,6 +255,8 @@ type ndiSender struct {
 	cmd       *exec.Cmd
 	tsLn      net.Listener
 	audioLn   net.Listener
+	tsConn    net.Conn
+	audioConn net.Conn
 	dll       *ndiDLL
 	handle    uintptr
 	stopped   bool
@@ -326,7 +328,7 @@ func startNDISender(id, name string, udpPort, width, height, fps int, ffmpegBin 
 		udpPort = addr.Port
 	}
 
-	audioLn, err := net.Listen("tcp", "127.0.0.1:0")
+	audioLn, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		_ = tsLn.Close()
 		_, _, _ = dll.procSendDestroy.Call(handle)
@@ -339,7 +341,7 @@ func startNDISender(id, name string, udpPort, width, height, fps int, ffmpegBin 
 	args := []string{
 		"-hide_banner", "-loglevel", "warning",
 		"-fflags", "+genpts+discardcorrupt",
-		"-analyzeduration", "3000000", "-probesize", "4194304",
+		"-analyzeduration", "1500000", "-probesize", "1048576",
 		"-f", "mpegts", "-i", "pipe:0",
 		"-map", "0:v:0",
 		"-vf", vf,
@@ -548,6 +550,14 @@ func (s *ndiSender) tsRelayLoop(ln net.Listener, dst io.WriteCloser) {
 		if err != nil {
 			return
 		}
+		s.mu.Lock()
+		if s.stopped {
+			s.mu.Unlock()
+			_ = conn.Close()
+			return
+		}
+		s.tsConn = conn
+		s.mu.Unlock()
 		if tcp, ok := conn.(*net.TCPConn); ok {
 			_ = tcp.SetNoDelay(true)
 			_ = tcp.SetReadBuffer(2 * 1024 * 1024)
@@ -566,9 +576,12 @@ func (s *ndiSender) tsRelayLoop(ln net.Listener, dst io.WriteCloser) {
 			}
 		}
 		_ = conn.Close()
-		s.mu.RLock()
+		s.mu.Lock()
+		if s.tsConn == conn {
+			s.tsConn = nil
+		}
 		done := s.stopped || s.cmdExited
-		s.mu.RUnlock()
+		s.mu.Unlock()
 		if done {
 			return
 		}
@@ -679,6 +692,14 @@ func (s *ndiSender) audioLoop(ln net.Listener) {
 		log.Printf("[NDI] audioLoop accept cikis: name=%s err=%v", s.name, err)
 		return
 	}
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	s.audioConn = conn
+	s.mu.Unlock()
 	if tcp, ok := conn.(*net.TCPConn); ok {
 		_ = tcp.SetNoDelay(true)
 	}
@@ -841,9 +862,13 @@ func (s *ndiSender) Stop() {
 	cmd := s.cmd
 	tsLn := s.tsLn
 	ln := s.audioLn
+	tsConn := s.tsConn
+	audioConn := s.audioConn
 	doneCh := s.doneCh
 	handle := s.handle
 	dll := s.dll
+	s.tsConn = nil
+	s.audioConn = nil
 	s.handle = 0
 	s.mu.Unlock()
 
@@ -852,6 +877,12 @@ func (s *ndiSender) Stop() {
 	}
 	if cancel != nil {
 		cancel()
+	}
+	if tsConn != nil {
+		_ = tsConn.Close()
+	}
+	if audioConn != nil {
+		_ = audioConn.Close()
 	}
 	if tsLn != nil {
 		_ = tsLn.Close()

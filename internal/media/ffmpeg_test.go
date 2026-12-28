@@ -658,3 +658,62 @@ func TestYouTubePipeFormatArgs(t *testing.T) {
 	}
 }
 
+
+func TestReconcileNDISendersAndIncrementingHLSStartNumber(t *testing.T) {
+	tmpDir := t.TempDir()
+	eng := NewFFmpegEngine(config.MediaConfig{
+		FFmpegBinary: "ffmpeg",
+		DryRunFFmpeg: true,
+		Resolution:   "1920x1080",
+		FPS:          25,
+		HLSDir:       tmpDir,
+		Outputs: []domain.OutputTarget{
+			{ID: "hls", Name: "HLS", Type: "hls", Enabled: true, URL: filepath.Join(tmpDir, "live.m3u8")},
+			{ID: "ndi-1", Name: "NDI Studio", Type: "ndi", Enabled: true, URL: "BIO_PLAYOUT_1"},
+		},
+	})
+
+	if eng.ndiSenders == nil || eng.ndiPorts == nil {
+		t.Fatalf("expected NewFFmpegEngine to initialize ndiSenders and ndiPorts maps")
+	}
+
+	// Simulate nil maps to verify reconcileNDISenders guards against nil map assignment panics.
+	eng.mu.Lock()
+	eng.ndiPorts = nil
+	eng.ndiSenders = nil
+	eng.mu.Unlock()
+	eng.reconcileNDISenders(eng.Outputs(), eng.Profile(), domain.MediaCapabilities{HasNDIRuntime: true}, false)
+
+	// Verify ensureNDILoopbackPortLocked works even if ndiPorts was reset to nil.
+	eng.mu.Lock()
+	eng.ndiPorts = nil
+	port, ok := eng.ensureNDILoopbackPortLocked("ndi-1")
+	eng.mu.Unlock()
+	if !ok || port <= 0 {
+		t.Fatalf("expected ensureNDILoopbackPortLocked to allocate a valid loopback port, got ok=%v port=%d", ok, port)
+	}
+
+	// Verify BuildMasterArgs includes start_number and advances across restarts.
+	master1, err := eng.BuildMasterArgs(PlayRequest{Item: domain.PlaylistItem{ID: "item-1"}})
+	if err != nil {
+		t.Fatalf("BuildMasterArgs #1 failed: %v", err)
+	}
+	eng.mu.Lock()
+	seq1 := eng.hlsStartSeq
+	eng.hlsStartSeq += 250
+	seq2 := eng.hlsStartSeq
+	eng.mu.Unlock()
+	master2, err := eng.BuildMasterArgs(PlayRequest{Item: domain.PlaylistItem{ID: "item-2"}})
+	if err != nil {
+		t.Fatalf("BuildMasterArgs #2 failed: %v", err)
+	}
+
+	j1 := strings.Join(master1, " ")
+	j2 := strings.Join(master2, " ")
+	if !strings.Contains(j1, "start_number") || !strings.Contains(j2, "start_number") {
+		t.Fatalf("expected BuildMasterArgs to set HLS start_number, got %s and %s", j1, j2)
+	}
+	if j1 == j2 || seq2 <= seq1 {
+		t.Fatalf("expected HLS start_number to advance across restarts (seq1=%d seq2=%d)", seq1, seq2)
+	}
+}

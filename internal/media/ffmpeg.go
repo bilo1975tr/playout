@@ -94,6 +94,7 @@ type FFmpegEngine struct {
 	ytCache         *ytCache
 	ndiSenders      map[string]*ndiSender
 	ndiPorts        map[string]int
+	hlsStartSeq     int
 	stderrLines     []string
 	warnings        []string
 }
@@ -131,11 +132,14 @@ func NewFFmpegEngine(cfg config.MediaConfig) *FFmpegEngine {
 
 	caps := DetectCapabilities(bin, cfg.YtDlpBinary)
 	return &FFmpegEngine{
-		cfg:      cfg,
-		profile:  profile,
-		outputs:  outputs,
-		caps:     caps,
-		resolver: NewDefaultResolver(cfg.YtDlpBinary),
+		cfg:         cfg,
+		profile:     profile,
+		outputs:     outputs,
+		caps:        caps,
+		resolver:    NewDefaultResolver(cfg.YtDlpBinary),
+		ndiSenders:  make(map[string]*ndiSender),
+		ndiPorts:    make(map[string]int),
+		hlsStartSeq: int(time.Now().Unix()%86400)*10 + 100,
 		health: domain.MediaEngineHealth{
 			OutputMode:   fallbackStr(cfg.OutputMode, "hls"),
 			OutputTarget: fallbackStr(cfg.OutputTarget, "data/hls/live.m3u8"),
@@ -219,6 +223,9 @@ func (e *FFmpegEngine) reconcileNDISenders(outputs []domain.OutputTarget, profil
 	if e.ndiSenders == nil {
 		e.ndiSenders = make(map[string]*ndiSender)
 	}
+	if e.ndiPorts == nil {
+		e.ndiPorts = make(map[string]int)
+	}
 	for id, s := range e.ndiSenders {
 		o, keep := desired[id]
 		if !keep {
@@ -289,6 +296,7 @@ func (e *FFmpegEngine) stopAllNDISenders() {
 			list = append(list, s)
 		}
 		delete(e.ndiSenders, id)
+		delete(e.ndiPorts, id)
 	}
 	e.mu.Unlock()
 	for _, s := range list {
@@ -646,6 +654,10 @@ func buildOutputBranchWithNDI(o domain.OutputTarget, hlsDir string, caps domain.
 }
 
 func buildOutputBranchWithMode(o domain.OutputTarget, hlsDir string, caps domain.MediaCapabilities, ndiLoopbackAddr string, useGlobalHeader bool) (branch string, warn string, err error) {
+	return buildOutputBranchWithOptions(o, hlsDir, caps, ndiLoopbackAddr, useGlobalHeader, 0)
+}
+
+func buildOutputBranchWithOptions(o domain.OutputTarget, hlsDir string, caps domain.MediaCapabilities, ndiLoopbackAddr string, useGlobalHeader bool, hlsStartSeq int) (branch string, warn string, err error) {
 	mpegtsOpts := "f=mpegts:mpegts_flags=resend_headers:onfail=ignore"
 	if useGlobalHeader {
 		mpegtsOpts = "f=mpegts:bsfs/v=dump_extra:mpegts_flags=resend_headers:onfail=ignore"
@@ -659,7 +671,11 @@ func buildOutputBranchWithMode(o domain.OutputTarget, hlsDir string, caps domain
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return "", "", fmt.Errorf("HLS dizini oluşturulamadı: %w", err)
 		}
-		return fmt.Sprintf("[f=hls:hls_time=2:hls_list_size=15:hls_delete_threshold=10:hls_flags=delete_segments+independent_segments+temp_file:onfail=ignore]%s", target), "", nil
+		startOpt := ""
+		if hlsStartSeq > 0 {
+			startOpt = fmt.Sprintf(":start_number=%d", hlsStartSeq)
+		}
+		return fmt.Sprintf("[f=hls:hls_time=2:hls_list_size=15:hls_delete_threshold=10%s:hls_flags=delete_segments+independent_segments+temp_file:onfail=ignore]%s", startOpt, target), "", nil
 
 	case "youtube", "facebook", "twitch", "rtmp":
 		dest := combineRTMPDest(o.Type, o.URL, o.StreamKey)
@@ -880,6 +896,10 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 	caps := e.caps
 	hlsDir := e.cfg.HLSDir
 	burnIn := e.shouldBurnInOverlaysLocked()
+	if e.hlsStartSeq <= 0 {
+		e.hlsStartSeq = 1
+	}
+	hlsStartSeq := e.hlsStartSeq
 	e.mu.Unlock()
 
 	width, height := parseResolution(profile.Resolution)
@@ -944,7 +964,7 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 				ndiAddr = fmt.Sprintf("tcp://127.0.0.1:%d?tcp_nodelay=1", port)
 			}
 		}
-		branch, warn, err := buildOutputBranchWithMode(o, hlsDir, caps, ndiAddr, useGlobalHeader)
+		branch, warn, err := buildOutputBranchWithOptions(o, hlsDir, caps, ndiAddr, useGlobalHeader, hlsStartSeq)
 		if warn != "" {
 			warnings = append(warnings, warn)
 		}
@@ -992,6 +1012,7 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 			"-hls_time", "2",
 			"-hls_list_size", "15",
 			"-hls_delete_threshold", "10",
+			"-start_number", fmt.Sprintf("%d", hlsStartSeq),
 			"-hls_flags", "delete_segments+independent_segments+temp_file",
 			target,
 		)
@@ -1165,6 +1186,10 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 			log.Printf("[STAGE2] Onceki master sonlandiriliyor: pid=%d reason=%s", oldMasterCmd.Process.Pid, masterReason)
 			_ = oldMasterCmd.Process.Kill()
 		}
+		e.mu.Lock()
+		e.cleanStaleHLSOutputsLocked()
+		e.hlsStartSeq += 250
+		e.mu.Unlock()
 	}
 
 	// Ensure NDI loopback receivers are bound and ready BEFORE Stage-2 master starts emitting packets
@@ -1177,7 +1202,6 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 			return err
 		}
 		e.mu.Lock()
-		e.cleanStaleHLSOutputsLocked()
 		mCtx, mCancel := context.WithCancel(ctx)
 		mCmd := exec.CommandContext(mCtx, e.cfg.FFmpegBinary, masterArgs...)
 		proc.HideWindow(mCmd)
@@ -1871,6 +1895,7 @@ func (e *FFmpegEngine) Stop() error {
 	e.health.PID = 0
 	e.health.MasterPID = 0
 	e.health.FeederPID = 0
+	e.cleanStaleHLSOutputsLocked()
 	e.mu.Unlock()
 
 	if fCancel != nil {

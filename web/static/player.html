@@ -242,9 +242,23 @@
         hls = inst;
         inst.loadSource(targetSrc);
         inst.attachMedia(video);
+        let lastLevelSig = '';
+        let lastLevelAdvanceAt = Date.now();
         inst.on(Hls.Events.MANIFEST_PARSED, () => {
           networkFailCount = 0;
+          lastLevelAdvanceAt = Date.now();
           video.play().catch(() => {});
+        });
+        inst.on(Hls.Events.LEVEL_UPDATED, (_, data) => {
+          const frags = data?.details?.fragments;
+          if (!Array.isArray(frags) || frags.length === 0) return;
+          const tail = frags[frags.length - 1];
+          const sig = `${data.details.endSN}:${tail.relurl || ''}`;
+          if (sig !== lastLevelSig) {
+            lastLevelSig = sig;
+            lastLevelAdvanceAt = Date.now();
+            if (typeof data.details.m3u8 === 'string') window.__lastPolledManifest = data.details.m3u8;
+          }
         });
         inst.on(Hls.Events.FRAG_BUFFERED, () => {
           networkFailCount = 0;
@@ -258,6 +272,10 @@
             // Avoid jumping on every transient stall; only rescue if playback fell behind the live window.
             if (data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR ||
                 data.details === Hls.ErrorDetails.BUFFER_NUDGE_ON_STALL) {
+              if (Date.now() - lastLevelAdvanceAt > 12000) {
+                waitMsg.classList.remove('hidden');
+                return;
+              }
               const b = video.buffered;
               if (b && b.length > 0 && video.currentTime < b.start(0) - 0.5) {
                 seekToSafeEdge();
@@ -272,7 +290,7 @@
             } else {
               networkFailCount = 0;
               waitMsg.classList.remove('hidden');
-              scheduleReload(1000, true);
+              scheduleReload(1200, true);
             }
           } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
             mediaFailCount++;
@@ -281,11 +299,11 @@
             } else {
               mediaFailCount = 0;
               waitMsg.classList.remove('hidden');
-              scheduleReload(1000, true);
+              scheduleReload(1200, true);
             }
           } else {
             waitMsg.classList.remove('hidden');
-            scheduleReload(1200, true);
+            scheduleReload(1500, true);
           }
         });
       } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
@@ -296,7 +314,7 @@
 
     function startWatchdog() {
       if (watchdogTimer) clearInterval(watchdogTimer);
-      watchdogTimer = setInterval(() => {
+      watchdogTimer = setInterval(async () => {
         if (userPaused || document.visibilityState !== 'visible') return;
         const now = Date.now();
         if (video.paused && hls) {
@@ -308,10 +326,20 @@
           return;
         }
         const stuckMs = now - lastMoveAt;
-        if (stuckMs > 18000) {
-          stallRebuilds++;
-          lastMoveAt = now;
-          scheduleReload(Math.min(2000, 600 + stallRebuilds * 250), true);
+        if (stuckMs > 16000) {
+          try {
+            const probeUrl = `${src}${src.includes('?') ? '&' : '?'}v=${now}`;
+            const res = await fetch(probeUrl, { cache: 'no-store' });
+            if (res.ok) {
+              const txt = await res.text();
+              if (txt && txt.includes('.ts') && txt !== window.__lastPolledManifest) {
+                window.__lastPolledManifest = txt;
+                stallRebuilds++;
+                lastMoveAt = now;
+                scheduleReload(Math.min(2000, 600 + stallRebuilds * 250), true);
+              }
+            }
+          } catch {}
         } else if (stuckMs > 8000 && video.readyState < 3) {
           if (!seekToSafeEdge() && hls) {
             try { hls.startLoad(); } catch {}
