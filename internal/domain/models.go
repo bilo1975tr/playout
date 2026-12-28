@@ -292,9 +292,10 @@ type MediaEngineHealth struct {
 	PipelineMode  string            `json:"pipeline_mode,omitempty"`
 	MasterPID     int               `json:"master_pid,omitempty"`
 	FeederPID     int               `json:"feeder_pid,omitempty"`
-	OutputMode    string            `json:"output_mode"`
-	OutputTarget  string            `json:"output_target"`
-	ActiveOutputs []OutputTarget    `json:"active_outputs"`
+	OutputMode       string            `json:"output_mode"`
+	OutputTarget     string            `json:"output_target"`
+	OverlaysBurnedIn bool              `json:"overlays_burned_in"`
+	ActiveOutputs    []OutputTarget    `json:"active_outputs"`
 	VideoProfile  VideoProfile      `json:"video_profile"`
 	Capabilities  MediaCapabilities `json:"capabilities"`
 	Warnings      []string          `json:"warnings,omitempty"`

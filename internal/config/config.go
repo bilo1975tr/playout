@@ -143,7 +143,7 @@ func Default() *Config {
 			YtDlpBinary:  "yt-dlp",
 			OutputMode:   "hls",
 			OutputTarget: "data/hls/live.m3u8",
-			OverlayMode:  "html5",
+			OverlayMode:  "burnin",
 			Outputs: []domain.OutputTarget{
 				{
 					ID:      "out-hls",

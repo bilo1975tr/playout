@@ -96,7 +96,8 @@
     const video = document.getElementById('video');
     const waitMsg = document.getElementById('wait-msg');
     const overlayFrame = document.getElementById('overlay-frame');
-    let overlayOn = true;
+    let overlaysBurnedIn = false;
+    let overlayUserOverride = null;
     let safeOn = false;
     let hls = null;
     let audioCtx = null;
@@ -328,8 +329,12 @@
         ws.onmessage = (ev) => {
           try {
             const msg = JSON.parse(ev.data);
-            if (msg.payload && overlayFrame && overlayFrame.contentWindow) {
-              overlayFrame.contentWindow.postMessage({ type: 'bio_state', payload: msg.payload }, location.origin);
+            if (msg.payload) {
+              overlaysBurnedIn = !!msg.payload.media_health?.overlays_burned_in;
+              syncOverlayVisibility();
+              if (overlayFrame && overlayFrame.contentWindow) {
+                overlayFrame.contentWindow.postMessage({ type: 'bio_state', payload: msg.payload }, location.origin);
+              }
             }
           } catch {}
         };
@@ -363,10 +368,22 @@
       if (!video.muted) initAudioMeter();
       document.getElementById('btn-sound').textContent = video.muted ? 'Sesi Aç' : 'Sesi Kapat';
     }
+    function syncOverlayVisibility() {
+      const show = overlayUserOverride !== null ? overlayUserOverride : !overlaysBurnedIn;
+      overlayFrame.style.display = show ? 'block' : 'none';
+      const btn = document.getElementById('btn-overlay');
+      if (btn) {
+        if (overlayUserOverride === null && overlaysBurnedIn) {
+          btn.textContent = 'HTML5: Videoda';
+        } else {
+          btn.textContent = show ? 'HTML5 Katman: Açık' : 'HTML5 Katman: Kapalı';
+        }
+      }
+    }
     function toggleOverlay() {
-      overlayOn = !overlayOn;
-      overlayFrame.style.display = overlayOn ? 'block' : 'none';
-      document.getElementById('btn-overlay').textContent = overlayOn ? 'HTML5 Katman: Açık' : 'HTML5 Katman: Kapalı';
+      const currentlyShown = overlayFrame.style.display !== 'none';
+      overlayUserOverride = !currentlyShown;
+      syncOverlayVisibility();
     }
     function toggleSafeArea() {
       safeOn = !safeOn;

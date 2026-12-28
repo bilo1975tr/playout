@@ -76,6 +76,7 @@ type FFmpegEngine struct {
 	masterIn        *io.PipeWriter
 	masterSig       string
 	masterStartedAt time.Time
+	lastFeederPTS   float64
 	masterSeq       uint64
 	feederSeq       uint64
 	stallTimeoutSec int
@@ -191,7 +192,7 @@ func (e *FFmpegEngine) ensureNDILoopbackPortLocked(id string) (int, bool) {
 	return port, true
 }
 
-func (e *FFmpegEngine) reconcileNDISenders(outputs []domain.OutputTarget, profile domain.VideoProfile, caps domain.MediaCapabilities) {
+func (e *FFmpegEngine) reconcileNDISenders(outputs []domain.OutputTarget, profile domain.VideoProfile, caps domain.MediaCapabilities, forceRestart bool) {
 	if e.cfg.DryRunFFmpeg {
 		return
 	}
@@ -213,7 +214,7 @@ func (e *FFmpegEngine) reconcileNDISenders(outputs []domain.OutputTarget, profil
 	}
 	for id, s := range e.ndiSenders {
 		o, keep := desired[id]
-		if !keep {
+		if !keep || forceRestart {
 			toStop = append(toStop, s)
 			delete(e.ndiSenders, id)
 			continue
@@ -338,6 +339,7 @@ func (e *FFmpegEngine) Health() domain.MediaEngineHealth {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	h := e.health
+	h.OverlaysBurnedIn = e.shouldBurnInOverlaysLocked()
 	h.VideoProfile = e.profile
 	h.Capabilities = e.caps
 	h.Warnings = append([]string(nil), e.warnings...)
@@ -352,6 +354,22 @@ func (e *FFmpegEngine) Health() domain.MediaEngineHealth {
 	return h
 }
 
+func (e *FFmpegEngine) shouldBurnInOverlaysLocked() bool {
+	if !strings.EqualFold(e.cfg.OverlayMode, "html5") {
+		return true
+	}
+	for _, o := range e.outputs {
+		if !o.Enabled {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(o.Type)) {
+		case "ndi", "youtube", "facebook", "twitch", "rtmp", "srt", "udp":
+			return true
+		}
+	}
+	return false
+}
+
 // BuildArgs constructs deterministic FFmpeg arguments supporting multi-ingest, VideoProfile, logo overlay, and multi-output tee muxing.
 func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 	e.mu.Lock()
@@ -359,6 +377,7 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 	outputs := append([]domain.OutputTarget(nil), e.outputs...)
 	caps := e.caps
 	hlsDir := e.cfg.HLSDir
+	burnIn := e.shouldBurnInOverlaysLocked()
 	e.mu.Unlock()
 
 	width, height := parseResolution(profile.Resolution)
@@ -458,11 +477,9 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 		nextInputIdx = 2
 	}
 
-	html5Overlay := strings.EqualFold(e.cfg.OverlayMode, "html5")
-
 	// Optional logo PNG input
 	logoInputIdx := -1
-	if !html5Overlay && req.Overlay.EffectiveLogoShow && req.Overlay.Logo.Path != "" {
+	if burnIn && req.Overlay.EffectiveLogoShow && req.Overlay.Logo.Path != "" {
 		if _, err := os.Stat(req.Overlay.Logo.Path); err == nil {
 			logoInputIdx = nextInputIdx
 			nextInputIdx++
@@ -473,7 +490,7 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 	// Video scaling filter according to AspectMode ("fit", "fill", "stretch") + optional burn-in overlays
 	baseFilter := aspectScaleFilter(profile.AspectMode, width, height, fps, "", "base")
 
-	if html5Overlay {
+	if !burnIn {
 		args = append(args, "-filter_complex", baseFilter, "-map", "[base]")
 	} else {
 		overlayDir := resolveOverlayAssetDir(hlsDir)
@@ -547,10 +564,11 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 	gop := maxInt(1, fps*2)
 	bufSize := doubleBitrate(vBitrate)
 	encodeArgs := []string{
-		"-c:v", "libx264", "-preset", preset, "-threads", "0",
+		"-c:v", "libx264", "-preset", preset, "-tune", "zerolatency", "-threads", "0",
 		"-g", fmt.Sprintf("%d", gop), "-keyint_min", fmt.Sprintf("%d", gop), "-sc_threshold", "0",
 		"-b:v", vBitrate, "-maxrate", vBitrate, "-bufsize", bufSize,
 		"-c:a", "aac", "-ac", "2", "-b:a", aBitrate, "-ar", "48000",
+		"-max_muxing_queue_size", "1024",
 	}
 	args = append(args, encodeArgs...)
 
@@ -568,8 +586,14 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 		return args, nil
 	}
 
-	// Multi-output tee muxer (e.g. HLS + Facebook + YouTube + SRT + NDI simultaneously in one encode pass)
-	args = append(args, "-flags", "+global_header", "-f", "tee", strings.Join(teeBranches, "|"))
+	// Multi-output tee muxer with per-output FIFO threads so one slow/offline target never stalls the others.
+	args = append(args,
+		"-flags", "+global_header",
+		"-f", "tee",
+		"-use_fifo", "1",
+		"-fifo_options", "queue_size=512:drop_pkts_on_overflow=1:restart_with_keyframe=1:attempt_recovery=1:recovery_wait_time=1:recover_any_error=1",
+		strings.Join(teeBranches, "|"),
+	)
 	return args, nil
 }
 
@@ -806,6 +830,7 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 	outputs := append([]domain.OutputTarget(nil), e.outputs...)
 	caps := e.caps
 	hlsDir := e.cfg.HLSDir
+	burnIn := e.shouldBurnInOverlaysLocked()
 	e.mu.Unlock()
 
 	width, height := parseResolution(profile.Resolution)
@@ -821,9 +846,8 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 		"-f", "mpegts", "-i", "pipe:0",
 	}
 
-	html5Overlay := strings.EqualFold(e.cfg.OverlayMode, "html5")
 	logoInputIdx := -1
-	if !html5Overlay && req.Overlay.EffectiveLogoShow && req.Overlay.Logo.Path != "" {
+	if burnIn && req.Overlay.EffectiveLogoShow && req.Overlay.Logo.Path != "" {
 		if _, err := os.Stat(req.Overlay.Logo.Path); err == nil {
 			logoInputIdx = 1
 			args = append(args, "-i", req.Overlay.Logo.Path)
@@ -831,14 +855,15 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 	}
 
 	baseFilter := fmt.Sprintf("[0:v]fps=%d,format=yuv420p,setsar=1[base]", fps)
+	const stage2AudioFilter = ";[0:a]aresample=async=1000:min_hard_comp=0.100000:first_pts=0[aout]"
 	var filterComplex, finalVideoLabel string
-	if html5Overlay {
-		filterComplex = baseFilter + ";[0:a]aresample=async=1:first_pts=0[aout]"
+	if !burnIn {
+		filterComplex = baseFilter + stage2AudioFilter
 		finalVideoLabel = "base"
 	} else {
 		overlayDir := resolveOverlayAssetDir(hlsDir)
 		filterComplex, finalVideoLabel = buildBroadcastFilterComplex(baseFilter, width, height, logoInputIdx, req, overlayDir)
-		filterComplex += ";[0:a]aresample=async=1:first_pts=0[aout]"
+		filterComplex += stage2AudioFilter
 	}
 
 	args = append(args, "-filter_complex", filterComplex, "-map", "["+finalVideoLabel+"]", "-map", "[aout]")
@@ -891,10 +916,11 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 	gop := maxInt(1, fps*2)
 	bufSize := doubleBitrate(vBitrate)
 	args = append(args,
-		"-c:v", "libx264", "-preset", preset, "-threads", "0",
+		"-c:v", "libx264", "-preset", preset, "-tune", "zerolatency", "-threads", "0",
 		"-g", fmt.Sprintf("%d", gop), "-keyint_min", fmt.Sprintf("%d", gop), "-sc_threshold", "0",
 		"-b:v", vBitrate, "-maxrate", vBitrate, "-bufsize", bufSize,
 		"-c:a", "aac", "-ac", "2", "-b:a", aBitrate, "-ar", "48000",
+		"-max_muxing_queue_size", "1024",
 	)
 
 	if len(teeBranches) == 1 && enabled[0].Type == "hls" {
@@ -911,7 +937,13 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 		return args, nil
 	}
 
-	args = append(args, "-flags", "+global_header", "-f", "tee", strings.Join(teeBranches, "|"))
+	args = append(args,
+		"-flags", "+global_header",
+		"-f", "tee",
+		"-use_fifo", "1",
+		"-fifo_options", "queue_size=512:drop_pkts_on_overflow=1:restart_with_keyframe=1:attempt_recovery=1:recovery_wait_time=1:recover_any_error=1",
+		strings.Join(teeBranches, "|"),
+	)
 	return args, nil
 }
 
@@ -1023,6 +1055,15 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 		}
 	}
 
+	// Ensure NDI loopback receivers are bound and ready BEFORE Stage-2 master starts emitting packets
+	// so initial PAT/PMT/SPS/PPS/keyframe and first audio frames are never dropped.
+	e.mu.Lock()
+	curOutputs := append([]domain.OutputTarget(nil), e.outputs...)
+	curProfile := e.profile
+	curCaps := e.caps
+	e.mu.Unlock()
+	e.reconcileNDISenders(curOutputs, curProfile, curCaps, needNewMaster)
+
 	if needNewMaster {
 		masterArgs, err := e.BuildMasterArgs(req)
 		if err != nil {
@@ -1064,6 +1105,7 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 		e.masterIn = pw
 		e.masterSig = sig
 		e.masterStartedAt = time.Now().UTC()
+		e.lastFeederPTS = 0
 		e.health.PipelineMode = "two_stage"
 		e.health.MasterPID = mCmd.Process.Pid
 		e.health.PID = mCmd.Process.Pid
@@ -1076,15 +1118,13 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 	}
 
 	e.mu.Lock()
-	curOutputs := append([]domain.OutputTarget(nil), e.outputs...)
-	curProfile := e.profile
-	curCaps := e.caps
-	e.mu.Unlock()
-	e.reconcileNDISenders(curOutputs, curProfile, curCaps)
-
-	e.mu.Lock()
 	tsOffset := 0.0
-	if !e.masterStartedAt.IsZero() {
+	frameDur := 1.0 / float64(fallbackInt(e.profile.FPS, 25))
+	if !needNewMaster && e.lastFeederPTS > 0 {
+		// Continue strictly monotonically from the previous feeder's real emitted MPEG-TS PTS
+		// so transitions never overlap backward (audio speedup) or leave gaps (slowdown/stutter).
+		tsOffset = e.lastFeederPTS + frameDur
+	} else if !e.masterStartedAt.IsZero() && !needNewMaster {
 		tsOffset = time.Since(e.masterStartedAt).Seconds() + 0.08
 	}
 	masterWriter := e.masterIn
@@ -1213,7 +1253,7 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 
 	feederStderrCh := make(chan string, 1)
 	go e.readStderrCapture(fStderr, feederStderrCh)
-	go e.pumpFeederAndWatch(ctx, fCmd, fCancel, fStdout, feederStderrCh, masterWriter, fSeq, reqCopy, stallSec)
+	go e.pumpFeederAndWatch(ctx, fCmd, fCancel, fStdout, feederStderrCh, masterWriter, fSeq, reqCopy, stallSec, tsOffset)
 	return nil
 }
 
@@ -1294,10 +1334,12 @@ func (e *FFmpegEngine) pumpFeederAndWatch(
 	fSeq uint64,
 	req PlayRequest,
 	stallSec int,
+	expectedOffsetSec float64,
 ) {
 	lastDataAt := time.Now()
 	var dataMu sync.Mutex
 	pumpDone := make(chan struct{})
+	ptsParser := newTSPTSParser(expectedOffsetSec)
 
 	if stallSec > 0 && !req.UseTestSrc {
 		go func() {
@@ -1345,6 +1387,13 @@ func (e *FFmpegEngine) pumpFeederAndWatch(
 			dataMu.Lock()
 			lastDataAt = time.Now()
 			dataMu.Unlock()
+			if pts, ok := ptsParser.Feed(buf[:n]); ok {
+				e.mu.Lock()
+				if e.feederSeq == fSeq && e.masterIn == masterWriter && !e.stopping && pts > e.lastFeederPTS {
+					e.lastFeederPTS = pts
+				}
+				e.mu.Unlock()
+			}
 			if masterWriter != nil {
 				e.mu.Lock()
 				stillActive := e.feederSeq == fSeq && e.masterIn == masterWriter && !e.stopping
@@ -1451,7 +1500,9 @@ func (e *FFmpegEngine) computeOverlaySignatureLocked(req PlayRequest) string {
 			fmt.Fprintf(&b, "%s:%s:%s:%s:%s|", o.ID, o.Type, o.URL, o.BridgeURL, o.StreamKey)
 		}
 	}
-	if strings.EqualFold(e.cfg.OverlayMode, "html5") {
+	burnIn := e.shouldBurnInOverlaysLocked()
+	fmt.Fprintf(&b, "burn:%v|", burnIn)
+	if !burnIn {
 		sum := sha1.Sum([]byte(b.String()))
 		return hex.EncodeToString(sum[:8])
 	}
@@ -1488,6 +1539,7 @@ func (e *FFmpegEngine) Stop() error {
 	e.masterCmd = nil
 	e.masterIn = nil
 	e.masterSig = ""
+	e.lastFeederPTS = 0
 	e.health.Running = false
 	e.health.PID = 0
 	e.health.MasterPID = 0
@@ -1663,6 +1715,100 @@ func doubleBitrate(rate string) string {
 		return s
 	}
 	return fmt.Sprintf("%d%s", val*2, suffix)
+}
+
+// tsPTSParser extracts monotonic 33-bit PES PTS timestamps (90kHz) from chunked 188-byte MPEG-TS streams.
+type tsPTSParser struct {
+	carry  []byte
+	maxPTS float64
+	hasPTS bool
+}
+
+func newTSPTSParser(expectedOffsetSec float64) *tsPTSParser {
+	return &tsPTSParser{
+		maxPTS: math.Max(0, expectedOffsetSec),
+	}
+}
+
+func (p *tsPTSParser) Feed(chunk []byte) (float64, bool) {
+	if len(chunk) == 0 {
+		return p.maxPTS, p.hasPTS
+	}
+	var data []byte
+	if len(p.carry) > 0 {
+		data = make([]byte, len(p.carry)+len(chunk))
+		copy(data, p.carry)
+		copy(data[len(p.carry):], chunk)
+		p.carry = nil
+	} else {
+		data = chunk
+	}
+	const pktLen = 188
+	updated := false
+	i := 0
+	for i+pktLen <= len(data) {
+		if data[i] != 0x47 {
+			i++
+			continue
+		}
+		if i+2*pktLen <= len(data) && data[i+pktLen] != 0x47 {
+			i++
+			continue
+		}
+		pkt := data[i : i+pktLen]
+		i += pktLen
+		if pkt[1]&0x40 == 0 { // PUSI bit must be set for PES start
+			continue
+		}
+		afc := (pkt[3] >> 4) & 0x03
+		off := 4
+		if afc == 0 || afc == 2 {
+			continue
+		}
+		if afc == 3 {
+			afl := int(pkt[4])
+			off = 5 + afl
+		}
+		if off+14 > pktLen {
+			continue
+		}
+		if pkt[off] != 0x00 || pkt[off+1] != 0x00 || pkt[off+2] != 0x01 {
+			continue
+		}
+		sid := pkt[off+3]
+		if !((sid >= 0xC0 && sid <= 0xDF) || (sid >= 0xE0 && sid <= 0xEF)) {
+			continue
+		}
+		if pkt[off+7]&0x80 == 0 { // PTS flag not present
+			continue
+		}
+		b := pkt[off+9 : off+14]
+		if (b[0]&0x01) != 1 || (b[2]&0x01) != 1 || (b[4]&0x01) != 1 {
+			continue
+		}
+		rawPTS := (uint64(b[0]>>1)&0x07)<<30 |
+			uint64(b[1])<<22 |
+			(uint64(b[2]>>1)&0x7F)<<15 |
+			uint64(b[3])<<7 |
+			(uint64(b[4]>>1) & 0x7F)
+		sec := float64(rawPTS) / 90000.0
+		// Guard against corrupt/discontinuous PTS spikes.
+		if sec >= p.maxPTS-0.5 && sec <= p.maxPTS+15.0 && sec > p.maxPTS {
+			p.maxPTS = sec
+			p.hasPTS = true
+			updated = true
+		}
+	}
+	if i < len(data) {
+		rem := len(data) - i
+		if rem > pktLen-1 {
+			rem = pktLen - 1
+			i = len(data) - rem
+		}
+		p.carry = make([]byte, rem)
+		copy(p.carry, data[i:])
+	}
+	return p.maxPTS, updated
 }
 
 func deriveFFprobeBinary(ffmpegBin string) string {

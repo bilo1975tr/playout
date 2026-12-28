@@ -1604,12 +1604,11 @@ func (e *Engine) UpdateVideoProfile(p domain.VideoProfile) domain.PlayoutSnapsho
 func (e *Engine) UpdateOutputs(outputs []domain.OutputTarget) domain.PlayoutSnapshot {
 	e.media.SetOutputs(outputs)
 	e.mu.RLock()
-	active := e.state == domain.StatePlaying || e.state == domain.StateFailover
-	idx := e.currentIndex
+	active := e.state == domain.StatePlaying || e.state == domain.StateFailover || e.state == domain.StateEmergency
 	e.mu.RUnlock()
 
 	if active {
-		_ = e.startMediaForIndex(idx, false)
+		e.RefreshLiveOverlays()
 	} else {
 		e.notify()
 	}

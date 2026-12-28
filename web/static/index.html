@@ -1571,17 +1571,17 @@
 
       video.addEventListener('playing', () => {
         fallback.classList.add('hidden');
-        if (window.__htmlOverlayEnabled !== false) htmlOverlay.classList.remove('hidden');
+        syncHtmlOverlayVisibility();
       });
       video.addEventListener('canplay', () => {
         if (!video.paused) {
           fallback.classList.add('hidden');
-          if (window.__htmlOverlayEnabled !== false) htmlOverlay.classList.remove('hidden');
+          syncHtmlOverlayVisibility();
         }
       });
       video.addEventListener('error', () => {
         fallback.classList.remove('hidden');
-        if (window.__htmlOverlayEnabled !== false) htmlOverlay.classList.remove('hidden');
+        syncHtmlOverlayVisibility();
       });
 
       if (window.Hls && Hls.isSupported()) {
@@ -1703,11 +1703,29 @@
       document.getElementById('btn-mute').textContent = v.muted ? 'Sesi Aç' : 'Sesi Kapat';
     }
 
-    window.__htmlOverlayEnabled = true;
+    window.__overlaysBurnedIn = false;
+    window.__htmlOverlayUserOverride = null;
+    function syncHtmlOverlayVisibility() {
+      const htmlOverlay = document.getElementById('hls-html-overlay');
+      const btn = document.getElementById('btn-overlay-toggle');
+      const activeStream = latestState && ['PLAYING', 'FAILOVER', 'EMERGENCY'].includes(latestState.state);
+      const show = window.__htmlOverlayUserOverride !== null
+        ? window.__htmlOverlayUserOverride
+        : !(activeStream && window.__overlaysBurnedIn);
+      if (htmlOverlay) htmlOverlay.classList.toggle('hidden', !show);
+      if (btn) {
+        if (window.__htmlOverlayUserOverride === null && activeStream && window.__overlaysBurnedIn) {
+          btn.textContent = 'HTML5: Videoda';
+        } else {
+          btn.textContent = show ? 'HTML5: Açık' : 'HTML5: Kapalı';
+        }
+      }
+    }
     function toggleHtmlOverlay() {
-      window.__htmlOverlayEnabled = !window.__htmlOverlayEnabled;
-      document.getElementById('hls-html-overlay').classList.toggle('hidden', !window.__htmlOverlayEnabled);
-      document.getElementById('btn-overlay-toggle').textContent = window.__htmlOverlayEnabled ? 'HTML5: Açık' : 'HTML5: Kapalı';
+      const htmlOverlay = document.getElementById('hls-html-overlay');
+      const currentlyShown = htmlOverlay ? !htmlOverlay.classList.contains('hidden') : true;
+      window.__htmlOverlayUserOverride = !currentlyShown;
+      syncHtmlOverlayVisibility();
     }
 
     function toggleSafeGuides() {
@@ -1908,17 +1926,17 @@
       const fallback = document.getElementById('hls-fallback');
       const htmlOverlay = document.getElementById('hls-html-overlay');
       const activeStream = ['PLAYING', 'FAILOVER', 'EMERGENCY'].includes(s.state);
+      window.__overlaysBurnedIn = !!s.media_health?.overlays_burned_in;
       if (!activeStream) {
         fallback.classList.remove('hidden');
-        htmlOverlay.classList.remove('hidden');
       } else if (s.media_health?.running) {
         if (!video.paused && video.readyState >= 2) {
           fallback.classList.add('hidden');
-          htmlOverlay.classList.toggle('hidden', window.__htmlOverlayEnabled === false);
         } else if ((video.readyState === 0 && !video.seeking) || video.error) {
           nudgeHLS(false);
         }
       }
+      syncHtmlOverlayVisibility();
       if (htmlOverlay && htmlOverlay.contentWindow) {
         try { htmlOverlay.contentWindow.postMessage({ type: 'bio_state', payload: s }, location.origin); } catch {}
       }
