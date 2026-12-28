@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -225,6 +226,7 @@ func (p *hlsProxy) Register(upstreamURL string) string {
 	p.sessions[sid] = newHLSSession(strings.TrimSpace(upstreamURL))
 	p.mu.Unlock()
 
+	log.Printf("[HLS-PROXY] Oturum acildi: sid=%s upstream=%s", sid, redactLogURL(upstreamURL))
 	return fmt.Sprintf("%s/hls/%s/stream.m3u8", p.baseURL, sid)
 }
 
@@ -285,18 +287,24 @@ func (p *hlsProxy) handleRequest(w http.ResponseWriter, r *http.Request) {
 
 	parsed, err := url.Parse(targetURL)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		log.Printf("[HLS-PROXY] Gecersiz sema: sid=%s action=%s url=%s err=%v", sid, action, redactLogURL(targetURL), err)
 		http.Error(w, "unsupported scheme", http.StatusBadRequest)
 		return
 	}
 
+	reqStart := time.Now()
 	resp, err := p.fetchWithRetry(r.Context(), targetURL, isSegment, r.Header.Get("Range"))
 	if err != nil {
+		log.Printf("[HLS-PROXY] 502 FETCH HATASI: sid=%s action=%s url=%s elapsed=%v err=%v",
+			sid, action, redactLogURL(targetURL), time.Since(reqStart).Round(time.Millisecond), redactLogText(err.Error()))
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
+		log.Printf("[HLS-PROXY] 502 UPSTREAM HTTP %d: sid=%s action=%s url=%s elapsed=%v",
+			resp.StatusCode, sid, action, redactLogURL(targetURL), time.Since(reqStart).Round(time.Millisecond))
 		http.Error(w, fmt.Sprintf("upstream HTTP %d", resp.StatusCode), http.StatusBadGateway)
 		return
 	}
@@ -327,15 +335,29 @@ func (p *hlsProxy) handleRequest(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusPartialContent
 		}
 		w.WriteHeader(status)
-		_, _ = io.Copy(w, resp.Body)
+		copied, copyErr := io.Copy(w, resp.Body)
+		dur := time.Since(reqStart)
+		if copyErr != nil {
+			log.Printf("[HLS-PROXY] Segment aktarma hatasi: sid=%s action=%s bytes=%d elapsed=%v err=%v",
+				sid, action, copied, dur.Round(time.Millisecond), copyErr)
+		} else if dur > 2*time.Second {
+			log.Printf("[HLS-PROXY] YAVAS segment: sid=%s action=%s status=%d bytes=%d elapsed=%v url=%s",
+				sid, action, status, copied, dur.Round(time.Millisecond), redactLogURL(targetURL))
+		}
 		return
 	}
 
 	// Read body (up to 4MB for playlists or peek)
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 	if err != nil {
+		log.Printf("[HLS-PROXY] 502 GOVDE OKUMA HATASI: sid=%s action=%s url=%s elapsed=%v err=%v",
+			sid, action, redactLogURL(targetURL), time.Since(reqStart).Round(time.Millisecond), err)
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
+	}
+	if dur := time.Since(reqStart); dur > 2*time.Second {
+		log.Printf("[HLS-PROXY] YAVAS playlist: sid=%s action=%s status=%d bytes=%d elapsed=%v url=%s",
+			sid, action, resp.StatusCode, len(body), dur.Round(time.Millisecond), redactLogURL(targetURL))
 	}
 
 	// Strip UTF-8 BOM if present so FFmpeg's HLS demuxer always sees #EXTM3U at byte 0
@@ -347,6 +369,8 @@ func (p *hlsProxy) handleRequest(w http.ResponseWriter, r *http.Request) {
 			if len(snippet) > 120 {
 				snippet = snippet[:120]
 			}
+			log.Printf("[HLS-PROXY] 502 GECERSIZ PLAYLIST (#EXTM3U yok): sid=%s action=%s status=%d ct=%q url=%s snippet=%q",
+				sid, action, resp.StatusCode, ct, redactLogURL(targetURL), redactLogText(snippet))
 			http.Error(w, "upstream did not return valid #EXTM3U playlist: "+snippet, http.StatusBadGateway)
 			return
 		}
@@ -400,15 +424,31 @@ func (p *hlsProxy) fetchWithRetry(ctx context.Context, targetURL string, isSegme
 		if rangeHeader != "" {
 			req.Header.Set("Range", rangeHeader)
 		}
+		attemptStart := time.Now()
 		resp, err := p.client.Do(req)
+		elapsed := time.Since(attemptStart).Round(time.Millisecond)
 		if err != nil {
 			lastErr = err
+			if i+1 < attempts {
+				log.Printf("[HLS-PROXY] Yeniden deneme %d/%d (hata): elapsed=%v backoff=%v url=%s err=%v",
+					i+1, attempts, elapsed, backoffs[i+1], redactLogURL(targetURL), redactLogText(err.Error()))
+			} else {
+				log.Printf("[HLS-PROXY] Son deneme basarisiz %d/%d: elapsed=%v url=%s err=%v",
+					i+1, attempts, elapsed, redactLogURL(targetURL), redactLogText(err.Error()))
+			}
 			continue
 		}
 		if (resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests) && i+1 < attempts {
+			status := resp.StatusCode
 			_ = resp.Body.Close()
-			lastErr = fmt.Errorf("upstream status %d", resp.StatusCode)
+			lastErr = fmt.Errorf("upstream status %d", status)
+			log.Printf("[HLS-PROXY] Yeniden deneme %d/%d (HTTP %d): elapsed=%v backoff=%v url=%s",
+				i+1, attempts, status, elapsed, backoffs[i+1], redactLogURL(targetURL))
 			continue
+		}
+		if i > 0 {
+			log.Printf("[HLS-PROXY] Yeniden deneme basarili (%d/%d): HTTP %d elapsed=%v url=%s",
+				i+1, attempts, resp.StatusCode, elapsed, redactLogURL(targetURL))
 		}
 		return resp, nil
 	}

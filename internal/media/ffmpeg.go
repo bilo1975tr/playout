@@ -11,6 +11,7 @@ import (
 	"image/png"
 	"io"
 	"io/fs"
+	"log"
 	"math"
 	"os"
 	"os/exec"
@@ -160,6 +161,8 @@ func (e *FFmpegEngine) RefreshCapabilities() domain.MediaCapabilities {
 	e.caps = caps
 	e.health.Capabilities = caps
 	e.mu.Unlock()
+	log.Printf("[CAPS] Yenilendi: ffmpeg=%v yt-dlp=%v tee=%v nativeNDI=%v ndiRuntime=%v path=%q",
+		caps.FFmpegAvailable, caps.HasYtDlp, caps.HasTeeMuxer, caps.HasNDI, caps.HasNDIRuntime, caps.NDIRuntimePath)
 	return caps
 }
 
@@ -208,14 +211,22 @@ func (e *FFmpegEngine) reconcileNDISenders(outputs []domain.OutputTarget, profil
 	}
 
 	var toStop []*ndiSender
+	var stopReasons []string
 	e.mu.Lock()
 	if e.ndiSenders == nil {
 		e.ndiSenders = make(map[string]*ndiSender)
 	}
 	for id, s := range e.ndiSenders {
 		o, keep := desired[id]
-		if !keep || forceRestart {
+		if !keep {
 			toStop = append(toStop, s)
+			stopReasons = append(stopReasons, fmt.Sprintf("%s:disabled", s.name))
+			delete(e.ndiSenders, id)
+			continue
+		}
+		if forceRestart {
+			toStop = append(toStop, s)
+			stopReasons = append(stopReasons, fmt.Sprintf("%s:forceRestart", s.name))
 			delete(e.ndiSenders, id)
 			continue
 		}
@@ -223,13 +234,15 @@ func (e *FFmpegEngine) reconcileNDISenders(outputs []domain.OutputTarget, profil
 		name := fallbackStr(strings.TrimSpace(o.URL), fallbackStr(strings.TrimSpace(o.Name), "BIO_PLAYOUT_1"))
 		if !s.matches(name, port, width, height, fps) {
 			toStop = append(toStop, s)
+			stopReasons = append(stopReasons, fmt.Sprintf("%s:format_veya_durum_degisti", s.name))
 			delete(e.ndiSenders, id)
 		}
 	}
 	ffBin := e.cfg.FFmpegBinary
 	e.mu.Unlock()
 
-	for _, s := range toStop {
+	for i, s := range toStop {
+		log.Printf("[NDI] Gonderici yeniden duzenleniyor (durduruluyor): %s", stopReasons[i])
 		s.Stop()
 	}
 
@@ -238,12 +251,18 @@ func (e *FFmpegEngine) reconcileNDISenders(outputs []domain.OutputTarget, profil
 		_, already := e.ndiSenders[id]
 		port, okPort := e.ensureNDILoopbackPortLocked(id)
 		e.mu.Unlock()
-		if already || !okPort {
+		if already {
+			continue
+		}
+		if !okPort {
+			log.Printf("[NDI] HATA: loopback UDP portu ayrilamadi (id=%s)", id)
 			continue
 		}
 		name := fallbackStr(strings.TrimSpace(o.URL), fallbackStr(strings.TrimSpace(o.Name), "BIO_PLAYOUT_1"))
+		log.Printf("[NDI] Gonderici baslatiliyor: id=%s name=%s udp=127.0.0.1:%d %dx%d@%dfps", id, name, port, width, height, fps)
 		sender, err := startNDISender(id, name, port, width, height, fps, ffBin)
 		if err != nil {
+			log.Printf("[NDI] HATA: gonderici baslatilamadi (%s): %v", name, err)
 			e.mu.Lock()
 			e.warnings = append(e.warnings, fmt.Sprintf("NDI başlatılamadı (%s): %v", name, err))
 			e.mu.Unlock()
@@ -544,6 +563,9 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 		}
 	}
 
+	for _, w := range warnings {
+		log.Printf("[OUT] UYARI (BuildArgs): %s", redactLogText(w))
+	}
 	e.mu.Lock()
 	e.warnings = warnings
 	e.mu.Unlock()
@@ -904,6 +926,9 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 		}
 	}
 
+	for _, w := range warnings {
+		log.Printf("[OUT] UYARI (BuildMasterArgs): %s", redactLogText(w))
+	}
 	e.mu.Lock()
 	e.warnings = warnings
 	e.mu.Unlock()
@@ -954,16 +979,19 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 		if !e.cfg.DryRunFFmpeg && e.resolver.Classify(req.Item.Source) == KindYouTube {
 			if cachedPath, ok := e.ensureYTCache().Lookup(req.Item.Source); ok {
 				// Already pre-cached in Full HD (1080p MKV): instant seamless local transition!
+				log.Printf("[MEDIA] YouTube onbellek kullaniliyor: %s -> %s", redactLogURL(req.Item.Source), cachedPath)
 				req.Item.Source = cachedPath
 			} else {
 				ytBin, err := exec.LookPath(fallbackStr(e.cfg.YtDlpBinary, "yt-dlp"))
 				if err != nil {
+					log.Printf("[MEDIA] HATA: yt-dlp bulunamadi (%s)", redactLogURL(req.Item.Source))
 					e.mu.Lock()
 					e.health.LastError = fmt.Sprintf("YouTube/sosyal medya akışı için 'yt-dlp' aracı kurulu değil (%s)", req.Item.Source)
 					e.mu.Unlock()
 					return fmt.Errorf("YouTube/sosyal medya akışı için 'yt-dlp' aracı kurulu değil (%s)", req.Item.Source)
 				}
 				// Start background 1080p download for future replays/loops while immediately streaming HD HLS/combined pipe.
+				log.Printf("[MEDIA] YouTube canli pipe (yt-dlp) + arka plan indirme: %s", redactLogURL(req.Item.Source))
 				e.ensureYTCache().Prewarm(ytBin, req.Item.Source)
 				ytExecBin = ytBin
 				ytSourceURL = strings.TrimSpace(req.Item.Source)
@@ -972,6 +1000,7 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 		} else {
 			resolved, err := e.resolver.Resolve(ctx, req.Item.Source, e.caps.HasNDI)
 			if err != nil {
+				log.Printf("[MEDIA] HATA: kaynak cozumlenemedi (%s): %v", redactLogURL(req.Item.Source), redactLogText(err.Error()))
 				e.mu.Lock()
 				e.health.LastError = err.Error()
 				e.mu.Unlock()
@@ -982,7 +1011,11 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 				lowerSrc := strings.ToLower(req.Item.Source)
 				if strings.HasPrefix(lowerSrc, "http://") || strings.HasPrefix(lowerSrc, "https://") {
 					if px := e.ensureHLSProxy(); px != nil {
+						orig := req.Item.Source
 						req.Item.Source = px.Register(req.Item.Source)
+						log.Printf("[MEDIA] HLS proxy atandi: %s -> %s", redactLogURL(orig), req.Item.Source)
+					} else {
+						log.Printf("[MEDIA] UYARI: HLS proxy baslatilamadi, dogrudan baglanilacak: %s", redactLogURL(req.Item.Source))
 					}
 				}
 			}
@@ -1013,7 +1046,22 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 	e.stopping = false
 	e.runSeq++
 	sig := e.computeOverlaySignatureLocked(req)
-	needNewMaster := req.ForceRestartMaster || e.masterCmd == nil || e.masterIn == nil || e.masterSig != sig
+	prevSig := e.masterSig
+	masterReason := "reuse_master"
+	needNewMaster := false
+	switch {
+	case req.ForceRestartMaster:
+		needNewMaster = true
+		masterReason = "force_restart"
+	case e.masterCmd == nil || e.masterIn == nil:
+		needNewMaster = true
+		masterReason = "first_start"
+	case e.masterSig != sig:
+		needNewMaster = true
+		masterReason = "overlay_sig_changed"
+	}
+	burnInNow := e.shouldBurnInOverlaysLocked()
+	lastPTSNow := e.lastFeederPTS
 
 	// Stop previous Stage-1 feeder cleanly before launching the new feeder
 	oldFeederCancel := e.cancel
@@ -1035,12 +1083,26 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 		e.masterIn = nil
 		e.masterSig = ""
 	}
+	curOutputs := append([]domain.OutputTarget(nil), e.outputs...)
+	curProfile := e.profile
+	curCaps := e.caps
 	e.mu.Unlock()
+
+	srcForLog := req.Item.Source
+	if ytSourceURL != "" {
+		srcForLog = ytSourceURL + " (pipe:0)"
+	}
+	log.Printf("[MEDIA] Start: item=%q title=%q kind=%s src=%q offset=%.2fs loop=%v testSrc=%v master=%v(%s sig=%s->%s) burnIn=%v lastPTS=%.3f profile=%s@%dfps(%s/%s/%s) outputs=[%s]",
+		req.Item.ID, req.Item.Title, e.resolver.Classify(srcForLog), redactLogURL(srcForLog),
+		req.StartOffsetSec, req.Loop, req.UseTestSrc, needNewMaster, masterReason, prevSig, sig,
+		burnInNow, lastPTSNow, curProfile.Resolution, curProfile.FPS, curProfile.VideoBitrate,
+		curProfile.AudioBitrate, curProfile.Preset, formatOutputsSummary(curOutputs))
 
 	if oldFeederCancel != nil {
 		oldFeederCancel()
 	}
 	if oldFeederCmd != nil && oldFeederCmd.Process != nil {
+		log.Printf("[STAGE1] Onceki feeder sonlandiriliyor: pid=%d", oldFeederCmd.Process.Pid)
 		_ = oldFeederCmd.Process.Kill()
 	}
 	if needNewMaster {
@@ -1051,17 +1113,13 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 			oldMasterCancel()
 		}
 		if oldMasterCmd != nil && oldMasterCmd.Process != nil {
+			log.Printf("[STAGE2] Onceki master sonlandiriliyor: pid=%d reason=%s", oldMasterCmd.Process.Pid, masterReason)
 			_ = oldMasterCmd.Process.Kill()
 		}
 	}
 
 	// Ensure NDI loopback receivers are bound and ready BEFORE Stage-2 master starts emitting packets
 	// so initial PAT/PMT/SPS/PPS/keyframe and first audio frames are never dropped.
-	e.mu.Lock()
-	curOutputs := append([]domain.OutputTarget(nil), e.outputs...)
-	curProfile := e.profile
-	curCaps := e.caps
-	e.mu.Unlock()
 	e.reconcileNDISenders(curOutputs, curProfile, curCaps, needNewMaster)
 
 	if needNewMaster {
@@ -1113,8 +1171,10 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 		e.health.LastCommand = formatCombinedCommands(e.lastFeederCmd, e.lastMasterCmd)
 		e.mu.Unlock()
 
-		go e.readStderr(mStderr)
-		go e.superviseMaster(ctx, mCmd, mSeq, req)
+		log.Printf("[STAGE2] Baslatildi: pid=%d mSeq=%d sig=%s cmd=%s",
+			mCmd.Process.Pid, mSeq, sig, redactLogText(e.lastMasterCmd))
+		go e.readStderr(mStderr, fmt.Sprintf("FFMPEG-M#%d", mSeq))
+		go e.superviseMaster(ctx, mCmd, mSeq, time.Now(), req)
 	}
 
 	e.mu.Lock()
@@ -1176,12 +1236,14 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 			e.mu.Unlock()
 			return fmt.Errorf("start yt-dlp: %w", err)
 		}
+		log.Printf("[YT-DLP] Baslatildi: pid=%d src=%s", ytCmd.Process.Pid, redactLogURL(ytSourceURL))
 		go func() {
 			sc := bufio.NewScanner(ytStderr)
 			var tail []string
 			for sc.Scan() {
-				ln := strings.TrimSpace(sc.Text())
+				ln := redactLogText(strings.TrimSpace(sc.Text()))
 				if ln != "" {
+					log.Printf("[YT-DLP] %s", ln)
 					tail = append(tail, ln)
 					if len(tail) > 5 {
 						tail = tail[len(tail)-5:]
@@ -1189,9 +1251,14 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 				}
 			}
 			waitErr := ytCmd.Wait()
-			if waitErr != nil && len(tail) > 0 {
-				_ = pw.CloseWithError(fmt.Errorf("yt-dlp: %s", strings.Join(tail, " | ")))
-				return
+			if waitErr != nil {
+				log.Printf("[YT-DLP] HATA cikis: pid=%d err=%v tail=%s", ytCmd.Process.Pid, waitErr, strings.Join(tail, " | "))
+				if len(tail) > 0 {
+					_ = pw.CloseWithError(fmt.Errorf("yt-dlp: %s", strings.Join(tail, " | ")))
+					return
+				}
+			} else {
+				log.Printf("[YT-DLP] Normal cikis: pid=%d", ytCmd.Process.Pid)
 			}
 			_ = pw.Close()
 		}()
@@ -1249,10 +1316,14 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 	e.health.LastCommand = formatCombinedCommands(e.lastFeederCmd, e.lastMasterCmd)
 	e.health.LastError = ""
 	e.health.LastStartedAt = time.Now().UTC()
+	curMSeq := e.masterSeq
 	e.mu.Unlock()
 
+	log.Printf("[STAGE1] Baslatildi: pid=%d fSeq=%d mSeq=%d tsOffset=%.3fs stallSec=%d cmd=%s",
+		fCmd.Process.Pid, fSeq, curMSeq, tsOffset, stallSec, redactLogText(feederDesc))
+
 	feederStderrCh := make(chan string, 1)
-	go e.readStderrCapture(fStderr, feederStderrCh)
+	go e.readStderrCapture(fStderr, fmt.Sprintf("FFMPEG-F#%d", fSeq), feederStderrCh)
 	go e.pumpFeederAndWatch(ctx, fCmd, fCancel, fStdout, feederStderrCh, masterWriter, fSeq, reqCopy, stallSec, tsOffset)
 	return nil
 }
@@ -1295,29 +1366,32 @@ func (e *FFmpegEngine) Prewarm(sourceURL string) {
 	e.ensureYTCache().Prewarm(ytBin, sourceURL)
 }
 
-func (e *FFmpegEngine) readStderr(r io.ReadCloser) {
-	e.readStderrCapture(r, nil)
+func (e *FFmpegEngine) readStderr(r io.ReadCloser, tag string) {
+	e.readStderrCapture(r, tag, nil)
 }
 
-func (e *FFmpegEngine) readStderrCapture(r io.ReadCloser, lastErrCh chan<- string) {
+func (e *FFmpegEngine) readStderrCapture(r io.ReadCloser, tag string, lastErrCh chan<- string) {
 	scanner := bufio.NewScanner(r)
+	dedup := newDedupLogger(tag)
 	tail := make([]string, 0, 5)
 	for scanner.Scan() {
 		raw := scanner.Text()
 		line := strings.TrimSpace(raw)
 		if line != "" {
-			tail = append(tail, line)
+			dedup.Log(line)
+			tail = append(tail, redactLogText(line))
 			if len(tail) > 5 {
 				tail = tail[len(tail)-5:]
 			}
 		}
 		e.mu.Lock()
-		e.stderrLines = append(e.stderrLines, raw)
+		e.stderrLines = append(e.stderrLines, redactLogText(raw))
 		if len(e.stderrLines) > 40 {
 			e.stderrLines = e.stderrLines[len(e.stderrLines)-40:]
 		}
 		e.mu.Unlock()
 	}
+	dedup.Flush()
 	if lastErrCh != nil {
 		lastErrCh <- strings.Join(tail, " | ")
 		close(lastErrCh)
@@ -1336,10 +1410,63 @@ func (e *FFmpegEngine) pumpFeederAndWatch(
 	stallSec int,
 	expectedOffsetSec float64,
 ) {
-	lastDataAt := time.Now()
+	startedAt := time.Now()
+	lastDataAt := startedAt
 	var dataMu sync.Mutex
+	var bytesSent int64
+	var lastPTS float64 = expectedOffsetSec
+	var hasPTS bool
+	var maxReadGapMs int64
+	var maxWriteMs int64
+	var lastGapWarn time.Time
+	var lastWriteWarn time.Time
+	firstDataLogged := false
+	firstPTSLogged := false
+	var stalledOut bool
+
 	pumpDone := make(chan struct{})
 	ptsParser := newTSPTSParser(expectedOffsetSec)
+
+	// 5-second A/V & throughput sync heartbeat so stalls, slowdowns, speedups and PTS drift are visible.
+	go func() {
+		hb := time.NewTicker(5 * time.Second)
+		defer hb.Stop()
+		for {
+			select {
+			case <-pumpDone:
+				return
+			case <-parentCtx.Done():
+				return
+			case <-hb.C:
+				e.mu.Lock()
+				active := e.feederSeq == fSeq && !e.stopping
+				e.mu.Unlock()
+				if !active {
+					return
+				}
+				elapsed := time.Since(startedAt).Seconds()
+				dataMu.Lock()
+				b := bytesSent
+				pts := lastPTS
+				ptsOk := hasPTS
+				idleMs := time.Since(lastDataAt).Milliseconds()
+				rgMs := maxReadGapMs
+				wmMs := maxWriteMs
+				dataMu.Unlock()
+				avgKbps := 0.0
+				if elapsed > 0.1 {
+					avgKbps = float64(b*8) / 1000.0 / elapsed
+				}
+				deltaStr := "n/a"
+				if ptsOk {
+					deltaMs := (pts - expectedOffsetSec - elapsed) * 1000.0
+					deltaStr = fmt.Sprintf("%+.0fms", deltaMs)
+				}
+				log.Printf("[SYNC] fSeq=%d item=%q elapsed=%.1fs bytes=%.2fMB avg=%.0fkbps lastPTS=%.3f expOff=%.3f ptsWallDelta=%s idleMs=%d maxReadGapMs=%d maxWriteMs=%d",
+					fSeq, req.Item.Title, elapsed, float64(b)/(1024*1024), avgKbps, pts, expectedOffsetSec, deltaStr, idleMs, rgMs, wmMs)
+			}
+		}
+	}()
 
 	if stallSec > 0 && !req.UseTestSrc {
 		go func() {
@@ -1360,8 +1487,15 @@ func (e *FFmpegEngine) pumpFeederAndWatch(
 					}
 					dataMu.Lock()
 					idle := time.Since(lastDataAt)
+					b := bytesSent
+					pts := lastPTS
 					dataMu.Unlock()
 					if idle >= time.Duration(stallSec)*time.Second {
+						dataMu.Lock()
+						stalledOut = true
+						dataMu.Unlock()
+						log.Printf("[STALL] WATCHDOG KILL: fSeq=%d pid=%d item=%q idle=%v stallSec=%d bytes=%d lastPTS=%.3f",
+							fSeq, fCmd.Process.Pid, req.Item.Title, idle.Round(time.Millisecond), stallSec, b, pts)
 						e.mu.Lock()
 						e.health.LastError = fmt.Sprintf("Yayın akışı %d sn dondu / yanıt vermedi", stallSec)
 						failCb := e.onFailover
@@ -1380,14 +1514,50 @@ func (e *FFmpegEngine) pumpFeederAndWatch(
 		}()
 	}
 
+	var pumpReadErr error
+	var pumpWriteErr error
 	buf := make([]byte, 32*1024)
 	for {
+		readStart := time.Now()
 		n, readErr := fStdout.Read(buf)
+		readGap := time.Since(readStart)
 		if n > 0 {
+			now := time.Now()
+			if !firstDataLogged {
+				firstDataLogged = true
+				log.Printf("[STAGE1] Ilk veri alindi (TTFB): fSeq=%d pid=%d ttfb=%v bytes=%d",
+					fSeq, fCmd.Process.Pid, now.Sub(startedAt).Round(time.Millisecond), n)
+			}
+			gapMs := readGap.Milliseconds()
 			dataMu.Lock()
-			lastDataAt = time.Now()
+			lastDataAt = now
+			bytesSent += int64(n)
+			if gapMs > maxReadGapMs {
+				maxReadGapMs = gapMs
+			}
+			shouldWarnGap := gapMs > 1500 && now.Sub(lastGapWarn) > 2*time.Second
+			if shouldWarnGap {
+				lastGapWarn = now
+			}
 			dataMu.Unlock()
-			if pts, ok := ptsParser.Feed(buf[:n]); ok {
+			if shouldWarnGap {
+				log.Printf("[STALL] Stage-1 okuma gecikmesi: fSeq=%d item=%q gap=%dms", fSeq, req.Item.Title, gapMs)
+			}
+
+			pts, updated, notes := ptsParser.FeedWithInfo(buf[:n])
+			for _, note := range notes {
+				log.Printf("[PTS] fSeq=%d %s", fSeq, note)
+			}
+			if updated {
+				if !firstPTSLogged {
+					firstPTSLogged = true
+					log.Printf("[PTS] fSeq=%d ilk PTS=%.3f expectedOffset=%.3f fark=%.0fms",
+						fSeq, pts, expectedOffsetSec, (pts-expectedOffsetSec)*1000.0)
+				}
+				dataMu.Lock()
+				lastPTS = pts
+				hasPTS = true
+				dataMu.Unlock()
 				e.mu.Lock()
 				if e.feederSeq == fSeq && e.masterIn == masterWriter && !e.stopping && pts > e.lastFeederPTS {
 					e.lastFeederPTS = pts
@@ -1399,7 +1569,26 @@ func (e *FFmpegEngine) pumpFeederAndWatch(
 				stillActive := e.feederSeq == fSeq && e.masterIn == masterWriter && !e.stopping
 				e.mu.Unlock()
 				if stillActive {
-					if _, wErr := masterWriter.Write(buf[:n]); wErr != nil {
+					wStart := time.Now()
+					_, wErr := masterWriter.Write(buf[:n])
+					wDur := time.Since(wStart)
+					wMs := wDur.Milliseconds()
+					dataMu.Lock()
+					if wMs > maxWriteMs {
+						maxWriteMs = wMs
+					}
+					shouldWarnWrite := wMs > 500 && time.Since(lastWriteWarn) > 2*time.Second
+					if shouldWarnWrite {
+						lastWriteWarn = time.Now()
+					}
+					dataMu.Unlock()
+					if shouldWarnWrite {
+						log.Printf("[STALL] Stage-2 pipe backpressure (master yavas tuketiyor): fSeq=%d item=%q writeMs=%d bytes=%d",
+							fSeq, req.Item.Title, wMs, n)
+					}
+					if wErr != nil {
+						pumpWriteErr = wErr
+						log.Printf("[STAGE1] Stage-2 pipe yazma hatasi: fSeq=%d pid=%d err=%v", fSeq, fCmd.Process.Pid, wErr)
 						fCancel()
 						if fCmd.Process != nil {
 							_ = fCmd.Process.Kill()
@@ -1410,6 +1599,7 @@ func (e *FFmpegEngine) pumpFeederAndWatch(
 			}
 		}
 		if readErr != nil {
+			pumpReadErr = readErr
 			break
 		}
 	}
@@ -1425,8 +1615,39 @@ func (e *FFmpegEngine) pumpFeederAndWatch(
 		}
 	}
 
+	elapsed := time.Since(startedAt)
+	dataMu.Lock()
+	totalBytes := bytesSent
+	finalPTS := lastPTS
+	wasStalled := stalledOut
+	rgMs := maxReadGapMs
+	wmMs := maxWriteMs
+	dataMu.Unlock()
+
 	e.mu.Lock()
-	if e.feederSeq != fSeq || e.stopping || parentCtx.Err() != nil {
+	replaced := e.feederSeq != fSeq
+	stopping := e.stopping
+	ctxDone := parentCtx.Err() != nil
+	reason := "eof"
+	switch {
+	case wasStalled:
+		reason = "stall_timeout"
+	case stopping:
+		reason = "stopped"
+	case replaced:
+		reason = "replaced"
+	case ctxDone:
+		reason = "ctx_done"
+	case pumpWriteErr != nil:
+		reason = "pipe_write_err"
+	case waitErr != nil:
+		reason = "error"
+	}
+	log.Printf("[STAGE1] Cikis: pid=%d fSeq=%d item=%q reason=%s elapsed=%v bytes=%.2fMB lastPTS=%.3f maxReadGapMs=%d maxWriteMs=%d readErr=%v writeErr=%v waitErr=%v stderr=%s",
+		fCmd.Process.Pid, fSeq, req.Item.Title, reason, elapsed.Round(time.Millisecond),
+		float64(totalBytes)/(1024*1024), finalPTS, rgMs, wmMs, pumpReadErr, pumpWriteErr, waitErr, truncateForLog(stderrTail, 300))
+
+	if replaced || stopping || ctxDone {
 		e.mu.Unlock()
 		return
 	}
@@ -1453,11 +1674,29 @@ func (e *FFmpegEngine) pumpFeederAndWatch(
 	}
 }
 
-func (e *FFmpegEngine) superviseMaster(parentCtx context.Context, mCmd *exec.Cmd, mSeq uint64, req PlayRequest) {
+func (e *FFmpegEngine) superviseMaster(parentCtx context.Context, mCmd *exec.Cmd, mSeq uint64, startedAt time.Time, req PlayRequest) {
 	err := mCmd.Wait()
+	uptime := time.Since(startedAt).Round(time.Millisecond)
 
 	e.mu.Lock()
-	if e.masterSeq != mSeq || e.stopping || parentCtx.Err() != nil {
+	replaced := e.masterSeq != mSeq
+	stopping := e.stopping
+	ctxDone := parentCtx.Err() != nil
+	reason := "unexpected_exit"
+	switch {
+	case stopping:
+		reason = "stopped"
+	case replaced:
+		reason = "replaced"
+	case ctxDone:
+		reason = "ctx_done"
+	case err == nil:
+		reason = "eof"
+	}
+	log.Printf("[STAGE2] Cikis: pid=%d mSeq=%d item=%q uptime=%v reason=%s err=%v",
+		mCmd.Process.Pid, mSeq, req.Item.Title, uptime, reason, err)
+
+	if replaced || stopping || ctxDone {
 		if e.masterSeq == mSeq {
 			e.health.Running = false
 			e.health.MasterPID = 0
@@ -1532,6 +1771,15 @@ func (e *FFmpegEngine) Stop() error {
 	mCancel := e.masterCancel
 	mCmd := e.masterCmd
 	mIn := e.masterIn
+
+	fPID, mPID := 0, 0
+	if fCmd != nil && fCmd.Process != nil {
+		fPID = fCmd.Process.Pid
+	}
+	if mCmd != nil && mCmd.Process != nil {
+		mPID = mCmd.Process.Pid
+	}
+	log.Printf("[MEDIA] Durduruluyor: feederPID=%d masterPID=%d lastPTS=%.3f", fPID, mPID, e.lastFeederPTS)
 
 	e.cancel = nil
 	e.cmd = nil
@@ -1719,9 +1967,12 @@ func doubleBitrate(rate string) string {
 
 // tsPTSParser extracts monotonic 33-bit PES PTS timestamps (90kHz) from chunked 188-byte MPEG-TS streams.
 type tsPTSParser struct {
-	carry  []byte
-	maxPTS float64
-	hasPTS bool
+	carry          []byte
+	maxPTS         float64
+	hasPTS         bool
+	backwardCount  int
+	spikeCount     int
+	forwardJumpCnt int
 }
 
 func newTSPTSParser(expectedOffsetSec float64) *tsPTSParser {
@@ -1731,8 +1982,13 @@ func newTSPTSParser(expectedOffsetSec float64) *tsPTSParser {
 }
 
 func (p *tsPTSParser) Feed(chunk []byte) (float64, bool) {
+	pts, updated, _ := p.FeedWithInfo(chunk)
+	return pts, updated
+}
+
+func (p *tsPTSParser) FeedWithInfo(chunk []byte) (float64, bool, []string) {
 	if len(chunk) == 0 {
-		return p.maxPTS, p.hasPTS
+		return p.maxPTS, p.hasPTS, nil
 	}
 	var data []byte
 	if len(p.carry) > 0 {
@@ -1745,6 +2001,7 @@ func (p *tsPTSParser) Feed(chunk []byte) (float64, bool) {
 	}
 	const pktLen = 188
 	updated := false
+	var notes []string
 	i := 0
 	for i+pktLen <= len(data) {
 		if data[i] != 0x47 {
@@ -1792,8 +2049,31 @@ func (p *tsPTSParser) Feed(chunk []byte) (float64, bool) {
 			uint64(b[3])<<7 |
 			(uint64(b[4]>>1) & 0x7F)
 		sec := float64(rawPTS) / 90000.0
-		// Guard against corrupt/discontinuous PTS spikes.
-		if sec >= p.maxPTS-0.5 && sec <= p.maxPTS+15.0 && sec > p.maxPTS {
+		// Guard against corrupt/discontinuous PTS spikes and emit rate-limited diagnostics.
+		if sec < p.maxPTS-0.5 {
+			p.backwardCount++
+			if p.backwardCount <= 3 || p.backwardCount%20 == 0 {
+				notes = append(notes, fmt.Sprintf("GERI SICRAMA yoksayildi: sid=0x%02X pts=%.3f maxPTS=%.3f delta=%.3fs (x%d)",
+					sid, sec, p.maxPTS, sec-p.maxPTS, p.backwardCount))
+			}
+			continue
+		}
+		if sec > p.maxPTS+15.0 {
+			p.spikeCount++
+			if p.spikeCount <= 3 || p.spikeCount%20 == 0 {
+				notes = append(notes, fmt.Sprintf("BOZUK/ILERI PTS yoksayildi: sid=0x%02X pts=%.3f maxPTS=%.3f delta=+%.3fs (x%d)",
+					sid, sec, p.maxPTS, sec-p.maxPTS, p.spikeCount))
+			}
+			continue
+		}
+		if sec > p.maxPTS {
+			if p.hasPTS && sec > p.maxPTS+2.0 {
+				p.forwardJumpCnt++
+				if p.forwardJumpCnt <= 5 || p.forwardJumpCnt%10 == 0 {
+					notes = append(notes, fmt.Sprintf("ILERI SICRAMA kabul edildi: sid=0x%02X pts=%.3f onceki=%.3f delta=+%.3fs (x%d)",
+						sid, sec, p.maxPTS, sec-p.maxPTS, p.forwardJumpCnt))
+				}
+			}
 			p.maxPTS = sec
 			p.hasPTS = true
 			updated = true
@@ -1808,7 +2088,7 @@ func (p *tsPTSParser) Feed(chunk []byte) (float64, bool) {
 		p.carry = make([]byte, rem)
 		copy(p.carry, data[i:])
 	}
-	return p.maxPTS, updated
+	return p.maxPTS, updated, notes
 }
 
 func deriveFFprobeBinary(ffmpegBin string) string {

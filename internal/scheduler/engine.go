@@ -6,6 +6,7 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -216,6 +217,7 @@ func (e *Engine) tick(now time.Time) {
 		e.failoverUntil = nil
 		e.failoverRecoveryIdx = -1
 		if targetIdx >= 0 && targetIdx < len(e.playlist) {
+			log.Printf("[FAILOVER] Kurtarma zamani geldi -> idx=%d item=%q", targetIdx, e.playlist[targetIdx].Title)
 			e.mu.Unlock()
 			_ = e.switchToIndex(targetIdx, domain.AsRunFailover, "Dolgu süresi bitti, sıradaki programa geçildi")
 			return
@@ -237,6 +239,7 @@ func (e *Engine) tick(now time.Time) {
 					e.endFillerItem = nil
 					e.failoverUntil = nil
 					e.failoverRecoveryIdx = -1
+					log.Printf("[SCHED] hard_time gecis tetiklendi: idx=%d item=%q diff=%v", idx, item.Title, diff.Round(time.Millisecond))
 					e.mu.Unlock()
 					_ = e.switchToIndex(idx, domain.AsRunOverridden, "Saat hedefli yayın geçişi")
 					return
@@ -322,6 +325,8 @@ func (e *Engine) tick(now time.Time) {
 	}
 
 	if elapsed >= cutoffDur {
+		log.Printf("[SCHED] Sure/guvenlik siniri doldu: idx=%d item=%q elapsed=%.2fs cutoff=%.2fs planned=%.2fs isVOD=%v",
+			e.currentIndex, cur.Title, elapsed, cutoffDur, dur, isVOD)
 		e.mu.Unlock()
 		e.advanceOnCompletion(now, cur.ID, "Otomatik sıradaki öğeye geçiş")
 		return
@@ -338,6 +343,8 @@ func (e *Engine) tick(now time.Time) {
 func (e *Engine) handleMediaItemEnded(itemID string) {
 	e.mu.Lock()
 	if e.state != domain.StatePlaying || e.endFillerActive || len(e.playlist) == 0 {
+		log.Printf("[SCHED] Medya EOF yoksayildi (state=%s endFiller=%v len=%d itemID=%s)",
+			e.state, e.endFillerActive, len(e.playlist), itemID)
 		e.mu.Unlock()
 		return
 	}
@@ -347,14 +354,19 @@ func (e *Engine) handleMediaItemEnded(itemID string) {
 	}
 	cur := e.playlist[e.currentIndex]
 	if cur.ID != itemID {
+		log.Printf("[SCHED] Medya EOF yoksayildi (id uyusmadi: gelen=%s aktif=%s title=%q)", itemID, cur.ID, cur.Title)
 		e.mu.Unlock()
 		return
 	}
+	elapsed := time.Since(e.itemStartedAt)
 	// Guard against tiny premature triggers during seek startup
-	if time.Since(e.itemStartedAt) < 800*time.Millisecond {
+	if elapsed < 800*time.Millisecond {
+		log.Printf("[SCHED] Medya EOF yoksayildi (cok erken: item=%q elapsed=%v < 800ms)", cur.Title, elapsed.Round(time.Millisecond))
 		e.mu.Unlock()
 		return
 	}
+	log.Printf("[SCHED] Medya EOF alindi: idx=%d item=%q elapsed=%.2fs planned=%.2fs",
+		e.currentIndex, cur.Title, elapsed.Seconds(), cur.DurationSec)
 	e.mu.Unlock()
 	e.advanceOnCompletion(time.Now().UTC(), itemID, "Medya dosyası tamamlandı, sıradaki öğeye geçildi")
 }
@@ -379,6 +391,7 @@ func (e *Engine) advanceOnCompletion(now time.Time, expectedItemID, notes string
 		if idx != e.currentIndex && item.ScheduleMode == domain.ScheduleSoftTime && item.ScheduledAt != nil && !now.Before(*item.ScheduledAt) {
 			e.playlist[idx].ScheduledAt = nil
 			e.playlist[idx].ScheduleMode = domain.ScheduleSequential
+			log.Printf("[SCHED] soft_time siradaki oge: idx=%d item=%q", idx, item.Title)
 			e.mu.Unlock()
 			_ = e.switchToIndex(idx, domain.AsRunCompleted, notes)
 			return
@@ -388,6 +401,7 @@ func (e *Engine) advanceOnCompletion(now time.Time, expectedItemID, notes string
 	// Sequential next item
 	if e.currentIndex+1 < len(e.playlist) {
 		nextIdx := e.currentIndex + 1
+		log.Printf("[SCHED] Siradaki ogeye geciliyor: %d -> %d (%q)", e.currentIndex, nextIdx, e.playlist[nextIdx].Title)
 		e.mu.Unlock()
 		_ = e.switchToIndex(nextIdx, domain.AsRunCompleted, notes)
 		return
@@ -395,6 +409,7 @@ func (e *Engine) advanceOnCompletion(now time.Time, expectedItemID, notes string
 
 	// At the end of playlist: Loop ON vs Loop OFF!
 	if e.policy.PlaylistLoopEnabled {
+		log.Printf("[SCHED] Liste dongusu acik -> basa sariliyor (idx=0)")
 		e.mu.Unlock()
 		_ = e.switchToIndex(0, domain.AsRunCompleted, "Liste döngüsü: Başa sarıldı")
 		return
@@ -402,6 +417,7 @@ func (e *Engine) advanceOnCompletion(now time.Time, expectedItemID, notes string
 
 	// Loop is OFF: handle EndOfListMode ("filler" | "stop" | "next_block")
 	mode := e.policy.EndOfListMode
+	log.Printf("[SCHED] Liste sonuna ulasildi: mode=%s", mode)
 	cur := e.playlist[e.currentIndex]
 	e.recordCurrentAsRunLocked(domain.AsRunCompleted, "Liste sonuna ulaşıldı")
 	libSvc := e.library
@@ -439,10 +455,12 @@ func (e *Engine) Play() error {
 		e.state = domain.StatePlaying
 		idx := e.currentIndex
 		e.mu.Unlock()
+		log.Printf("[SCHED] Play (devam): idx=%d offset=%.2fs", idx, pausedOffset)
 		return e.startMediaForIndexWithOffset(idx, false, pausedOffset, false)
 	}
 	if len(e.playlist) == 0 {
 		e.mu.Unlock()
+		log.Printf("[SCHED] Play reddedildi: oynatma listesi bos")
 		return fmt.Errorf("oynatma listesi boş")
 	}
 	if e.currentIndex < 0 || e.currentIndex >= len(e.playlist) {
@@ -455,7 +473,9 @@ func (e *Engine) Play() error {
 	e.failoverUntil = nil
 	e.failoverItem = nil
 	idx := e.currentIndex
+	title := e.playlist[idx].Title
 	e.mu.Unlock()
+	log.Printf("[SCHED] Play: idx=%d item=%q", idx, title)
 	return e.startMediaForIndex(idx, false)
 }
 
@@ -467,8 +487,10 @@ func (e *Engine) Pause() error {
 	}
 	e.pausedElapsed = time.Since(e.itemStartedAt)
 	e.state = domain.StatePaused
+	pe := e.pausedElapsed
 	e.mu.Unlock()
 
+	log.Printf("[SCHED] Pause: elapsed=%v", pe.Round(time.Millisecond))
 	_ = e.media.Stop()
 	e.notify()
 	return nil
@@ -476,6 +498,7 @@ func (e *Engine) Pause() error {
 
 func (e *Engine) Stop() error {
 	e.mu.Lock()
+	prevState := e.state
 	if e.state == domain.StatePlaying || e.state == domain.StateFailover || e.state == domain.StateEmergency {
 		if !e.endFillerActive {
 			e.recordCurrentAsRunLocked(domain.AsRunStopped, "Operatör tarafından durduruldu")
@@ -492,6 +515,7 @@ func (e *Engine) Stop() error {
 	e.endFillerItem = nil
 	e.mu.Unlock()
 
+	log.Printf("[SCHED] Stop (onceki state=%s)", prevState)
 	_ = e.media.Stop()
 	e.notify()
 	return nil
@@ -506,7 +530,9 @@ func (e *Engine) Next() error {
 	nextIdx := (e.currentIndex + 1) % len(e.playlist)
 	e.endFillerActive = false
 	e.endFillerItem = nil
+	title := e.playlist[nextIdx].Title
 	e.mu.Unlock()
+	log.Printf("[SCHED] Next -> idx=%d item=%q", nextIdx, title)
 	return e.switchToIndex(nextIdx, domain.AsRunSkipped, "Operatör tarafından atlandı")
 }
 
@@ -519,16 +545,20 @@ func (e *Engine) Prev() error {
 	prevIdx := (e.currentIndex - 1 + len(e.playlist)) % len(e.playlist)
 	e.endFillerActive = false
 	e.endFillerItem = nil
+	title := e.playlist[prevIdx].Title
 	e.mu.Unlock()
+	log.Printf("[SCHED] Prev -> idx=%d item=%q", prevIdx, title)
 	return e.switchToIndex(prevIdx, domain.AsRunSkipped, "Önceki öğeye dönüldü")
 }
 
 func (e *Engine) JumpTo(itemID string) error {
 	e.mu.Lock()
 	targetIdx := -1
+	title := ""
 	for i, it := range e.playlist {
 		if it.ID == itemID {
 			targetIdx = i
+			title = it.Title
 			break
 		}
 	}
@@ -538,6 +568,7 @@ func (e *Engine) JumpTo(itemID string) error {
 	if targetIdx < 0 {
 		return fmt.Errorf("öğe bulunamadı: %s", itemID)
 	}
+	log.Printf("[SCHED] JumpTo -> idx=%d id=%s item=%q", targetIdx, itemID, title)
 	return e.switchToIndex(targetIdx, domain.AsRunSkipped, "Manuel sıçrama")
 }
 
@@ -610,6 +641,8 @@ func (e *Engine) UpdatePolicy(p domain.PlayoutPolicy) domain.PlayoutPolicy {
 	active := e.state == domain.StatePlaying || e.state == domain.StateFailover || e.state == domain.StateEmergency
 	e.mu.Unlock()
 
+	log.Printf("[SCHED] Politika guncellendi: loop=%v endMode=%s stallTimeout=%ds weatherOnFiller=%v",
+		norm.PlaylistLoopEnabled, norm.EndOfListMode, norm.StallTimeoutSec, norm.ShowWeatherOnFiller)
 	e.media.SetStallTimeout(norm.StallTimeoutSec)
 	if e.overlays != nil {
 		e.overlays.SetShowWeatherOnFiller(norm.ShowWeatherOnFiller)
@@ -660,6 +693,7 @@ func (e *Engine) LoadSchedule(items []domain.PlaylistItem) []domain.PlaylistItem
 	e.savePlaylistLocked()
 	e.mu.Unlock()
 
+	log.Printf("[SCHED] Liste yuklendi: adet=%d wasActive=%v", len(clean), wasActive)
 	if wasActive && len(clean) > 0 {
 		_ = e.startMediaForIndex(0, false)
 	} else if wasActive && len(clean) == 0 {
@@ -1045,6 +1079,7 @@ func (e *Engine) TriggerEmergencyOverride(bannerText, source string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	log.Printf("[SCHED] ACIL YAYIN tetiklendi: banner=%q src=%q useTestSrc=%v", bannerText, redactSchedSource(source), useTestSrc)
 	_ = e.media.Start(ctx, media.PlayRequest{
 		Item:            emergItem,
 		Overlay:         ov,
@@ -1073,11 +1108,13 @@ func (e *Engine) RestoreNormal() error {
 	if len(e.playlist) == 0 {
 		e.state = domain.StateStopped
 		e.mu.Unlock()
+		log.Printf("[SCHED] Normal akisa donus: liste bos, durduruldu")
 		e.notify()
 		return nil
 	}
 	idx := e.currentIndex
 	e.mu.Unlock()
+	log.Printf("[SCHED] Normal akisa donuluyor: idx=%d", idx)
 	return e.startMediaForIndex(idx, false)
 }
 
@@ -1086,14 +1123,22 @@ func (e *Engine) TriggerFailover(reason string) {
 	now := time.Now().UTC()
 	e.mu.Lock()
 	if e.state == domain.StateStopped || e.state == domain.StatePaused {
+		log.Printf("[FAILOVER] Yoksayildi (state=%s): reason=%s", e.state, redactSchedSource(reason))
 		e.mu.Unlock()
 		return
 	}
 	if e.state == domain.StateFailover && time.Since(e.itemStartedAt) < 5*time.Second {
+		log.Printf("[FAILOVER] 5sn icinde ikinci tetikleme (reason guncellendi): %s", redactSchedSource(reason))
 		e.failoverReason = reason
 		e.mu.Unlock()
 		e.notify()
 		return
+	}
+	failedTitle := ""
+	failedSrc := ""
+	if e.currentIndex >= 0 && e.currentIndex < len(e.playlist) {
+		failedTitle = e.playlist[e.currentIndex].Title
+		failedSrc = e.playlist[e.currentIndex].Source
 	}
 	e.recordCurrentAsRunLocked(domain.AsRunFailover, "Dolgu yayınına geçildi: "+reason)
 
@@ -1136,6 +1181,9 @@ func (e *Engine) TriggerFailover(reason string) {
 
 	fallbackItem := buildFillerPlaylistItem(libSvc, excludeIDs, e.cfg.Media.FailoverSource, "DOLGU (ARIZA KORUMA)", nextUntil, now)
 	useTestSrc := !sourceExistsOrStream(fallbackItem.Source)
+
+	log.Printf("[FAILOVER] AKTIF: item=%q src=%q reason=%s recoveryIdx=%d until=%v fallback=%q(useTestSrc=%v)",
+		failedTitle, redactSchedSource(failedSrc), redactSchedSource(reason), recoveryIdx, nextUntil, fallbackItem.Title, useTestSrc)
 
 	e.mu.Lock()
 	cp := fallbackItem
@@ -1181,6 +1229,8 @@ func (e *Engine) enterEndOfListFiller(reason string) {
 
 	fillerItem := buildFillerPlaylistItem(libSvc, nil, e.cfg.Media.FailoverSource, "DOLGU YAYINI", nil, now)
 	useTestSrc := !sourceExistsOrStream(fillerItem.Source)
+	log.Printf("[SCHED] Liste sonu dolgu yayini baslatiliyor: reason=%s filler=%q useTestSrc=%v",
+		reason, fillerItem.Title, useTestSrc)
 
 	e.mu.Lock()
 	cp := fillerItem
@@ -1298,10 +1348,13 @@ func (e *Engine) startMediaForIndexWithOffset(idx int, loop bool, startOffsetSec
 
 	// Missing local source -> automatic Dolgu failover!
 	if !sourceExistsOrStream(item.Source) {
+		log.Printf("[SCHED] Kaynak bulunamadi -> failover: idx=%d item=%q src=%q", idx, item.Title, redactSchedSource(item.Source))
 		e.TriggerFailover(fmt.Sprintf("Kaynak dosyası bulunamadı: %s", item.Source))
 		return nil
 	}
 
+	log.Printf("[SCHED] Oge baslatiliyor: idx=%d item=%q src=%q offset=%.2fs loop=%v planned=%.2fs",
+		idx, item.Title, redactSchedSource(item.Source), startOffsetSec, loop, item.DurationSec)
 	err := e.media.Start(ctx, media.PlayRequest{
 		Item:            item,
 		Overlay:         ov,
@@ -1313,6 +1366,7 @@ func (e *Engine) startMediaForIndexWithOffset(idx int, loop bool, startOffsetSec
 		Loop:            loop,
 	})
 	if err != nil {
+		log.Printf("[SCHED] media.Start HATA -> failover: idx=%d item=%q err=%s", idx, item.Title, redactSchedSource(err.Error()))
 		e.TriggerFailover(err.Error())
 		return nil
 	}
@@ -1338,6 +1392,7 @@ func (e *Engine) RefreshLiveOverlays() {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	log.Printf("[SCHED] RefreshLiveOverlays: state=%s idx=%d endFiller=%v", st, idx, endFiller)
 
 	var curWeather *domain.WeatherData
 	var weatherList []domain.WeatherData
@@ -1592,6 +1647,8 @@ func (e *Engine) UpdateVideoProfile(p domain.VideoProfile) domain.PlayoutSnapsho
 	idx := e.currentIndex
 	e.mu.RUnlock()
 
+	log.Printf("[SCHED] Video profili guncellendi: %s@%dfps v=%s a=%s aspect=%s active=%v",
+		p.Resolution, p.FPS, p.VideoBitrate, p.AudioBitrate, p.AspectMode, active)
 	if active {
 		_ = e.startMediaForIndex(idx, false)
 	} else {
@@ -1607,6 +1664,16 @@ func (e *Engine) UpdateOutputs(outputs []domain.OutputTarget) domain.PlayoutSnap
 	active := e.state == domain.StatePlaying || e.state == domain.StateFailover || e.state == domain.StateEmergency
 	e.mu.RUnlock()
 
+	enabledCount := 0
+	var types []string
+	for _, o := range outputs {
+		if o.Enabled {
+			enabledCount++
+			types = append(types, o.Type)
+		}
+	}
+	log.Printf("[SCHED] Cikislar guncellendi: toplam=%d aktif=%d (%s) yayinAktif=%v",
+		len(outputs), enabledCount, strings.Join(types, ","), active)
 	if active {
 		e.RefreshLiveOverlays()
 	} else {
@@ -1630,6 +1697,8 @@ func (e *Engine) RefreshMediaCapabilities() domain.MediaCapabilities {
 				break
 			}
 		}
+		log.Printf("[SCHED] Medya yetenekleri yenilendi: active=%v hasNDI=%v nativeNDI=%v ndiRuntime=%v",
+			active, hasNDI, caps.HasNDI, caps.HasNDIRuntime)
 		if active && hasNDI {
 			_ = e.startMediaForIndex(idx, true)
 		} else {
@@ -1895,3 +1964,28 @@ func sourceExistsOrStream(src string) bool {
 	_, err := os.Stat(clean)
 	return err == nil
 }
+
+func redactSchedSource(s string) string {
+	out := strings.TrimSpace(s)
+	if out == "" {
+		return ""
+	}
+	lower := strings.ToLower(out)
+	if strings.Contains(lower, "rtmp://") || strings.Contains(lower, "rtmps://") {
+		if idx := strings.Index(out, "://"); idx >= 0 {
+			rest := out[idx+3:]
+			parts := strings.SplitN(rest, "/", 3)
+			if len(parts) == 3 {
+				out = out[:idx+3] + parts[0] + "/" + parts[1] + "/***"
+			}
+		}
+	}
+	if qIdx := strings.Index(out, "?"); qIdx >= 0 && len(out)-qIdx > 80 {
+		out = out[:qIdx+60] + "..."
+	}
+	if len(out) > 260 {
+		out = out[:260] + "..."
+	}
+	return out
+}
+
