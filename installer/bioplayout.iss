@@ -35,6 +35,17 @@ ArchitecturesInstallIn64BitMode=x64compatible
 Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[Types]
+Name: "full"; Description: "Tam kurulum (NDI dahil)"
+Name: "compact"; Description: "Standart kurulum (NDI olmadan)"
+Name: "custom"; Description: "Ozel kurulum"; Flags: iscustom
+
+[Components]
+Name: "core"; Description: "BIO Playout ve temel yayin araclari (FFmpeg, FFprobe, yt-dlp, Deno)"; Types: full compact custom; Flags: fixed
+#if FileExists("..\bundle-tools\NDI6Runtime.exe")
+Name: "ndi"; Description: "NDI icin gerekli bilesen (NDI 6 Runtime - dogrudan ag yayini)"; Types: full
+#endif
+
 [Tasks]
 Name: "desktopicon"; Description: "Masaustu kisayolu olustur"; GroupDescription: "Ek gorevler:"
 
@@ -56,6 +67,9 @@ Source: "..\bundle-tools\ffmpeg.exe"; DestDir: "{app}\tools"; Flags: ignoreversi
 Source: "..\bundle-tools\ffprobe.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "..\bundle-tools\yt-dlp.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "..\bundle-tools\deno.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
+#if FileExists("..\bundle-tools\NDI6Runtime.exe")
+Source: "..\bundle-tools\NDI6Runtime.exe"; DestDir: "{app}\tools"; Flags: ignoreversion; Components: ndi
+#endif
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "-config configs\config.yaml"; WorkingDir: "{app}"
@@ -64,4 +78,7 @@ Name: "{group}\{#MyAppName} Kaldir"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "-config configs\config.yaml"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
+#if FileExists("..\bundle-tools\NDI6Runtime.exe")
+Filename: "{app}\tools\NDI6Runtime.exe"; Parameters: "/SP- /VERYSILENT /SUPPRESSMSGBOXES /NORESTART"; StatusMsg: "NDI icin gerekli bilesen (NDI 6 Runtime) kuruluyor..."; Flags: waituntilterminated runhidden skipifdoesntexist; Components: ndi
+#endif
 Filename: "{app}\{#MyAppExeName}"; Parameters: "-config configs\config.yaml"; WorkingDir: "{app}"; Description: "{#MyAppName} uygulamasini simdi baslat"; Flags: nowait postinstall skipifsilent

@@ -89,6 +89,8 @@ type FFmpegEngine struct {
 	lastFeederCmd   string
 	hlsProxy        *hlsProxy
 	ytCache         *ytCache
+	ndiSenders      map[string]*ndiSender
+	ndiPorts        map[string]int
 	stderrLines     []string
 	warnings        []string
 }
@@ -143,6 +145,128 @@ func (e *FFmpegEngine) Capabilities() domain.MediaCapabilities {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.caps
+}
+
+// RefreshCapabilities re-checks FFmpeg, yt-dlp, and NDI Runtime availability dynamically (e.g. after in-app NDI install).
+func (e *FFmpegEngine) RefreshCapabilities() domain.MediaCapabilities {
+	e.mu.Lock()
+	ffBin := e.cfg.FFmpegBinary
+	ytBin := e.cfg.YtDlpBinary
+	e.mu.Unlock()
+
+	caps := DetectCapabilities(ffBin, ytBin)
+	e.mu.Lock()
+	e.caps = caps
+	e.health.Capabilities = caps
+	e.mu.Unlock()
+	return caps
+}
+
+// ActiveNDISenders returns the network source names of currently running native NDI Runtime senders.
+func (e *FFmpegEngine) ActiveNDISenders() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]string, 0, len(e.ndiSenders))
+	for _, s := range e.ndiSenders {
+		if s != nil && s.name != "" {
+			out = append(out, s.name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (e *FFmpegEngine) ensureNDILoopbackPortLocked(id string) (int, bool) {
+	if e.ndiPorts == nil {
+		e.ndiPorts = make(map[string]int)
+	}
+	if port, ok := e.ndiPorts[id]; ok && port > 0 {
+		return port, true
+	}
+	port, err := allocateLoopbackUDPPort()
+	if err != nil {
+		return 0, false
+	}
+	e.ndiPorts[id] = port
+	return port, true
+}
+
+func (e *FFmpegEngine) reconcileNDISenders(outputs []domain.OutputTarget, profile domain.VideoProfile, caps domain.MediaCapabilities) {
+	if e.cfg.DryRunFFmpeg {
+		return
+	}
+	width, height := parseResolution(profile.Resolution)
+	fps := fallbackInt(profile.FPS, 25)
+
+	desired := make(map[string]domain.OutputTarget)
+	for _, o := range outputs {
+		if o.Enabled && strings.ToLower(o.Type) == "ndi" && !caps.HasNDI && strings.TrimSpace(o.BridgeURL) == "" && caps.HasNDIRuntime {
+			key := fallbackStr(o.ID, fallbackStr(o.URL, o.Name))
+			desired[key] = o
+		}
+	}
+
+	var toStop []*ndiSender
+	e.mu.Lock()
+	if e.ndiSenders == nil {
+		e.ndiSenders = make(map[string]*ndiSender)
+	}
+	for id, s := range e.ndiSenders {
+		o, keep := desired[id]
+		if !keep {
+			toStop = append(toStop, s)
+			delete(e.ndiSenders, id)
+			continue
+		}
+		port := e.ndiPorts[id]
+		name := fallbackStr(strings.TrimSpace(o.URL), fallbackStr(strings.TrimSpace(o.Name), "BIO_PLAYOUT_1"))
+		if !s.matches(name, port, width, height, fps) {
+			toStop = append(toStop, s)
+			delete(e.ndiSenders, id)
+		}
+	}
+	ffBin := e.cfg.FFmpegBinary
+	e.mu.Unlock()
+
+	for _, s := range toStop {
+		s.Stop()
+	}
+
+	for id, o := range desired {
+		e.mu.Lock()
+		_, already := e.ndiSenders[id]
+		port, okPort := e.ensureNDILoopbackPortLocked(id)
+		e.mu.Unlock()
+		if already || !okPort {
+			continue
+		}
+		name := fallbackStr(strings.TrimSpace(o.URL), fallbackStr(strings.TrimSpace(o.Name), "BIO_PLAYOUT_1"))
+		sender, err := startNDISender(id, name, port, width, height, fps, ffBin)
+		if err != nil {
+			e.mu.Lock()
+			e.warnings = append(e.warnings, fmt.Sprintf("NDI başlatılamadı (%s): %v", name, err))
+			e.mu.Unlock()
+			continue
+		}
+		e.mu.Lock()
+		e.ndiSenders[id] = sender
+		e.mu.Unlock()
+	}
+}
+
+func (e *FFmpegEngine) stopAllNDISenders() {
+	e.mu.Lock()
+	var list []*ndiSender
+	for id, s := range e.ndiSenders {
+		if s != nil {
+			list = append(list, s)
+		}
+		delete(e.ndiSenders, id)
+	}
+	e.mu.Unlock()
+	for _, s := range list {
+		s.Stop()
+	}
 }
 
 func (e *FFmpegEngine) Profile() domain.VideoProfile {
@@ -380,7 +504,17 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 	var warnings []string
 
 	for _, o := range enabled {
-		branch, warn, err := buildOutputBranch(o, hlsDir, caps)
+		ndiAddr := ""
+		if strings.ToLower(o.Type) == "ndi" && !caps.HasNDI && strings.TrimSpace(o.BridgeURL) == "" && caps.HasNDIRuntime {
+			key := fallbackStr(o.ID, fallbackStr(o.URL, o.Name))
+			e.mu.Lock()
+			port, ok := e.ensureNDILoopbackPortLocked(key)
+			e.mu.Unlock()
+			if ok {
+				ndiAddr = fmt.Sprintf("udp://127.0.0.1:%d?pkt_size=1316", port)
+			}
+		}
+		branch, warn, err := buildOutputBranchWithNDI(o, hlsDir, caps, ndiAddr)
 		if warn != "" {
 			warnings = append(warnings, warn)
 		}
@@ -440,6 +574,10 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 }
 
 func buildOutputBranch(o domain.OutputTarget, hlsDir string, caps domain.MediaCapabilities) (branch string, warn string, err error) {
+	return buildOutputBranchWithNDI(o, hlsDir, caps, "")
+}
+
+func buildOutputBranchWithNDI(o domain.OutputTarget, hlsDir string, caps domain.MediaCapabilities, ndiLoopbackAddr string) (branch string, warn string, err error) {
 	switch strings.ToLower(o.Type) {
 	case "null":
 		return "[f=null:onfail=ignore]/dev/null", "", nil
@@ -478,7 +616,10 @@ func buildOutputBranch(o domain.OutputTarget, hlsDir string, caps domain.MediaCa
 			return fmt.Sprintf("[f=mpegts:bsfs/v=dump_extra:mpegts_flags=resend_headers:onfail=ignore]%s", bridge),
 				"FFmpeg'de native NDI SDK yok; NDI çıkışı Bridge URL üzerinden MPEG-TS olarak gönderiliyor.", nil
 		}
-		return "", "NDI çıkışı seçili ancak sunucudaki FFmpeg libndi_newtek içermiyor (Bridge URL girerek SRT/UDP köprüsü kullanabilirsiniz).", nil
+		if ndiLoopbackAddr != "" {
+			return fmt.Sprintf("[f=mpegts:bsfs/v=dump_extra:mpegts_flags=resend_headers:onfail=ignore]%s", ndiLoopbackAddr), "", nil
+		}
+		return "", "NDI için gerekli bileşen (NDI 6 Runtime) kurulu değil. Çıkışlar sekmesinden \"NDI Bileşenini Kur\" düğmesine basın veya Bridge URL girin.", nil
 
 	default:
 		return "", fmt.Sprintf("Bilinmeyen çıkış türü: %s", o.Type), nil
@@ -715,7 +856,17 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 	var teeBranches []string
 	var warnings []string
 	for _, o := range enabled {
-		branch, warn, err := buildOutputBranch(o, hlsDir, caps)
+		ndiAddr := ""
+		if strings.ToLower(o.Type) == "ndi" && !caps.HasNDI && strings.TrimSpace(o.BridgeURL) == "" && caps.HasNDIRuntime {
+			key := fallbackStr(o.ID, fallbackStr(o.URL, o.Name))
+			e.mu.Lock()
+			port, ok := e.ensureNDILoopbackPortLocked(key)
+			e.mu.Unlock()
+			if ok {
+				ndiAddr = fmt.Sprintf("udp://127.0.0.1:%d?pkt_size=1316", port)
+			}
+		}
+		branch, warn, err := buildOutputBranchWithNDI(o, hlsDir, caps, ndiAddr)
 		if warn != "" {
 			warnings = append(warnings, warn)
 		}
@@ -923,6 +1074,13 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 		go e.readStderr(mStderr)
 		go e.superviseMaster(ctx, mCmd, mSeq, req)
 	}
+
+	e.mu.Lock()
+	curOutputs := append([]domain.OutputTarget(nil), e.outputs...)
+	curProfile := e.profile
+	curCaps := e.caps
+	e.mu.Unlock()
+	e.reconcileNDISenders(curOutputs, curProfile, curCaps)
 
 	e.mu.Lock()
 	tsOffset := 0.0
@@ -1351,6 +1509,7 @@ func (e *FFmpegEngine) Stop() error {
 	if mCmd != nil && mCmd.Process != nil {
 		_ = mCmd.Process.Kill()
 	}
+	e.stopAllNDISenders()
 	return nil
 }
 
@@ -1403,7 +1562,11 @@ func DetectCapabilities(ffmpegBin, ytDlpBin string) domain.MediaCapabilities {
 		caps.HasYtDlp = true
 		caps.Protocols = append(caps.Protocols, "youtube")
 	}
-	if caps.HasNDI {
+	if dll := detectNDIRuntimeDLL(); dll != "" {
+		caps.HasNDIRuntime = true
+		caps.NDIRuntimePath = dll
+	}
+	if caps.HasNDI || caps.HasNDIRuntime {
 		caps.Protocols = append(caps.Protocols, "ndi")
 	}
 	return caps

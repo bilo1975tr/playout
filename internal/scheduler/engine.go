@@ -1616,6 +1616,39 @@ func (e *Engine) UpdateOutputs(outputs []domain.OutputTarget) domain.PlayoutSnap
 	return e.Snapshot()
 }
 
+// RefreshMediaCapabilities re-detects host media capabilities (e.g. after NDI Runtime install) and re-applies active NDI output.
+func (e *Engine) RefreshMediaCapabilities() domain.MediaCapabilities {
+	if fe, ok := e.media.(*media.FFmpegEngine); ok {
+		caps := fe.RefreshCapabilities()
+		e.mu.RLock()
+		active := e.state == domain.StatePlaying || e.state == domain.StateFailover
+		idx := e.currentIndex
+		e.mu.RUnlock()
+		hasNDI := false
+		for _, o := range fe.Outputs() {
+			if o.Enabled && strings.ToLower(o.Type) == "ndi" {
+				hasNDI = true
+				break
+			}
+		}
+		if active && hasNDI {
+			_ = e.startMediaForIndex(idx, true)
+		} else {
+			e.notify()
+		}
+		return caps
+	}
+	return e.media.Capabilities()
+}
+
+// ActiveNDISenders returns active native NDI Runtime sender source names.
+func (e *Engine) ActiveNDISenders() []string {
+	if fe, ok := e.media.(*media.FFmpegEngine); ok {
+		return fe.ActiveNDISenders()
+	}
+	return nil
+}
+
 // AsRunEntries returns all stored As-Run records.
 func (e *Engine) AsRunEntries() []domain.AsRunEntry {
 	e.mu.RLock()

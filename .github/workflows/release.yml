@@ -174,6 +174,23 @@ jobs:
             Write-Host "[OK] Bundled $name ($sizeMB MB)"
           }
 
+          # 4. NDI 6 Runtime (official redistributable for direct native NDI output)
+          $ndiExe = Join-Path $outDir "NDI6Runtime.exe"
+          try {
+            Invoke-DownloadWithRetry -Uri "https://ndi.link/NDIRedistV6" -OutFile $ndiExe -Attempts 3
+            $bytes = [System.IO.File]::ReadAllBytes($ndiExe)
+            if ($bytes.Length -ge 5MB -and $bytes[0] -eq 0x4D -and $bytes[1] -eq 0x5A) {
+              $sizeMB = [Math]::Round($bytes.Length / 1MB, 1)
+              Write-Host "[OK] Bundled NDI6Runtime.exe ($sizeMB MB)"
+            } else {
+              Write-Warning "Downloaded NDI6Runtime.exe did not pass PE validation; skipping bundled NDI installer."
+              Remove-Item $ndiExe -Force -ErrorAction SilentlyContinue
+            }
+          } catch {
+            Write-Warning "Could not download NDI 6 Runtime during build ($($_.Exception.Message)). In-app installer remains available."
+            Remove-Item $ndiExe -Force -ErrorAction SilentlyContinue
+          }
+
       - name: Build Windows Setup Installer (.exe)
         shell: pwsh
         run: |

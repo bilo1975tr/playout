@@ -88,7 +88,7 @@ func ResolveWatchTarget(o domain.OutputTarget, hlsDir string, caps domain.MediaC
 				PlayURL:   playURL,
 			}
 		}
-		if caps.HasNDI {
+		if caps.HasNDI || caps.HasNDIRuntime {
 			name := fallbackStr(rawURL, o.Name)
 			return WatchInfo{
 				Watchable: true,
@@ -97,7 +97,7 @@ func ResolveWatchTarget(o domain.OutputTarget, hlsDir string, caps domain.MediaC
 				PlayURL:   "ndi://" + name,
 			}
 		}
-		return WatchInfo{Reason: "NDI SDK veya Bridge URL tanımlı değil"}
+		return WatchInfo{Reason: "NDI Runtime veya Bridge URL tanımlı değil"}
 
 	case "rtmp":
 		if isLocalOrLANURL(rawURL) {

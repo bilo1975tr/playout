@@ -207,8 +207,9 @@ type Server struct {
 
 	upgrader websocket.Upgrader
 	wsMu     sync.Mutex
-	clients  map[*wsClient]struct{}
-	hlsCache *hlsCache
+	clients      map[*wsClient]struct{}
+	hlsCache     *hlsCache
+	ndiInstaller *media.NDIRuntimeInstaller
 }
 
 // AttachLibraryAndAI connects the media catalog and Gemini AI service to the HTTP API server.
@@ -250,6 +251,10 @@ func NewServer(
 	if cfg.Media.HLSDir != "" {
 		s.hlsCache = newHLSCache(cfg.Media.HLSDir)
 	}
+	s.ndiInstaller = media.NewNDIRuntimeInstaller(func() {
+		sched.RefreshMediaCapabilities()
+		s.Broadcast(sched.Snapshot())
+	})
 
 	sched.SetOnStateChange(func(snap domain.PlayoutSnapshot) {
 		s.Broadcast(snap)
@@ -354,6 +359,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/media/outputs", s.handleUpdateOutputs)
 	mux.HandleFunc("POST /api/media/outputs/watch", s.handleWatchOutput)
 	mux.HandleFunc("GET /api/media/outputs/watch.m3u", s.handleWatchM3U)
+	mux.HandleFunc("GET /api/media/ndi/status", s.handleNDIStatus)
+	mux.HandleFunc("POST /api/media/ndi/install", s.handleNDIInstall)
 	mux.HandleFunc("GET /api/media/probe", s.handleProbeMedia)
 
 	// Ticker RSS Feeds & News
@@ -713,6 +720,25 @@ func (s *Server) handleUpdateOutputs(w http.ResponseWriter, r *http.Request) {
 	}
 	snap := s.scheduler.UpdateOutputs(body.Outputs)
 	writeJSON(w, http.StatusOK, snap.Outputs)
+}
+
+func (s *Server) handleNDIStatus(w http.ResponseWriter, _ *http.Request) {
+	caps := s.scheduler.Snapshot().MediaHealth.Capabilities
+	st := s.ndiInstaller.Status(caps.HasNDI, s.scheduler.ActiveNDISenders())
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleNDIInstall(w http.ResponseWriter, r *http.Request) {
+	if !media.IsLocalClientRequest(r) {
+		writeError(w, http.StatusForbidden, "NDI bileşeni kurulumu yalnızca yerel makineden başlatılabilir")
+		return
+	}
+	st, err := s.ndiInstaller.StartInstall()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, st)
 }
 
 func (s *Server) handleWatchOutput(w http.ResponseWriter, r *http.Request) {

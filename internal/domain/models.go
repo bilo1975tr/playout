@@ -205,6 +205,8 @@ type VideoProfile struct {
 type MediaCapabilities struct {
 	FFmpegAvailable bool     `json:"ffmpeg_available"`
 	HasNDI          bool     `json:"has_ndi"`
+	HasNDIRuntime   bool     `json:"has_ndi_runtime"`
+	NDIRuntimePath  string   `json:"ndi_runtime_path,omitempty"`
 	HasYtDlp        bool     `json:"has_yt_dlp"`
 	HasTeeMuxer     bool     `json:"has_tee_muxer"`
 	Protocols       []string `json:"protocols"`

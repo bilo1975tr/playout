@@ -1101,6 +1101,21 @@
             <button type="button" id="btn-save-outputs" class="btn btn-primary btn-sm">Çıkışları Uygula</button>
           </div>
           <div id="outputs-warnings" class="hidden p-2.5 rounded bg-amber-950/60 border border-amber-600/40 text-xs text-amber-200"></div>
+          <div id="ndi-runtime-panel" class="p-3 rounded bg-[#0E131D] border border-white/10 flex flex-col gap-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="min-w-0">
+                <div class="text-xs font-semibold text-white">NDI için gerekli bileşen (NDI 6 Runtime)</div>
+                <div id="ndi-runtime-msg" class="text-[11px] text-slate-400">Durum kontrol ediliyor...</div>
+              </div>
+              <button type="button" id="btn-install-ndi" class="hidden btn btn-primary btn-sm shrink-0">NDI Bileşenini Kur</button>
+            </div>
+            <div id="ndi-progress-wrap" class="hidden flex flex-col gap-1">
+              <div class="w-full h-1.5 bg-[#090D16] rounded overflow-hidden">
+                <div id="ndi-progress-bar" class="h-full bg-amber-500 transition-[width] duration-150" style="width: 0%"></div>
+              </div>
+              <div id="ndi-progress-text" class="text-[11px] mono text-slate-400">0%</div>
+            </div>
+          </div>
           <div id="outputs-list" class="flex flex-col divide-y divide-white/5"></div>
           <form id="form-add-output" class="pt-3 divider-t grid grid-cols-1 sm:grid-cols-12 gap-2">
             <select id="new-out-type" class="sm:col-span-3 field text-xs">
@@ -2167,6 +2182,7 @@
       note.textContent = outputsDirty ? 'Kaydedilmemiş değişiklikler var — "Çıkışları Uygula"ya basın.' : 'HLS, YouTube, Facebook, Twitch, NDI, SRT ve UDP eşzamanlı çalışır.';
       note.className = outputsDirty ? 'text-xs text-amber-400 font-semibold' : 'text-xs text-slate-400';
 
+      const ndiReady = !!(latestState?.media_health?.capabilities?.has_ndi || latestState?.media_health?.capabilities?.has_ndi_runtime);
       document.getElementById('outputs-list').innerHTML = outputsDraft.map((o, idx) => `
         <div class="py-3 grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
           <label class="sm:col-span-3 flex items-center gap-2 min-w-0 cursor-pointer">
@@ -2178,7 +2194,7 @@
           </label>
           <input data-out-url="${idx}" class="sm:col-span-4 field mono text-xs" value="${esc(o.url || '')}" placeholder="Hedef URL" />
           ${o.type === 'ndi'
-            ? `<input data-out-bridge="${idx}" class="sm:col-span-3 field mono text-xs" value="${esc(o.bridge_url || '')}" placeholder="Bridge URL (udp://... veya srt://...)" title="Dahili FFmpeg'de libndi_newtek yoksa NDI köprüsü için UDP/SRT adresi girin" />`
+            ? `<input data-out-bridge="${idx}" class="sm:col-span-3 field mono text-xs" value="${esc(o.bridge_url || '')}" placeholder="${ndiReady ? 'Opsiyonel Bridge (boş = doğrudan NDI)' : 'Bridge URL veya NDI Bileşenini Kur'}" title="${ndiReady ? 'Boş bırakırsanız doğrudan ağa NDI yayını verilir' : 'Doğrudan NDI için üstteki NDI Bileşenini Kur düğmesini kullanın veya UDP/SRT köprüsü girin'}" />`
             : `<input data-out-key="${idx}" type="password" class="sm:col-span-3 field mono text-xs" value="${esc(o.stream_key || '')}" placeholder="Stream Key" ${['hls', 'srt', 'udp'].includes(o.type) ? 'disabled' : ''} />`}
           <div class="sm:col-span-2 flex items-center justify-end gap-2">
             ${o.type === 'hls' && o.enabled ? '<a href="/player" target="bio_playout_player" class="btn btn-neutral btn-sm">İzle</a>' : ''}
@@ -3172,7 +3188,108 @@
       renderOutputsList();
     };
     document.getElementById('btn-save-outputs').onclick = async () => {
-      try { await apiCall('/api/media/outputs', 'PUT', { outputs: outputsDraft }); outputsDirty = false; renderOutputsList(); showToast('Çıkışlar uygulandı.'); } catch (err) { showToast(err.message, true); }
+      try {
+        await apiCall('/api/media/outputs', 'PUT', { outputs: outputsDraft });
+        outputsDirty = false;
+        renderOutputsList();
+        loadNDIStatus();
+        showToast('Çıkışlar uygulandı.');
+      } catch (err) { showToast(err.message, true); }
+    };
+
+    let ndiPollTimer = null;
+    function renderNDIStatus(st) {
+      const msgEl = document.getElementById('ndi-runtime-msg');
+      const btn = document.getElementById('btn-install-ndi');
+      const wrap = document.getElementById('ndi-progress-wrap');
+      const bar = document.getElementById('ndi-progress-bar');
+      const pctText = document.getElementById('ndi-progress-text');
+      if (!msgEl || !btn || !wrap) return;
+
+      if (st.has_ffmpeg_ndi) {
+        msgEl.textContent = 'FFmpeg içinde dahili libndi_newtek desteği aktif — doğrudan NDI yayını hazır.';
+        msgEl.className = 'text-[11px] text-emerald-400';
+        btn.classList.add('hidden');
+        wrap.classList.add('hidden');
+        return;
+      }
+      if (st.installing) {
+        msgEl.textContent = st.message || 'NDI için gerekli bileşen kuruluyor...';
+        msgEl.className = 'text-[11px] text-amber-300';
+        btn.classList.remove('hidden');
+        btn.disabled = true;
+        btn.textContent = 'Kuruluyor...';
+        wrap.classList.remove('hidden');
+        const pct = Math.max(2, Math.min(100, Number(st.progress_pct) || 0));
+        bar.style.width = `${pct}%`;
+        pctText.textContent = `${pct}%`;
+        return;
+      }
+      wrap.classList.add('hidden');
+      if (st.available) {
+        const activeTxt = Array.isArray(st.active_senders) && st.active_senders.length
+          ? ` (Aktif yayın: ${st.active_senders.join(', ')})`
+          : '';
+        msgEl.textContent = `Kurulu ve hazır — NDI kutusunu işaretleyip uyguladığınızda doğrudan ağa yayınlanır.${activeTxt}`;
+        msgEl.className = 'text-[11px] text-emerald-400';
+        btn.classList.add('hidden');
+        return;
+      }
+      if (!st.supported) {
+        msgEl.textContent = 'Otomatik NDI Runtime kurulumu yalnızca Windows sürümünde desteklenir. Bridge URL kullanabilirsiniz.';
+        msgEl.className = 'text-[11px] text-slate-400';
+        btn.classList.add('hidden');
+        return;
+      }
+      msgEl.textContent = st.error
+        ? `Hata: ${st.error}`
+        : (st.bundled_exe_found
+          ? 'Kurulu değil. Paketteki NDI 6 Runtime bileşeni tek tıkla kurulmaya hazır.'
+          : 'Kurulu değil. Tek tıkla resmi NDI 6 Runtime indirip kurabilirsiniz.');
+      msgEl.className = st.error ? 'text-[11px] text-red-400' : 'text-[11px] text-amber-300';
+      btn.classList.remove('hidden');
+      btn.disabled = false;
+      btn.textContent = st.error ? 'Tekrar Dene' : 'NDI Bileşenini Kur';
+    }
+
+    async function loadNDIStatus() {
+      try {
+        const st = await apiCall('/api/media/ndi/status');
+        renderNDIStatus(st);
+        if (st.installing && !ndiPollTimer) {
+          ndiPollTimer = setInterval(async () => {
+            try {
+              const cur = await apiCall('/api/media/ndi/status');
+              renderNDIStatus(cur);
+              if (!cur.installing) {
+                clearInterval(ndiPollTimer);
+                ndiPollTimer = null;
+                if (cur.available) {
+                  showToast('NDI için gerekli bileşen kuruldu. Doğrudan NDI çıkışı hazır.');
+                  apiCall('/api/state').then((s) => { renderState(s); renderOutputsList(); }).catch(() => {});
+                } else if (cur.error) {
+                  showToast(cur.error, true);
+                }
+              }
+            } catch {
+              clearInterval(ndiPollTimer);
+              ndiPollTimer = null;
+            }
+          }, 1000);
+        }
+      } catch {}
+    }
+
+    document.getElementById('btn-install-ndi').onclick = async () => {
+      try {
+        const st = await apiCall('/api/media/ndi/install', 'POST', {});
+        renderNDIStatus(st);
+        showToast('NDI bileşeni indirme/kurulumu başlatıldı. Windows yönetici onayı isterse kabul edin.');
+        loadNDIStatus();
+      } catch (err) {
+        showToast(err.message, true);
+        loadNDIStatus();
+      }
     };
     document.getElementById('form-scte').onsubmit = async (ev) => {
       ev.preventDefault();
@@ -3484,6 +3601,7 @@
     initHLS();
     loadStudioSettings();
     loadTurkeyCatalog();
+    loadNDIStatus();
     loadUpdateStatus();
     setInterval(loadUpdateStatus, 15 * 1000);
     document.addEventListener('visibilitychange', () => {
