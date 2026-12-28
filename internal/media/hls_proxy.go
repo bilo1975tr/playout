@@ -2,10 +2,12 @@ package media
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -19,8 +21,6 @@ import (
 	"sync"
 	"time"
 )
-
-const maxHLSSessionEntries = 2048
 
 var hlsTagURIRe = regexp.MustCompile(`URI="([^"]+)"`)
 
@@ -66,6 +66,19 @@ var allowedHLSProxyExts = map[string]bool{
 	".webvtt": true,
 }
 
+const (
+	maxHLSSessionEntries = 2048
+	maxPrefetchEntries   = 4
+	maxPrefetchSegBytes  = 6 * 1024 * 1024
+	maxPrefetchTTL       = 30 * time.Second
+)
+
+type cachedHLSSegment struct {
+	data        []byte
+	contentType string
+	fetchedAt   time.Time
+}
+
 type hlsSession struct {
 	mu          sync.Mutex
 	rootURL     string
@@ -75,16 +88,105 @@ type hlsSession struct {
 	nameToCache map[string]string
 	ring        []string
 	ringPos     int
+
+	ctx       context.Context
+	cancel    context.CancelFunc
+	segCache  map[string]*cachedHLSSegment
+	segOrder  []string
+	inflight  map[string]bool
+	prefetchQ chan string
 }
 
 func newHLSSession(rootURL string) *hlsSession {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &hlsSession{
 		rootURL:     rootURL,
 		urlToName:   make(map[string]string, 64),
 		nameToURL:   make(map[string]string, 64),
 		nameToCache: make(map[string]string, 64),
 		ring:        make([]string, 0, 128),
+		ctx:         ctx,
+		cancel:      cancel,
+		segCache:    make(map[string]*cachedHLSSegment, maxPrefetchEntries+1),
+		inflight:    make(map[string]bool, maxPrefetchEntries+1),
+		prefetchQ:   make(chan string, 8),
 	}
+}
+
+func (s *hlsSession) close() {
+	if s != nil && s.cancel != nil {
+		s.cancel()
+	}
+}
+
+func (s *hlsSession) getCachedSegment(targetURL string) (*cachedHLSSegment, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	seg, ok := s.segCache[targetURL]
+	if !ok || seg == nil {
+		return nil, false
+	}
+	if time.Since(seg.fetchedAt) > maxPrefetchTTL {
+		delete(s.segCache, targetURL)
+		return nil, false
+	}
+	return seg, true
+}
+
+func (s *hlsSession) putCachedSegment(targetURL, contentType string, data []byte) {
+	if len(data) == 0 || len(data) > maxPrefetchSegBytes {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.segCache[targetURL]; !exists {
+		s.segOrder = append(s.segOrder, targetURL)
+	}
+	s.segCache[targetURL] = &cachedHLSSegment{
+		data:        data,
+		contentType: contentType,
+		fetchedAt:   time.Now(),
+	}
+	for len(s.segOrder) > maxPrefetchEntries {
+		oldest := s.segOrder[0]
+		s.segOrder = s.segOrder[1:]
+		delete(s.segCache, oldest)
+	}
+}
+
+func (s *hlsSession) enqueuePrefetch(targetURL string) {
+	if targetURL == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	if seg, ok := s.segCache[targetURL]; ok && time.Since(seg.fetchedAt) <= maxPrefetchTTL {
+		s.mu.Unlock()
+		return
+	}
+	if s.inflight[targetURL] {
+		s.mu.Unlock()
+		return
+	}
+	s.inflight[targetURL] = true
+	s.mu.Unlock()
+
+	select {
+	case s.prefetchQ <- targetURL:
+	default:
+		s.mu.Lock()
+		delete(s.inflight, targetURL)
+		s.mu.Unlock()
+	}
+}
+
+func (s *hlsSession) finishPrefetch(targetURL string) {
+	s.mu.Lock()
+	delete(s.inflight, targetURL)
+	s.mu.Unlock()
 }
 
 func (s *hlsSession) registerRef(resolved *url.URL, role hlsRefRole) string {
@@ -174,11 +276,24 @@ func newHLSProxy() (*hlsProxy, error) {
 	if err != nil {
 		return nil, err
 	}
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   8 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 16,
+		MaxConnsPerHost:     16,
+		IdleConnTimeout:     60 * time.Second,
+		TLSHandshakeTimeout: 8 * time.Second,
+	}
 	p := &hlsProxy{
 		baseURL:  "http://" + ln.Addr().String(),
 		sessions: make(map[string]*hlsSession),
 		client: &http.Client{
-			Timeout: 12 * time.Second,
+			Timeout:   15 * time.Second,
+			Transport: transport,
 		},
 		ln: ln,
 	}
@@ -198,6 +313,12 @@ func (p *hlsProxy) Close() {
 	if p == nil {
 		return
 	}
+	p.mu.Lock()
+	for id, s := range p.sessions {
+		s.close()
+		delete(p.sessions, id)
+	}
+	p.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if p.srv != nil {
@@ -208,23 +329,61 @@ func (p *hlsProxy) Close() {
 	}
 }
 
+func (p *hlsProxy) runSessionPrefetcher(sess *hlsSession) {
+	for {
+		select {
+		case <-sess.ctx.Done():
+			return
+		case targetURL := <-sess.prefetchQ:
+			func() {
+				defer sess.finishPrefetch(targetURL)
+				if _, ok := sess.getCachedSegment(targetURL); ok {
+					return
+				}
+				pCtx, pCancel := context.WithTimeout(sess.ctx, 12*time.Second)
+				defer pCancel()
+				resp, err := p.fetchWithRetry(pCtx, targetURL, true, "")
+				if err != nil {
+					return
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+					return
+				}
+				data, err := io.ReadAll(io.LimitReader(resp.Body, maxPrefetchSegBytes+1))
+				if err != nil || len(data) == 0 || len(data) > maxPrefetchSegBytes {
+					return
+				}
+				ct := resp.Header.Get("Content-Type")
+				if ct == "" {
+					ct = "video/mp2t"
+				}
+				sess.putCachedSegment(targetURL, ct, data)
+			}()
+		}
+	}
+}
+
 func (p *hlsProxy) Register(upstreamURL string) string {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
 	sid := hex.EncodeToString(b)
 
+	sess := newHLSSession(strings.TrimSpace(upstreamURL))
 	p.mu.Lock()
 	// Keep session map bounded (keep latest 16 sessions)
 	if len(p.sessions) >= 16 {
-		for k := range p.sessions {
+		for k, old := range p.sessions {
+			old.close()
 			delete(p.sessions, k)
 			if len(p.sessions) < 12 {
 				break
 			}
 		}
 	}
-	p.sessions[sid] = newHLSSession(strings.TrimSpace(upstreamURL))
+	p.sessions[sid] = sess
 	p.mu.Unlock()
+	go p.runSessionPrefetcher(sess)
 
 	log.Printf("[HLS-PROXY] Oturum acildi: sid=%s upstream=%s", sid, redactLogURL(upstreamURL))
 	return fmt.Sprintf("%s/hls/%s/stream.m3u8", p.baseURL, sid)
@@ -292,9 +451,32 @@ func (p *hlsProxy) handleRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Only forward Range headers for media segments, NEVER for playlists (.m3u8/.m3u),
+	// because some CDNs respond 206 Partial Content with raw gzip bytes for ranged playlists.
+	rangeHdr := ""
+	if isSegment {
+		rangeHdr = r.Header.Get("Range")
+	}
+
+	// Serve full segment hits immediately from the per-session prefetch cache.
+	if isSegment && rangeHdr == "" && !strings.HasSuffix(lowerAction, ".key") {
+		if cached, ok := sess.getCachedSegment(targetURL); ok {
+			w.Header().Set("Content-Type", cached.contentType)
+			w.Header().Set("Content-Length", strconv.Itoa(len(cached.data)))
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(cached.data)
+			}
+			return
+		}
+	}
+
 	reqStart := time.Now()
-	resp, err := p.fetchWithRetry(r.Context(), targetURL, isSegment, r.Header.Get("Range"))
+	resp, err := p.fetchWithRetry(r.Context(), targetURL, isSegment, rangeHdr)
 	if err != nil {
+		if r.Context().Err() != nil || errors.Is(err, context.Canceled) {
+			return
+		}
 		log.Printf("[HLS-PROXY] 502 FETCH HATASI: sid=%s action=%s url=%s elapsed=%v err=%v",
 			sid, action, redactLogURL(targetURL), time.Since(reqStart).Round(time.Millisecond), redactLogText(err.Error()))
 		http.Error(w, err.Error(), http.StatusBadGateway)
@@ -338,8 +520,10 @@ func (p *hlsProxy) handleRequest(w http.ResponseWriter, r *http.Request) {
 		copied, copyErr := io.Copy(w, resp.Body)
 		dur := time.Since(reqStart)
 		if copyErr != nil {
-			log.Printf("[HLS-PROXY] Segment aktarma hatasi: sid=%s action=%s bytes=%d elapsed=%v err=%v",
-				sid, action, copied, dur.Round(time.Millisecond), copyErr)
+			if r.Context().Err() == nil && !isExpectedConnClose(copyErr) {
+				log.Printf("[HLS-PROXY] Segment aktarma hatasi: sid=%s action=%s bytes=%d elapsed=%v err=%v",
+					sid, action, copied, dur.Round(time.Millisecond), copyErr)
+			}
 		} else if dur > 2*time.Second {
 			log.Printf("[HLS-PROXY] YAVAS segment: sid=%s action=%s status=%d bytes=%d elapsed=%v url=%s",
 				sid, action, status, copied, dur.Round(time.Millisecond), redactLogURL(targetURL))
@@ -350,6 +534,9 @@ func (p *hlsProxy) handleRequest(w http.ResponseWriter, r *http.Request) {
 	// Read body (up to 4MB for playlists or peek)
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 	if err != nil {
+		if r.Context().Err() != nil || errors.Is(err, context.Canceled) {
+			return
+		}
 		log.Printf("[HLS-PROXY] 502 GOVDE OKUMA HATASI: sid=%s action=%s url=%s elapsed=%v err=%v",
 			sid, action, redactLogURL(targetURL), time.Since(reqStart).Round(time.Millisecond), err)
 		http.Error(w, err.Error(), http.StatusBadGateway)
@@ -358,6 +545,18 @@ func (p *hlsProxy) handleRequest(w http.ResponseWriter, r *http.Request) {
 	if dur := time.Since(reqStart); dur > 2*time.Second {
 		log.Printf("[HLS-PROXY] YAVAS playlist: sid=%s action=%s status=%d bytes=%d elapsed=%v url=%s",
 			sid, action, resp.StatusCode, len(body), dur.Round(time.Millisecond), redactLogURL(targetURL))
+	}
+
+	// Transparently decompress gzip playlists if upstream returned compressed bytes (e.g. CDN quirk).
+	if (len(body) >= 2 && body[0] == 0x1f && body[1] == 0x8b) ||
+		strings.Contains(strings.ToLower(resp.Header.Get("Content-Encoding")), "gzip") {
+		if gz, gzErr := gzip.NewReader(bytes.NewReader(body)); gzErr == nil {
+			dec, dErr := io.ReadAll(io.LimitReader(gz, 8*1024*1024))
+			_ = gz.Close()
+			if dErr == nil && len(dec) > 0 {
+				body = dec
+			}
+		}
 	}
 
 	// Strip UTF-8 BOM if present so FFmpeg's HLS demuxer always sees #EXTM3U at byte 0
@@ -378,7 +577,18 @@ func (p *hlsProxy) handleRequest(w http.ResponseWriter, r *http.Request) {
 		if finalBase == nil {
 			finalBase = parsed
 		}
-		rewritten := strings.TrimLeft(rewriteM3U8Playlist(string(cleanBody), finalBase, p.baseURL, sid, sess), "\r\n\t ")
+		rewritten, segURLs := rewriteM3U8PlaylistWithSegments(string(cleanBody), finalBase, p.baseURL, sid, sess)
+		rewritten = strings.TrimLeft(rewritten, "\r\n\t ")
+		// Prefetch the newest 2 segments in the background so slow CDNs never stall Stage-1 playback.
+		if len(segURLs) > 0 {
+			start := len(segURLs) - 2
+			if start < 0 {
+				start = 0
+			}
+			for _, u := range segURLs[start:] {
+				sess.enqueuePrefetch(u)
+			}
+		}
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Length", strconv.Itoa(len(rewritten)))
@@ -399,14 +609,26 @@ func (p *hlsProxy) handleRequest(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func isExpectedConnClose(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "wsasend") ||
+		strings.Contains(msg, "forcibly closed") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "connection reset") ||
+		errors.Is(err, context.Canceled)
+}
+
 func (p *hlsProxy) fetchWithRetry(ctx context.Context, targetURL string, isSegment bool, rangeHeader string) (*http.Response, error) {
 	attempts := 4
-	if isSegment {
-		attempts = 4
-	}
 	backoffs := []time.Duration{0, 250 * time.Millisecond, 500 * time.Millisecond, 1000 * time.Millisecond}
 	var lastErr error
 	for i := 0; i < attempts; i++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if i > 0 {
 			wait := backoffs[i]
 			select {
@@ -421,13 +643,18 @@ func (p *hlsProxy) fetchWithRetry(ctx context.Context, targetURL string, isSegme
 		}
 		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
 		req.Header.Set("Accept", "*/*")
-		if rangeHeader != "" {
+		if !isSegment {
+			req.Header.Set("Accept-Encoding", "identity")
+		} else if rangeHeader != "" {
 			req.Header.Set("Range", rangeHeader)
 		}
 		attemptStart := time.Now()
 		resp, err := p.client.Do(req)
 		elapsed := time.Since(attemptStart).Round(time.Millisecond)
 		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+				return nil, ctx.Err()
+			}
 			lastErr = err
 			if i+1 < attempts {
 				log.Printf("[HLS-PROXY] Yeniden deneme %d/%d (hata): elapsed=%v backoff=%v url=%s err=%v",
@@ -459,6 +686,12 @@ func (p *hlsProxy) fetchWithRetry(ctx context.Context, targetURL string, isSegme
 }
 
 func rewriteM3U8Playlist(content string, base *url.URL, proxyBase, sid string, sess *hlsSession) string {
+	rewritten, _ := rewriteM3U8PlaylistWithSegments(content, base, proxyBase, sid, sess)
+	return rewritten
+}
+
+func rewriteM3U8PlaylistWithSegments(content string, base *url.URL, proxyBase, sid string, sess *hlsSession) (string, []string) {
+	var segURLs []string
 	makeProxyURL := func(rawRef string, role hlsRefRole) string {
 		ref := strings.TrimSpace(rawRef)
 		if ref == "" {
@@ -471,6 +704,12 @@ func rewriteM3U8Playlist(content string, base *url.URL, proxyBase, sid string, s
 		resolved := base.ResolveReference(u)
 		if resolved.Scheme != "http" && resolved.Scheme != "https" {
 			return rawRef
+		}
+		if role == hlsRefSegment {
+			ext := strings.ToLower(path.Ext(resolved.Path))
+			if ext != ".m3u8" && ext != ".m3u" && ext != ".key" {
+				segURLs = append(segURLs, resolved.String())
+			}
 		}
 		if sess != nil {
 			return fmt.Sprintf("%s/hls/%s/%s", proxyBase, sid, sess.registerRef(resolved, role))
@@ -524,5 +763,5 @@ func rewriteM3U8Playlist(content string, base *url.URL, proxyBase, sid string, s
 		}
 		out = append(out, makeProxyURL(trimmed, role))
 	}
-	return strings.Join(out, "\n")
+	return strings.Join(out, "\n"), segURLs
 }

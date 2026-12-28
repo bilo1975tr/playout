@@ -64,6 +64,7 @@ type Engine interface {
 // Stage 1 (feederCmd) decodes/normalizes each clip, live URL, or filler into MPEG-TS;
 // Stage 2 (masterCmd) remains persistent across normal clips, burning continuous clock/ticker/overlays and tee-muxing outputs.
 type FFmpegEngine struct {
+	startMu         sync.Mutex
 	mu              sync.Mutex
 	cfg             config.MediaConfig
 	profile         domain.VideoProfile
@@ -877,7 +878,7 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 	}
 
 	baseFilter := fmt.Sprintf("[0:v]fps=%d,format=yuv420p,setsar=1[base]", fps)
-	const stage2AudioFilter = ";[0:a]aresample=async=1000:min_hard_comp=0.100000:first_pts=0[aout]"
+	const stage2AudioFilter = ";[0:a]aresample=48000:async=1000:min_hard_comp=0.100000:first_pts=0,asetpts=N/SR/TB[aout]"
 	var filterComplex, finalVideoLabel string
 	if !burnIn {
 		filterComplex = baseFilter + stage2AudioFilter
@@ -1042,6 +1043,11 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 		return nil
 	}
 
+	// Serialize Start/Stop transitions so concurrent RefreshLiveOverlays and Failover calls
+	// can never launch duplicate Stage-1 feeders, Stage-2 masters, or NDI senders.
+	e.startMu.Lock()
+	defer e.startMu.Unlock()
+
 	e.mu.Lock()
 	e.stopping = false
 	e.runSeq++
@@ -1074,6 +1080,7 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 	var oldMasterCancel context.CancelFunc
 	var oldMasterCmd *exec.Cmd
 	var oldMasterIn *io.PipeWriter
+	var newMasterSeq uint64
 	if needNewMaster {
 		oldMasterCancel = e.masterCancel
 		oldMasterCmd = e.masterCmd
@@ -1082,6 +1089,10 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 		e.masterCmd = nil
 		e.masterIn = nil
 		e.masterSig = ""
+		// Advance masterSeq BEFORE unlocking and killing oldMasterCmd so superviseMaster
+		// always sees replaced=true and never fires a false FAILOVER on planned restarts.
+		e.masterSeq++
+		newMasterSeq = e.masterSeq
 	}
 	curOutputs := append([]domain.OutputTarget(nil), e.outputs...)
 	curProfile := e.profile
@@ -1156,8 +1167,7 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 			e.mu.Unlock()
 			return fmt.Errorf("start master ffmpeg: %w", err)
 		}
-		e.masterSeq++
-		mSeq := e.masterSeq
+		mSeq := newMasterSeq
 		e.masterCmd = mCmd
 		e.masterCancel = mCancel
 		e.masterIn = pw
@@ -1516,6 +1526,7 @@ func (e *FFmpegEngine) pumpFeederAndWatch(
 
 	var pumpReadErr error
 	var pumpWriteErr error
+	var tsAlignCarry []byte
 	buf := make([]byte, 32*1024)
 	for {
 		readStart := time.Now()
@@ -1569,31 +1580,37 @@ func (e *FFmpegEngine) pumpFeederAndWatch(
 				stillActive := e.feederSeq == fSeq && e.masterIn == masterWriter && !e.stopping
 				e.mu.Unlock()
 				if stillActive {
-					wStart := time.Now()
-					_, wErr := masterWriter.Write(buf[:n])
-					wDur := time.Since(wStart)
-					wMs := wDur.Milliseconds()
-					dataMu.Lock()
-					if wMs > maxWriteMs {
-						maxWriteMs = wMs
-					}
-					shouldWarnWrite := wMs > 500 && time.Since(lastWriteWarn) > 2*time.Second
-					if shouldWarnWrite {
-						lastWriteWarn = time.Now()
-					}
-					dataMu.Unlock()
-					if shouldWarnWrite {
-						log.Printf("[STALL] Stage-2 pipe backpressure (master yavas tuketiyor): fSeq=%d item=%q writeMs=%d bytes=%d",
-							fSeq, req.Item.Title, wMs, n)
-					}
-					if wErr != nil {
-						pumpWriteErr = wErr
-						log.Printf("[STAGE1] Stage-2 pipe yazma hatasi: fSeq=%d pid=%d err=%v", fSeq, fCmd.Process.Pid, wErr)
-						fCancel()
-						if fCmd.Process != nil {
-							_ = fCmd.Process.Kill()
+					// Align writes strictly to 188-byte MPEG-TS packet boundaries (0x47 sync byte)
+					// so partial/corrupt packets never cross clip switch boundaries into Stage-2.
+					aligned, nextCarry := alignTSPackets(tsAlignCarry, buf[:n])
+					tsAlignCarry = nextCarry
+					if len(aligned) > 0 {
+						wStart := time.Now()
+						_, wErr := masterWriter.Write(aligned)
+						wDur := time.Since(wStart)
+						wMs := wDur.Milliseconds()
+						dataMu.Lock()
+						if wMs > maxWriteMs {
+							maxWriteMs = wMs
 						}
-						break
+						shouldWarnWrite := wMs > 500 && time.Since(lastWriteWarn) > 2*time.Second
+						if shouldWarnWrite {
+							lastWriteWarn = time.Now()
+						}
+						dataMu.Unlock()
+						if shouldWarnWrite {
+							log.Printf("[STALL] Stage-2 pipe backpressure (master yavas tuketiyor): fSeq=%d item=%q writeMs=%d bytes=%d",
+								fSeq, req.Item.Title, wMs, len(aligned))
+						}
+						if wErr != nil {
+							pumpWriteErr = wErr
+							log.Printf("[STAGE1] Stage-2 pipe yazma hatasi: fSeq=%d pid=%d err=%v", fSeq, fCmd.Process.Pid, wErr)
+							fCancel()
+							if fCmd.Process != nil {
+								_ = fCmd.Process.Kill()
+							}
+							break
+						}
 					}
 				}
 			}
@@ -1764,8 +1781,13 @@ func (e *FFmpegEngine) computeOverlaySignatureLocked(req PlayRequest) string {
 
 // Stop terminates both Stage-1 feeder and Stage-2 master FFmpeg processes cleanly.
 func (e *FFmpegEngine) Stop() error {
+	e.startMu.Lock()
+	defer e.startMu.Unlock()
+
 	e.mu.Lock()
 	e.stopping = true
+	e.feederSeq++
+	e.masterSeq++
 	fCancel := e.cancel
 	fCmd := e.cmd
 	mCancel := e.masterCancel
@@ -1963,6 +1985,47 @@ func doubleBitrate(rate string) string {
 		return s
 	}
 	return fmt.Sprintf("%d%s", val*2, suffix)
+}
+
+// alignTSPackets buffers incomplete trailing bytes and ensures every slice written
+// to the persistent Stage-2 pipe starts on a 0x47 sync byte and is a multiple of 188 bytes.
+func alignTSPackets(carry, chunk []byte) (aligned, nextCarry []byte) {
+	const pktLen = 188
+	var data []byte
+	if len(carry) > 0 {
+		data = make([]byte, len(carry)+len(chunk))
+		copy(data, carry)
+		copy(data[len(carry):], chunk)
+	} else {
+		data = chunk
+	}
+	start := 0
+	for start < len(data) {
+		if data[start] == 0x47 && (start+pktLen >= len(data) || data[start+pktLen] == 0x47) {
+			break
+		}
+		start++
+	}
+	if start >= len(data) {
+		// No sync byte found yet; keep at most pktLen-1 trailing bytes.
+		if len(data) > pktLen-1 {
+			data = data[len(data)-(pktLen-1):]
+		}
+		rem := make([]byte, len(data))
+		copy(rem, data)
+		return nil, rem
+	}
+	usable := ((len(data) - start) / pktLen) * pktLen
+	end := start + usable
+	if usable > 0 {
+		aligned = data[start:end]
+	}
+	if end < len(data) {
+		remLen := len(data) - end
+		nextCarry = make([]byte, remLen)
+		copy(nextCarry, data[end:])
+	}
+	return aligned, nextCarry
 }
 
 // tsPTSParser extracts monotonic 33-bit PES PTS timestamps (90kHz) from chunked 188-byte MPEG-TS streams.

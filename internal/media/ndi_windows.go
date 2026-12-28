@@ -179,6 +179,10 @@ func loadNDIDLL() (*ndiDLL, error) {
 	}
 	r1, _, err := inst.procInit.Call()
 	if r1&0xFF == 0 {
+		if errno, ok := err.(syscall.Errno); ok && errno == 0 {
+			log.Printf("[NDI] HATA: NDIlib_initialize basarisiz (%s)", path)
+			return nil, fmt.Errorf("NDIlib_initialize başarısız (CPU AVX/SSE4.2 veya NDI Runtime sürümünü kontrol edin)")
+		}
 		log.Printf("[NDI] HATA: NDIlib_initialize basarisiz (%s): %v", path, err)
 		return nil, fmt.Errorf("NDIlib_initialize başarısız (CPU AVX/SSE4.2 veya NDI Runtime sürümünü kontrol edin): %v", err)
 	}
@@ -298,6 +302,9 @@ func startNDISender(id, name string, udpPort, width, height, fps int, ffmpegBin 
 	handle, _, createErr := dll.procSendCreate.Call(uintptr(unsafe.Pointer(&createCfg)))
 	runtime.KeepAlive(nameC)
 	if handle == 0 {
+		if errno, ok := createErr.(syscall.Errno); ok && errno == 0 {
+			return nil, fmt.Errorf("NDIlib_send_create başarısız (%s)", name)
+		}
 		return nil, fmt.Errorf("NDIlib_send_create başarısız (%s): %v", name, createErr)
 	}
 
@@ -463,60 +470,33 @@ func (s *ndiSender) heartbeatLoop() {
 	}
 }
 
-// markStreamReadyAndWait aligns the initial t=0 NDI timecode across video and audio loops
-// so whichever pipe/socket delivers first waits briefly for its sibling stream.
-func (s *ndiSender) markStreamReadyAndWait(isVideo bool) int64 {
-	kind := "audio"
-	if isVideo {
-		kind = "video"
-	}
+// markVideoReady anchors the shared NDI t=0 timecode on the very first decoded video frame.
+// If audio already had to start after the safety fallback timeout, return that existing baseTC
+// and compute the starting video frame offset so A/V remain aligned.
+func (s *ndiSender) markVideoReady() (baseTC int64, startFrameIdx int64) {
+	nowTC := time.Now().UnixNano() / 100
 	s.syncMu.Lock()
-	if isVideo {
-		if !s.videoReady {
-			s.videoReady = true
-			close(s.videoReadyCh)
-		}
-	} else {
-		if !s.audioReady {
-			s.audioReady = true
-			close(s.audioReadyCh)
-		}
+	if !s.videoReady {
+		s.videoReady = true
+		close(s.videoReadyCh)
 	}
-	if s.baseTC != 0 {
-		tc := s.baseTC
-		s.syncMu.Unlock()
-		log.Printf("[NDI-SYNC] name=%s %s hazir (ortak baseTC=%d zaten secildi)", s.name, kind, tc)
-		return tc
-	}
-	otherCh := s.audioReadyCh
-	if !isVideo {
-		otherCh = s.videoReadyCh
-	}
-	s.syncMu.Unlock()
-
-	waitStart := time.Now()
-	timedOut := false
-	stopped := false
-	select {
-	case <-otherCh:
-	case <-s.doneCh:
-		stopped = true
-	case <-time.After(1500 * time.Millisecond):
-		timedOut = true
-	}
-	waitedMs := time.Since(waitStart).Milliseconds()
-
-	s.syncMu.Lock()
-	assigned := false
 	if s.baseTC == 0 {
-		s.baseTC = time.Now().UnixNano() / 100
-		assigned = true
+		s.baseTC = nowTC
+		s.syncMu.Unlock()
+		log.Printf("[NDI-SYNC] name=%s ilk video karesi alindi, ortak baseTC=%d secildi", s.name, nowTC)
+		return nowTC, 0
 	}
 	tc := s.baseTC
+	elapsed100ns := nowTC - tc
+	fps64 := int64(maxInt(1, s.fps))
+	var startIdx int64
+	if elapsed100ns > 0 {
+		startIdx = (elapsed100ns * fps64) / 10_000_000
+	}
 	s.syncMu.Unlock()
-	log.Printf("[NDI-SYNC] name=%s ilk akis=%s bekleme=%dms timeout=%v stopped=%v baseTC=%d (secen=%v)",
-		s.name, kind, waitedMs, timedOut, stopped, tc, assigned)
-	return tc
+	log.Printf("[NDI-SYNC] name=%s video gec hazir oldu, ortak baseTC=%d ile hizalandi (startFrame=%d offset=%dms)",
+		s.name, tc, startIdx, elapsed100ns/10000)
+	return tc, startIdx
 }
 
 func (s *ndiSender) videoLoop(r io.Reader) {
@@ -539,7 +519,7 @@ func (s *ndiSender) videoLoop(r io.Reader) {
 			return
 		}
 		if baseTC == 0 {
-			baseTC = s.markStreamReadyAndWait(true)
+			baseTC, frameIdx = s.markVideoReady()
 		} else {
 			shouldWarn := false
 			s.syncMu.Lock()
@@ -611,6 +591,8 @@ func (s *ndiSender) audioLoop(ln net.Listener) {
 	var baseTC int64
 	var totalSamples int64
 	var chunkIdx int64
+	var droppedLeadIn int64
+	var firstAudioAt time.Time
 	var lastGapWarn time.Time
 
 	for {
@@ -622,7 +604,34 @@ func (s *ndiSender) audioLoop(ln net.Listener) {
 			return
 		}
 		if baseTC == 0 {
-			baseTC = s.markStreamReadyAndWait(false)
+			if firstAudioAt.IsZero() {
+				firstAudioAt = time.Now()
+				s.syncMu.Lock()
+				if !s.audioReady {
+					s.audioReady = true
+					close(s.audioReadyCh)
+				}
+				s.syncMu.Unlock()
+			}
+			// Drain and discard lead-in audio chunks until video arrives and sets baseTC
+			// so audio never runs permanently ahead of video while TCP stays unblocked.
+			s.syncMu.Lock()
+			if s.baseTC != 0 {
+				baseTC = s.baseTC
+				s.syncMu.Unlock()
+				log.Printf("[NDI-SYNC] name=%s ses video ile hizalandi: atilanErkenPaket=%d bekleme=%dms baseTC=%d",
+					s.name, droppedLeadIn, time.Since(firstAudioAt).Milliseconds(), baseTC)
+			} else if time.Since(firstAudioAt) >= 5*time.Second {
+				s.baseTC = time.Now().UnixNano() / 100
+				baseTC = s.baseTC
+				s.syncMu.Unlock()
+				log.Printf("[NDI-SYNC] UYARI: name=%s 5sn icinde video gelmedi, ses kendi baseTC=%d ile baslatildi (atilanErkenPaket=%d)",
+					s.name, baseTC, droppedLeadIn)
+			} else {
+				s.syncMu.Unlock()
+				droppedLeadIn++
+				continue
+			}
 		} else {
 			shouldWarn := false
 			s.syncMu.Lock()

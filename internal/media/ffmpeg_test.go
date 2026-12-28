@@ -442,10 +442,54 @@ func TestExternalHLSM3U8RealtimePacingAndPTSReset(t *testing.T) {
 	for _, want := range []string{
 		"-analyzeduration 1000000 -probesize 1000000",
 		"-bufsize 9000k",
+		"asetpts=N/SR/TB",
 	} {
 		if !strings.Contains(mJoined, want) {
 			t.Errorf("expected Stage-2 master args to contain %q, got: %s", want, mJoined)
 		}
 	}
 }
+
+func TestAlignTSPacketsAndLogDedup(t *testing.T) {
+	const pktLen = 188
+	mkPkt := func(seq byte) []byte {
+		p := make([]byte, pktLen)
+		p[0] = 0x47
+		p[1] = seq
+		return p
+	}
+
+	// Leading garbage + 2 full packets + 50-byte tail split across two reads.
+	stream := append([]byte{0x00, 0x11, 0x22}, mkPkt(1)...)
+	stream = append(stream, mkPkt(2)...)
+	p3 := mkPkt(3)
+	part1 := append(stream, p3[:50]...)
+	part2 := p3[50:]
+
+	aligned1, carry1 := alignTSPackets(nil, part1)
+	if len(aligned1) != 2*pktLen {
+		t.Fatalf("expected %d aligned bytes in chunk 1, got %d", 2*pktLen, len(aligned1))
+	}
+	if aligned1[0] != 0x47 || aligned1[1] != 1 || aligned1[pktLen] != 0x47 || aligned1[pktLen+1] != 2 {
+		t.Fatalf("unexpected packet alignment in chunk 1")
+	}
+	if len(carry1) != 50 {
+		t.Fatalf("expected 50-byte carry, got %d", len(carry1))
+	}
+
+	aligned2, carry2 := alignTSPackets(carry1, part2)
+	if len(aligned2) != pktLen || aligned2[0] != 0x47 || aligned2[1] != 3 {
+		t.Fatalf("expected packet 3 aligned cleanly in chunk 2, got len=%d", len(aligned2))
+	}
+	if len(carry2) != 0 {
+		t.Fatalf("expected empty carry after complete packet, got %d", len(carry2))
+	}
+
+	sig1 := normalizeLogPattern("Non-monotonic DTS; previous: 2865152, current: 540; changing to 2865153")
+	sig2 := normalizeLogPattern("Non-monotonic DTS; previous: 2867953, current: 3340; changing to 2867954")
+	if sig1 != sig2 {
+		t.Fatalf("expected numeric DTS warnings to normalize to same signature: %q vs %q", sig1, sig2)
+	}
+}
+
 

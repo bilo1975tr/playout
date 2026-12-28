@@ -1,6 +1,8 @@
 package media
 
 import (
+	"bytes"
+	"compress/gzip"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -130,5 +132,61 @@ func TestHLSProxyRewritesMasterVariantAndSegments(t *testing.T) {
 	_ = resp4.Body.Close()
 	if resp4.StatusCode != http.StatusPartialContent || string(rangeBody) != "TS" {
 		t.Fatalf("expected 206 TS, got status %d body %q", resp4.StatusCode, string(rangeBody))
+	}
+}
+
+func TestHLSProxyStripsRangeAndDecompressesGzipPlaylist(t *testing.T) {
+	var sawRangeOnPlaylist bool
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/master.m3u8":
+			if r.Header.Get("Range") != "" {
+				sawRangeOnPlaylist = true
+				w.WriteHeader(http.StatusPartialContent)
+			}
+			var buf bytes.Buffer
+			gz := gzip.NewWriter(&buf)
+			_, _ = gz.Write([]byte("#EXTM3U\n#EXTINF:6.0,\nseg01.ts\n"))
+			_ = gz.Close()
+			w.Header().Set("Content-Type", "application/x-mpegurl")
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(buf.Bytes())
+		case "/seg01.ts":
+			w.Header().Set("Content-Type", "video/mp2t")
+			_, _ = io.WriteString(w, "GZIP_SEG_OK")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstreamSrv.Close()
+
+	px, err := newHLSProxy()
+	if err != nil {
+		t.Fatalf("newHLSProxy failed: %v", err)
+	}
+	defer px.Close()
+
+	localURL := px.Register(upstreamSrv.URL + "/master.m3u8")
+	req, err := http.NewRequest(http.MethodGet, localURL, nil)
+	if err != nil {
+		t.Fatalf("NewRequest failed: %v", err)
+	}
+	req.Header.Set("Range", "bytes=0-")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET gzip playlist failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	if sawRangeOnPlaylist {
+		t.Fatalf("expected proxy to strip Range header on playlist request")
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK for gzipped playlist, got %d body=%q", resp.StatusCode, string(body))
+	}
+	text := string(body)
+	if !strings.HasPrefix(text, "#EXTM3U") {
+		t.Fatalf("expected decompressed #EXTM3U playlist, got %q", text)
 	}
 }
