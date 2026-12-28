@@ -174,12 +174,13 @@ func main() {
 	log.Printf("============================================================")
 	log.Printf("[BOOT] pid=%d os=%s/%s cpu=%d go=%s cwd=%s config=%s",
 		os.Getpid(), runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), runtime.Version(), cwd, *configPath)
-	log.Printf("[BOOT] caps: ffmpeg=%v(bin=%s) yt-dlp=%v tee=%v nativeNDI=%v ndiRuntime=%v(path=%s) protocols=%v",
+	log.Printf("[BOOT] caps: ffmpeg=%v(bin=%s) yt-dlp=%v tee=%v nativeNDI=%v ndiRuntime=%v(path=%s) hwDecode=%v gpuEncoders=%v h264=%s h265=%s protocols=%v",
 		caps.FFmpegAvailable, cfg.Media.FFmpegBinary, caps.HasYtDlp, caps.HasTeeMuxer,
-		caps.HasNDI, caps.HasNDIRuntime, caps.NDIRuntimePath, caps.Protocols)
-	log.Printf("[BOOT] profile: res=%s fps=%d vbit=%s abit=%s preset=%s aspect=%s overlay_mode=%s stall_timeout=%ds",
+		caps.HasNDI, caps.HasNDIRuntime, caps.NDIRuntimePath, caps.HardwareDecode,
+		caps.VideoEncoders, caps.PreferredH264, caps.PreferredH265, caps.Protocols)
+	log.Printf("[BOOT] profile: res=%s fps=%d vbit=%s abit=%s codec=%s hw=%s preset=%s aspect=%s overlay_mode=%s stall_timeout=%ds",
 		cfg.Media.Resolution, cfg.Media.FPS, cfg.Media.VideoBitrate, cfg.Media.AudioBitrate,
-		cfg.Media.Preset, cfg.Media.AspectMode, cfg.Media.OverlayMode, cfg.Policy.StallTimeoutSec)
+		cfg.Media.VideoCodec, cfg.Media.HardwareAccel, cfg.Media.Preset, cfg.Media.AspectMode, cfg.Media.OverlayMode, cfg.Policy.StallTimeoutSec)
 
 	go func() {
 		if err := httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {

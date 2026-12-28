@@ -191,17 +191,19 @@ type OutputTarget struct {
 	BridgeURL string `json:"bridge_url,omitempty" yaml:"bridge_url,omitempty"`
 }
 
-// VideoProfile holds broadcast encoding resolution, framerate, bitrate, and aspect handling.
+// VideoProfile holds broadcast encoding resolution, framerate, bitrate, codec, hardware acceleration, and aspect handling.
 type VideoProfile struct {
-	Resolution   string `json:"resolution" yaml:"resolution"`
-	FPS          int    `json:"fps" yaml:"fps"`
-	VideoBitrate string `json:"video_bitrate" yaml:"video_bitrate"`
-	AudioBitrate string `json:"audio_bitrate" yaml:"audio_bitrate"`
-	Preset       string `json:"preset" yaml:"preset"`
-	AspectMode   string `json:"aspect_mode" yaml:"aspect_mode"` // fit | fill | stretch
+	Resolution    string `json:"resolution" yaml:"resolution"`
+	FPS           int    `json:"fps" yaml:"fps"`
+	VideoBitrate  string `json:"video_bitrate" yaml:"video_bitrate"`
+	AudioBitrate  string `json:"audio_bitrate" yaml:"audio_bitrate"`
+	Preset        string `json:"preset" yaml:"preset"`
+	AspectMode    string `json:"aspect_mode" yaml:"aspect_mode"`       // fit | fill | stretch
+	VideoCodec    string `json:"video_codec" yaml:"video_codec"`       // h264 | h265
+	HardwareAccel string `json:"hardware_accel" yaml:"hardware_accel"` // auto | nvenc | qsv | amf | cpu
 }
 
-// MediaCapabilities reports host FFmpeg / ingest tool support.
+// MediaCapabilities reports host FFmpeg / ingest tool / GPU encoder support.
 type MediaCapabilities struct {
 	FFmpegAvailable bool     `json:"ffmpeg_available"`
 	HasNDI          bool     `json:"has_ndi"`
@@ -210,6 +212,10 @@ type MediaCapabilities struct {
 	HasYtDlp        bool     `json:"has_yt_dlp"`
 	HasTeeMuxer     bool     `json:"has_tee_muxer"`
 	Protocols       []string `json:"protocols"`
+	VideoEncoders   []string `json:"video_encoders,omitempty"`
+	PreferredH264   string   `json:"preferred_h264,omitempty"`
+	PreferredH265   string   `json:"preferred_h265,omitempty"`
+	HardwareDecode  bool     `json:"hardware_decode,omitempty"`
 }
 
 // PSAMediaType distinguishes between full video/audio spots and lower-third PSAs per RTÜK rules.

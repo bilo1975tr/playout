@@ -323,3 +323,56 @@ func TestHLSProxyCachedRangeAndStripZeroRange(t *testing.T) {
 	}
 }
 
+func TestHLSProxySelectsVariantByProfileResolution(t *testing.T) {
+	master := strings.Join([]string{
+		"#EXTM3U",
+		`#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="TR",URI="audio.m3u8"`,
+		`#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=854x480,AUDIO="aud"`,
+		"480/index.m3u8",
+		`#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720,AUDIO="aud"`,
+		"720/index.m3u8",
+		`#EXT-X-STREAM-INF:BANDWIDTH=5500000,RESOLUTION=1920x1080,AUDIO="aud"`,
+		"1080/index.m3u8",
+		`#EXT-X-STREAM-INF:BANDWIDTH=18000000,RESOLUTION=3840x2160,AUDIO="aud"`,
+		"2160/index.m3u8",
+	}, "\n")
+
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		_, _ = io.WriteString(w, master)
+	}))
+	defer upstreamSrv.Close()
+
+	px, err := newHLSProxy()
+	if err != nil {
+		t.Fatalf("newHLSProxy failed: %v", err)
+	}
+	defer px.Close()
+
+	checkTarget := func(w, h int, expectRes, forbidRes string) {
+		t.Helper()
+		localURL := px.RegisterForProfile(upstreamSrv.URL+"/master.m3u8", w, h)
+		resp, err := http.Get(localURL)
+		if err != nil {
+			t.Fatalf("GET master (%dx%d) failed: %v", w, h, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		txt := string(body)
+		if !strings.Contains(txt, expectRes) {
+			t.Fatalf("target %dx%d expected variant %s in master:\n%s", w, h, expectRes, txt)
+		}
+		if strings.Contains(txt, forbidRes) {
+			t.Fatalf("target %dx%d should not include variant %s in master:\n%s", w, h, forbidRes, txt)
+		}
+		if !strings.Contains(txt, "#EXT-X-MEDIA:TYPE=AUDIO") {
+			t.Fatalf("expected audio media track preserved:\n%s", txt)
+		}
+	}
+
+	checkTarget(1920, 1080, "RESOLUTION=1920x1080", "RESOLUTION=3840x2160")
+	checkTarget(3840, 2160, "RESOLUTION=3840x2160", "RESOLUTION=1280x720")
+	checkTarget(1280, 720, "RESOLUTION=1280x720", "RESOLUTION=1920x1080")
+}
+
+

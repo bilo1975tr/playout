@@ -1647,8 +1647,8 @@ func (e *Engine) UpdateVideoProfile(p domain.VideoProfile) domain.PlayoutSnapsho
 	idx := e.currentIndex
 	e.mu.RUnlock()
 
-	log.Printf("[SCHED] Video profili guncellendi: %s@%dfps v=%s a=%s aspect=%s active=%v",
-		p.Resolution, p.FPS, p.VideoBitrate, p.AudioBitrate, p.AspectMode, active)
+	log.Printf("[SCHED] Video profili guncellendi: %s@%dfps v=%s a=%s codec=%s hw=%s aspect=%s active=%v",
+		p.Resolution, p.FPS, p.VideoBitrate, p.AudioBitrate, p.VideoCodec, p.HardwareAccel, p.AspectMode, active)
 	if active {
 		_ = e.startMediaForIndex(idx, false)
 	} else {

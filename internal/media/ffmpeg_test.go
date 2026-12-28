@@ -392,12 +392,13 @@ func TestTwoStageArgsTickerPhaseAndContentRules(t *testing.T) {
 func TestExternalHLSM3U8RealtimePacingAndPTSReset(t *testing.T) {
 	tmpDir := t.TempDir()
 	eng := NewFFmpegEngine(config.MediaConfig{
-		FFmpegBinary: "ffmpeg",
-		DryRunFFmpeg: true,
-		Resolution:   "1920x1080",
-		FPS:          25,
-		VideoBitrate: "4500k",
-		HLSDir:       tmpDir,
+		FFmpegBinary:  "ffmpeg",
+		DryRunFFmpeg:  true,
+		Resolution:    "1920x1080",
+		FPS:           25,
+		VideoBitrate:  "4500k",
+		HardwareAccel: "cpu",
+		HLSDir:        tmpDir,
 		Outputs: []domain.OutputTarget{
 			{ID: "hls", Name: "HLS", Type: "hls", Enabled: true, URL: filepath.Join(tmpDir, "live.m3u8")},
 		},
@@ -497,5 +498,51 @@ func TestAlignTSPacketsAndLogDedup(t *testing.T) {
 		t.Fatalf("expected numeric DTS warnings to normalize to same signature: %q vs %q", sig1, sig2)
 	}
 }
+
+func TestBuildVideoEncodeArgsGPUAndH265(t *testing.T) {
+	capsNV := domain.MediaCapabilities{
+		VideoEncoders: []string{"h264_nvenc", "hevc_nvenc", "h264_qsv"},
+	}
+
+	// 1. Auto selects NVENC H.264 for 1080p Stage-2
+	args, enc, warn := buildVideoEncodeArgs(capsNV, domain.VideoProfile{
+		VideoCodec:    "h264",
+		HardwareAccel: "auto",
+	}, 1920, 1080, 50, "8000k", "veryfast", []domain.OutputTarget{{Type: "ndi", Enabled: true}}, false)
+	if enc != "h264_nvenc" || warn != "" {
+		t.Fatalf("expected h264_nvenc with no warning, got enc=%s warn=%q", enc, warn)
+	}
+	if !strings.Contains(strings.Join(args, " "), "-c:v h264_nvenc -preset p4 -tune ll -zerolatency 1") {
+		t.Fatalf("unexpected NVENC args: %v", args)
+	}
+
+	// 2. H.265 with NDI/SRT succeeds with hevc_nvenc
+	_, enc2, warn2 := buildVideoEncodeArgs(capsNV, domain.VideoProfile{
+		VideoCodec:    "h265",
+		HardwareAccel: "auto",
+	}, 3840, 2160, 50, "35000k", "veryfast", []domain.OutputTarget{{Type: "srt", Enabled: true}}, false)
+	if enc2 != "hevc_nvenc" || warn2 != "" {
+		t.Fatalf("expected hevc_nvenc for 4K SRT, got enc=%s warn=%q", enc2, warn2)
+	}
+
+	// 3. H.265 with active YouTube RTMP target safely falls back to H.264 with warning
+	_, enc3, warn3 := buildVideoEncodeArgs(capsNV, domain.VideoProfile{
+		VideoCodec:    "h265",
+		HardwareAccel: "auto",
+	}, 1920, 1080, 30, "8000k", "veryfast", []domain.OutputTarget{{Type: "youtube", Enabled: true}}, false)
+	if enc3 != "h264_nvenc" || warn3 == "" {
+		t.Fatalf("expected H.264 fallback with warning when RTMP active, got enc=%s warn=%q", enc3, warn3)
+	}
+
+	// 4. 8K (7680x4320) exceeds h264_nvenc 4096px hardware cap -> auto-upgrades to hevc_nvenc
+	_, enc4, warn4 := buildVideoEncodeArgs(capsNV, domain.VideoProfile{
+		VideoCodec:    "h264",
+		HardwareAccel: "auto",
+	}, 7680, 4320, 30, "75000k", "veryfast", []domain.OutputTarget{{Type: "ndi", Enabled: true}}, false)
+	if enc4 != "hevc_nvenc" || warn4 == "" {
+		t.Fatalf("expected auto hevc_nvenc for 8K NDI, got enc=%s warn=%q", enc4, warn4)
+	}
+}
+
 
 

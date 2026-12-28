@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,9 +21,9 @@ const (
 	minYTCacheBytes = 64 * 1024
 )
 
-// ytCache pre-downloads upcoming YouTube/VOD items in the background at up to 1080p HD
+// ytCache pre-downloads upcoming YouTube/VOD items in the background up to the active broadcast profile height
 // (merging bestvideo + bestaudio into a local MKV via FFmpeg) so clip transitions are
-// seamless (~50ms), Full HD, and completely immune to googlevideo 403/buffering delays.
+// seamless (~50ms) and completely immune to googlevideo 403/buffering delays.
 type ytCache struct {
 	mu       sync.Mutex
 	dir      string
@@ -42,19 +43,30 @@ func newYTCache(hlsDir string) *ytCache {
 	}
 }
 
-func (c *ytCache) keyPath(rawURL string) (key string, finalPath string, tmpPath string) {
-	sum := sha1.Sum([]byte(strings.TrimSpace(rawURL)))
+func normalizeYTCacheHeight(maxHeight int) int {
+	if maxHeight <= 0 {
+		return 1080
+	}
+	if maxHeight < 480 {
+		return 480
+	}
+	return maxHeight
+}
+
+func (c *ytCache) keyPath(rawURL string, maxHeight int) (key string, finalPath string, tmpPath string) {
+	h := normalizeYTCacheHeight(maxHeight)
+	sum := sha1.Sum([]byte(strings.TrimSpace(rawURL) + fmt.Sprintf("|h=%d", h)))
 	key = hex.EncodeToString(sum[:12])
 	finalPath = filepath.Join(c.dir, key+".mkv")
 	tmpPath = filepath.Join(c.dir, key+".tmp.mkv")
 	return key, finalPath, tmpPath
 }
 
-func (c *ytCache) Lookup(rawURL string) (string, bool) {
+func (c *ytCache) Lookup(rawURL string, maxHeight int) (string, bool) {
 	if c == nil || strings.TrimSpace(rawURL) == "" {
 		return "", false
 	}
-	_, finalPath, _ := c.keyPath(rawURL)
+	_, finalPath, _ := c.keyPath(rawURL, maxHeight)
 	st, err := os.Stat(finalPath)
 	if err != nil || st.IsDir() || st.Size() < minYTCacheBytes {
 		return "", false
@@ -65,14 +77,15 @@ func (c *ytCache) Lookup(rawURL string) (string, bool) {
 	return finalPath, true
 }
 
-func (c *ytCache) Prewarm(ytBin, rawURL string) {
+func (c *ytCache) Prewarm(ytBin, rawURL string, maxHeight int) {
 	if c == nil || strings.TrimSpace(ytBin) == "" || strings.TrimSpace(rawURL) == "" {
 		return
 	}
-	if _, ok := c.Lookup(rawURL); ok {
+	h := normalizeYTCacheHeight(maxHeight)
+	if _, ok := c.Lookup(rawURL, h); ok {
 		return
 	}
-	key, finalPath, tmpPath := c.keyPath(rawURL)
+	key, finalPath, tmpPath := c.keyPath(rawURL, h)
 
 	c.mu.Lock()
 	if c.inFlight[key] {
@@ -92,9 +105,14 @@ func (c *ytCache) Prewarm(ytBin, rawURL string) {
 		_ = os.MkdirAll(c.dir, 0o755)
 		_ = os.Remove(tmpPath)
 
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		dlTimeout := 5 * time.Minute
+		if h > 1080 {
+			dlTimeout = 10 * time.Minute
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), dlTimeout)
 		defer cancel()
 
+		formatExpr := fmt.Sprintf("bv*[height<=%d][ext=mp4]+ba[ext=m4a]/bv*[height<=%d]+ba/b[height<=%d]/best", h, h, h)
 		args := append([]string{}, ytDlpRuntimeArgsForBin(ytBin)...)
 		args = append(args,
 			"--no-playlist",
@@ -102,7 +120,7 @@ func (c *ytCache) Prewarm(ytBin, rawURL string) {
 			"--no-progress",
 			"--no-part",
 			"--match-filter", "!is_live",
-			"-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/best",
+			"-f", formatExpr,
 			"--merge-output-format", "mkv",
 			"-o", tmpPath,
 			strings.TrimSpace(rawURL),

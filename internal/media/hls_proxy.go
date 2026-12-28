@@ -81,14 +81,16 @@ type cachedHLSSegment struct {
 }
 
 type hlsSession struct {
-	mu          sync.Mutex
-	rootURL     string
-	nextID      uint64
-	urlToName   map[string]string
-	nameToURL   map[string]string
-	nameToCache map[string]string
-	ring        []string
-	ringPos     int
+	mu           sync.Mutex
+	rootURL      string
+	targetWidth  int
+	targetHeight int
+	nextID       uint64
+	urlToName    map[string]string
+	nameToURL    map[string]string
+	nameToCache  map[string]string
+	ring         []string
+	ringPos      int
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -99,18 +101,24 @@ type hlsSession struct {
 }
 
 func newHLSSession(rootURL string) *hlsSession {
+	return newHLSSessionForProfile(rootURL, 0, 0)
+}
+
+func newHLSSessionForProfile(rootURL string, targetW, targetH int) *hlsSession {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &hlsSession{
-		rootURL:     rootURL,
-		urlToName:   make(map[string]string, 64),
-		nameToURL:   make(map[string]string, 64),
-		nameToCache: make(map[string]string, 64),
-		ring:        make([]string, 0, 128),
-		ctx:         ctx,
-		cancel:      cancel,
-		segCache:    make(map[string]*cachedHLSSegment, maxPrefetchEntries+1),
-		inflight:    make(map[string]chan struct{}, maxPrefetchEntries+1),
-		prefetchQ:   make(chan string, 12),
+		rootURL:      rootURL,
+		targetWidth:  targetW,
+		targetHeight: targetH,
+		urlToName:    make(map[string]string, 64),
+		nameToURL:    make(map[string]string, 64),
+		nameToCache:  make(map[string]string, 64),
+		ring:         make([]string, 0, 128),
+		ctx:          ctx,
+		cancel:       cancel,
+		segCache:     make(map[string]*cachedHLSSegment, maxPrefetchEntries+1),
+		inflight:     make(map[string]chan struct{}, maxPrefetchEntries+1),
+		prefetchQ:    make(chan string, 12),
 	}
 }
 
@@ -388,11 +396,15 @@ func (p *hlsProxy) runSessionPrefetcher(sess *hlsSession) {
 }
 
 func (p *hlsProxy) Register(upstreamURL string) string {
+	return p.RegisterForProfile(upstreamURL, 0, 0)
+}
+
+func (p *hlsProxy) RegisterForProfile(upstreamURL string, targetW, targetH int) string {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
 	sid := hex.EncodeToString(b)
 
-	sess := newHLSSession(strings.TrimSpace(upstreamURL))
+	sess := newHLSSessionForProfile(strings.TrimSpace(upstreamURL), targetW, targetH)
 	p.mu.Lock()
 	// Keep session map bounded (keep latest 16 sessions)
 	if len(p.sessions) >= 16 {
@@ -410,7 +422,7 @@ func (p *hlsProxy) Register(upstreamURL string) string {
 		go p.runSessionPrefetcher(sess)
 	}
 
-	log.Printf("[HLS-PROXY] Oturum acildi: sid=%s upstream=%s", sid, redactLogURL(upstreamURL))
+	log.Printf("[HLS-PROXY] Oturum acildi: sid=%s target=%dx%d upstream=%s", sid, targetW, targetH, redactLogURL(upstreamURL))
 	return fmt.Sprintf("%s/hls/%s/stream.m3u8", p.baseURL, sid)
 }
 
@@ -797,6 +809,9 @@ func rewriteM3U8PlaylistWithSegments(content string, base *url.URL, proxyBase, s
 	}
 
 	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+	if sess != nil && sess.targetWidth > 0 && sess.targetHeight > 0 {
+		lines = filterHLSMasterVariants(lines, sess.targetWidth, sess.targetHeight)
+	}
 	out := make([]string, 0, len(lines))
 	nextLineIsPlaylist := false
 	for _, line := range lines {
@@ -842,3 +857,122 @@ func rewriteM3U8PlaylistWithSegments(content string, base *url.URL, proxyBase, s
 	}
 	return strings.Join(out, "\n"), segURLs
 }
+
+var (
+	hlsResRe = regexp.MustCompile(`(?i)RESOLUTION=(\d+)x(\d+)`)
+	hlsBWRe  = regexp.MustCompile(`(?i)BANDWIDTH=(\d+)`)
+)
+
+// filterHLSMasterVariants narrows a multi-variant master playlist to the single best
+// #EXT-X-STREAM-INF variant that fits targetW x targetH (e.g., 720p/1080p/2K/4K/8K).
+func filterHLSMasterVariants(lines []string, targetW, targetH int) []string {
+	type variant struct {
+		infIdx int
+		uriIdx int
+		short  int
+		bw     int64
+	}
+	targetShort := targetW
+	if targetH < targetShort {
+		targetShort = targetH
+	}
+	if targetShort <= 0 {
+		return lines
+	}
+
+	var variants []variant
+	for i := 0; i < len(lines); i++ {
+		tr := strings.TrimSpace(lines[i])
+		if !strings.HasPrefix(tr, "#EXT-X-STREAM-INF:") {
+			continue
+		}
+		uriIdx := -1
+		for j := i + 1; j < len(lines); j++ {
+			cand := strings.TrimSpace(lines[j])
+			if cand == "" {
+				continue
+			}
+			if !strings.HasPrefix(cand, "#") {
+				uriIdx = j
+				break
+			}
+			if strings.HasPrefix(cand, "#EXT-X-STREAM-INF:") {
+				break
+			}
+		}
+		if uriIdx < 0 {
+			continue
+		}
+		shortSide := 0
+		if m := hlsResRe.FindStringSubmatch(tr); len(m) == 3 {
+			vw, _ := strconv.Atoi(m[1])
+			vh, _ := strconv.Atoi(m[2])
+			shortSide = vw
+			if vh < shortSide {
+				shortSide = vh
+			}
+		}
+		var bw int64
+		if m := hlsBWRe.FindStringSubmatch(tr); len(m) == 2 {
+			bw, _ = strconv.ParseInt(m[1], 10, 64)
+		}
+		variants = append(variants, variant{infIdx: i, uriIdx: uriIdx, short: shortSide, bw: bw})
+		i = uriIdx
+	}
+
+	if len(variants) <= 1 {
+		return lines
+	}
+
+	hasRes := false
+	for _, v := range variants {
+		if v.short > 0 {
+			hasRes = true
+			break
+		}
+	}
+	if !hasRes {
+		return lines
+	}
+
+	bestIdx := -1
+	for i, v := range variants {
+		if v.short <= 0 || v.short > targetShort {
+			continue
+		}
+		if bestIdx < 0 || v.short > variants[bestIdx].short || (v.short == variants[bestIdx].short && v.bw > variants[bestIdx].bw) {
+			bestIdx = i
+		}
+	}
+	// If every variant is higher than targetShort (e.g. profile=720p, stream only has 1080p+),
+	// pick the smallest available resolution so we minimize decode/scale cost.
+	if bestIdx < 0 {
+		for i, v := range variants {
+			if v.short <= 0 {
+				continue
+			}
+			if bestIdx < 0 || v.short < variants[bestIdx].short || (v.short == variants[bestIdx].short && v.bw < variants[bestIdx].bw) {
+				bestIdx = i
+			}
+		}
+	}
+	if bestIdx < 0 {
+		return lines
+	}
+
+	drop := make(map[int]bool, len(variants)*2)
+	for i, v := range variants {
+		if i != bestIdx {
+			drop[v.infIdx] = true
+			drop[v.uriIdx] = true
+		}
+	}
+	filtered := make([]string, 0, len(lines))
+	for i, ln := range lines {
+		if !drop[i] {
+			filtered = append(filtered, ln)
+		}
+	}
+	return filtered
+}
+

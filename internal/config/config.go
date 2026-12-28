@@ -44,8 +44,10 @@ type MediaConfig struct {
 	VideoBitrate     string                `yaml:"video_bitrate"`
 	AudioBitrate     string                `yaml:"audio_bitrate"`
 	Preset           string                `yaml:"preset"`
-	AspectMode       string                `yaml:"aspect_mode"`  // fit | fill | stretch
-	OverlayMode      string                `yaml:"overlay_mode"` // html5 | burnin
+	AspectMode       string                `yaml:"aspect_mode"`    // fit | fill | stretch
+	VideoCodec       string                `yaml:"video_codec"`    // h264 | h265
+	HardwareAccel    string                `yaml:"hardware_accel"` // auto | nvenc | qsv | amf | cpu
+	OverlayMode      string                `yaml:"overlay_mode"`   // html5 | burnin
 	FailoverSource   string                `yaml:"failover_source"`
 	MaxRestarts      int                   `yaml:"max_restarts"`
 	BootstrapSamples bool                  `yaml:"bootstrap_samples"`

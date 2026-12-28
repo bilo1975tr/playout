@@ -318,10 +318,12 @@ func startNDISender(id, name string, udpPort, width, height, fps int, ffmpegBin 
 	ctx, cancel := context.WithCancel(context.Background())
 	// fifo_size is in 188-byte TS packets (~24 MB) plus 4 MB OS socket buffer to prevent packet drops without excessive RAM.
 	inputURL := fmt.Sprintf("udp://127.0.0.1:%d?fifo_size=131072&buffer_size=4194304&overrun_nonfatal=1", udpPort)
-	vf := fmt.Sprintf("fps=%d,scale=%d:%d,format=uyvy422", fps, width, height)
+	vf := fmt.Sprintf("fps=%d,scale=%d:%d:flags=bilinear,format=uyvy422", fps, width, height)
 	args := []string{
 		"-hide_banner", "-loglevel", "warning",
-		"-fflags", "+genpts+discardcorrupt",
+		"-fflags", "+genpts+discardcorrupt+nobuffer",
+		"-flags", "low_delay",
+		"-threads", "0",
 		"-analyzeduration", "1000000", "-probesize", "1000000",
 		"-f", "mpegts", "-i", inputURL,
 		"-map", "0:v:0",

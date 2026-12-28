@@ -106,12 +106,14 @@ func NewFFmpegEngine(cfg config.MediaConfig) *FFmpegEngine {
 	cfg.FFmpegBinary = bin
 
 	profile := domain.VideoProfile{
-		Resolution:   fallbackStr(cfg.Resolution, "1920x1080"),
-		FPS:          fallbackInt(cfg.FPS, 25),
-		VideoBitrate: fallbackStr(cfg.VideoBitrate, "4500k"),
-		AudioBitrate: fallbackStr(cfg.AudioBitrate, "192k"),
-		Preset:       fallbackStr(cfg.Preset, "veryfast"),
-		AspectMode:   fallbackStr(cfg.AspectMode, "fit"),
+		Resolution:    fallbackStr(cfg.Resolution, "1920x1080"),
+		FPS:           fallbackInt(cfg.FPS, 25),
+		VideoBitrate:  fallbackStr(cfg.VideoBitrate, "4500k"),
+		AudioBitrate:  fallbackStr(cfg.AudioBitrate, "192k"),
+		Preset:        fallbackStr(cfg.Preset, "veryfast"),
+		AspectMode:    fallbackStr(cfg.AspectMode, "fit"),
+		VideoCodec:    fallbackStr(cfg.VideoCodec, "h264"),
+		HardwareAccel: fallbackStr(cfg.HardwareAccel, "auto"),
 	}
 
 	outputs := append([]domain.OutputTarget(nil), cfg.Outputs...)
@@ -162,8 +164,8 @@ func (e *FFmpegEngine) RefreshCapabilities() domain.MediaCapabilities {
 	e.caps = caps
 	e.health.Capabilities = caps
 	e.mu.Unlock()
-	log.Printf("[CAPS] Yenilendi: ffmpeg=%v yt-dlp=%v tee=%v nativeNDI=%v ndiRuntime=%v path=%q",
-		caps.FFmpegAvailable, caps.HasYtDlp, caps.HasTeeMuxer, caps.HasNDI, caps.HasNDIRuntime, caps.NDIRuntimePath)
+	log.Printf("[CAPS] Yenilendi: ffmpeg=%v yt-dlp=%v tee=%v nativeNDI=%v ndiRuntime=%v path=%q hwDecode=%v gpuEnc=%v",
+		caps.FFmpegAvailable, caps.HasYtDlp, caps.HasTeeMuxer, caps.HasNDI, caps.HasNDIRuntime, caps.NDIRuntimePath, caps.HardwareDecode, caps.VideoEncoders)
 	return caps
 }
 
@@ -316,6 +318,12 @@ func (e *FFmpegEngine) SetProfile(p domain.VideoProfile) {
 	}
 	if p.AspectMode != "" {
 		e.profile.AspectMode = p.AspectMode
+	}
+	if p.VideoCodec != "" {
+		e.profile.VideoCodec = strings.ToLower(strings.TrimSpace(p.VideoCodec))
+	}
+	if p.HardwareAccel != "" {
+		e.profile.HardwareAccel = strings.ToLower(strings.TrimSpace(p.HardwareAccel))
 	}
 	e.health.VideoProfile = e.profile
 }
@@ -582,18 +590,18 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 		return args, nil
 	}
 
-	// Single-output direct encoding (cleaner for standalone HLS/RTMP) vs Multi-output FFmpeg Tee Muxer
-	// 2s GOP + 2s HLS segments avoid NTFS thrashing, cut encoder CPU, and prevent browser preview stalls.
-	gop := maxInt(1, fps*2)
-	bufSize := doubleBitrate(vBitrate)
-	encodeArgs := []string{
-		"-c:v", "libx264", "-preset", preset, "-tune", "zerolatency", "-threads", "0",
-		"-g", fmt.Sprintf("%d", gop), "-keyint_min", fmt.Sprintf("%d", gop), "-sc_threshold", "0",
-		"-b:v", vBitrate, "-maxrate", vBitrate, "-bufsize", bufSize,
-		"-c:a", "aac", "-ac", "2", "-b:a", aBitrate, "-ar", "48000",
-		"-max_muxing_queue_size", "1024",
+	encodeArgs, _, encWarn := buildVideoEncodeArgs(caps, profile, width, height, fps, vBitrate, preset, enabled, false)
+	if encWarn != "" {
+		warnings = append(warnings, encWarn)
+		e.mu.Lock()
+		e.warnings = append([]string(nil), warnings...)
+		e.mu.Unlock()
 	}
 	args = append(args, encodeArgs...)
+	args = append(args,
+		"-c:a", "aac", "-ac", "2", "-b:a", aBitrate, "-ar", "48000",
+		"-max_muxing_queue_size", "2048",
+	)
 
 	if len(teeBranches) == 1 && enabled[0].Type == "hls" {
 		target := resolveOutputDest(enabled[0], hlsDir)
@@ -614,7 +622,7 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 		"-flags", "+global_header",
 		"-f", "tee",
 		"-use_fifo", "1",
-		"-fifo_options", "queue_size=512:drop_pkts_on_overflow=1:restart_with_keyframe=1:attempt_recovery=1:recovery_wait_time=1:recover_any_error=1",
+		"-fifo_options", "queue_size=1024:drop_pkts_on_overflow=1:restart_with_keyframe=1:attempt_recovery=1:recovery_wait_time=1:recover_any_error=1",
 		strings.Join(teeBranches, "|"),
 	)
 	return args, nil
@@ -731,11 +739,11 @@ func resolveOutputDest(o domain.OutputTarget, hlsDir string) string {
 func (e *FFmpegEngine) BuildFeederArgs(req PlayRequest, tsOffsetSec float64) ([]string, error) {
 	e.mu.Lock()
 	profile := e.profile
+	caps := e.caps
 	e.mu.Unlock()
 
 	width, height := parseResolution(profile.Resolution)
 	fps := fallbackInt(profile.FPS, 25)
-	gop := maxInt(1, fps*2)
 
 	args := []string{"-hide_banner", "-loglevel", "warning", "-y"}
 
@@ -834,9 +842,9 @@ func (e *FFmpegEngine) BuildFeederArgs(req PlayRequest, tsOffsetSec float64) ([]
 		args = append(args, "-map", "0:a?", "-af", "asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0")
 	}
 
+	stage1EncodeArgs, _, _ := buildVideoEncodeArgs(caps, profile, width, height, fps, "", "ultrafast", nil, true)
+	args = append(args, stage1EncodeArgs...)
 	args = append(args,
-		"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "21", "-threads", "0",
-		"-g", fmt.Sprintf("%d", gop), "-keyint_min", fmt.Sprintf("%d", gop), "-sc_threshold", "0",
 		"-c:a", "aac", "-ac", "2", "-b:a", "256k", "-ar", "48000",
 		"-muxpreload", "0", "-muxdelay", "0",
 		"-output_ts_offset", fmt.Sprintf("%.3f", math.Max(0, tsOffsetSec)),
@@ -942,14 +950,18 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 		return args, nil
 	}
 
-	gop := maxInt(1, fps*2)
-	bufSize := doubleBitrate(vBitrate)
+	encodeArgs, _, encWarn := buildVideoEncodeArgs(caps, profile, width, height, fps, vBitrate, preset, enabled, false)
+	if encWarn != "" {
+		warnings = append(warnings, encWarn)
+		log.Printf("[OUT] UYARI (Encoder): %s", redactLogText(encWarn))
+		e.mu.Lock()
+		e.warnings = append([]string(nil), warnings...)
+		e.mu.Unlock()
+	}
+	args = append(args, encodeArgs...)
 	args = append(args,
-		"-c:v", "libx264", "-preset", preset, "-tune", "zerolatency", "-threads", "0",
-		"-g", fmt.Sprintf("%d", gop), "-keyint_min", fmt.Sprintf("%d", gop), "-sc_threshold", "0",
-		"-b:v", vBitrate, "-maxrate", vBitrate, "-bufsize", bufSize,
 		"-c:a", "aac", "-ac", "2", "-b:a", aBitrate, "-ar", "48000",
-		"-max_muxing_queue_size", "1024",
+		"-max_muxing_queue_size", "2048",
 	)
 
 	if len(teeBranches) == 1 && enabled[0].Type == "hls" {
@@ -970,7 +982,7 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 		"-flags", "+global_header",
 		"-f", "tee",
 		"-use_fifo", "1",
-		"-fifo_options", "queue_size=512:drop_pkts_on_overflow=1:restart_with_keyframe=1:attempt_recovery=1:recovery_wait_time=1:recover_any_error=1",
+		"-fifo_options", "queue_size=1024:drop_pkts_on_overflow=1:restart_with_keyframe=1:attempt_recovery=1:recovery_wait_time=1:recover_any_error=1",
 		strings.Join(teeBranches, "|"),
 	)
 	return args, nil
@@ -978,12 +990,13 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 
 // Start runs playback using the continuous 2-stage FFmpeg pipeline so clip transitions keep VLC/HLS connected and ticker smooth.
 func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
+	profileW, profileH := parseResolution(e.Profile().Resolution)
 	var ytExecBin, ytSourceURL string
 	if !req.UseTestSrc && req.Item.Source != "" {
 		if !e.cfg.DryRunFFmpeg && e.resolver.Classify(req.Item.Source) == KindYouTube {
-			if cachedPath, ok := e.ensureYTCache().Lookup(req.Item.Source); ok {
-				// Already pre-cached in Full HD (1080p MKV): instant seamless local transition!
-				log.Printf("[MEDIA] YouTube onbellek kullaniliyor: %s -> %s", redactLogURL(req.Item.Source), cachedPath)
+			if cachedPath, ok := e.ensureYTCache().Lookup(req.Item.Source, profileH); ok {
+				// Already pre-cached up to active broadcast profile height: instant seamless local transition!
+				log.Printf("[MEDIA] YouTube onbellek kullaniliyor (%dp): %s -> %s", profileH, redactLogURL(req.Item.Source), cachedPath)
 				req.Item.Source = cachedPath
 			} else {
 				ytBin, err := exec.LookPath(fallbackStr(e.cfg.YtDlpBinary, "yt-dlp"))
@@ -994,9 +1007,9 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 					e.mu.Unlock()
 					return fmt.Errorf("YouTube/sosyal medya akışı için 'yt-dlp' aracı kurulu değil (%s)", req.Item.Source)
 				}
-				// Start background 1080p download for future replays/loops while immediately streaming HD HLS/combined pipe.
-				log.Printf("[MEDIA] YouTube canli pipe (yt-dlp) + arka plan indirme: %s", redactLogURL(req.Item.Source))
-				e.ensureYTCache().Prewarm(ytBin, req.Item.Source)
+				// Start background download at active profile height for future replays/loops while immediately streaming.
+				log.Printf("[MEDIA] YouTube canli pipe (yt-dlp max %dp) + arka plan indirme: %s", profileH, redactLogURL(req.Item.Source))
+				e.ensureYTCache().Prewarm(ytBin, req.Item.Source, profileH)
 				ytExecBin = ytBin
 				ytSourceURL = strings.TrimSpace(req.Item.Source)
 				req.Item.Source = "pipe:0"
@@ -1016,8 +1029,8 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 				if strings.HasPrefix(lowerSrc, "http://") || strings.HasPrefix(lowerSrc, "https://") {
 					if px := e.ensureHLSProxy(); px != nil {
 						orig := req.Item.Source
-						req.Item.Source = px.Register(req.Item.Source)
-						log.Printf("[MEDIA] HLS proxy atandi: %s -> %s", redactLogURL(orig), req.Item.Source)
+						req.Item.Source = px.RegisterForProfile(req.Item.Source, profileW, profileH)
+						log.Printf("[MEDIA] HLS proxy atandi (%dx%d): %s -> %s", profileW, profileH, redactLogURL(orig), req.Item.Source)
 					} else {
 						log.Printf("[MEDIA] UYARI: HLS proxy baslatilamadi, dogrudan baglanilacak: %s", redactLogURL(req.Item.Source))
 					}
@@ -1218,13 +1231,15 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 		if stallSec < 25 {
 			stallSec = 25
 		}
+		ytFmt := fmt.Sprintf("b[height<=%d][protocol^=m3u8]/b[height<=%d][vcodec!=none][acodec!=none]/bv*[height<=%d]+ba/b[vcodec!=none][acodec!=none]/best",
+			maxInt(480, profileH), maxInt(480, profileH), maxInt(480, profileH))
 		ytArgs := append([]string{}, ytDlpRuntimeArgsForBin(ytExecBin)...)
 		ytArgs = append(ytArgs,
 			"--no-playlist",
 			"--no-warnings",
 			"--no-progress",
 			"--no-part",
-			"-f", "b[height<=1080][protocol^=m3u8]/b[height<=1080][vcodec!=none][acodec!=none]/b[vcodec!=none][acodec!=none]/best",
+			"-f", ytFmt,
 			"-o", "-",
 			ytSourceURL,
 		)
@@ -1364,7 +1379,7 @@ func (e *FFmpegEngine) ensureYTCache() *ytCache {
 	return e.ytCache
 }
 
-// Prewarm downloads an upcoming YouTube/VOD item in the background at up to 1080p HD.
+// Prewarm downloads an upcoming YouTube/VOD item in the background up to the active broadcast resolution height.
 func (e *FFmpegEngine) Prewarm(sourceURL string) {
 	if e.cfg.DryRunFFmpeg || strings.TrimSpace(sourceURL) == "" {
 		return
@@ -1376,7 +1391,8 @@ func (e *FFmpegEngine) Prewarm(sourceURL string) {
 	if err != nil {
 		return
 	}
-	e.ensureYTCache().Prewarm(ytBin, sourceURL)
+	_, profileH := parseResolution(e.Profile().Resolution)
+	e.ensureYTCache().Prewarm(ytBin, sourceURL, profileH)
 }
 
 func (e *FFmpegEngine) readStderr(r io.ReadCloser, tag string) {
@@ -1753,7 +1769,7 @@ func (e *FFmpegEngine) superviseMaster(parentCtx context.Context, mCmd *exec.Cmd
 
 func (e *FFmpegEngine) computeOverlaySignatureLocked(req PlayRequest) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s|%d|%s|%s|%s|", e.profile.Resolution, e.profile.FPS, e.profile.Preset, e.profile.VideoBitrate, e.profile.AudioBitrate)
+	fmt.Fprintf(&b, "%s|%d|%s|%s|%s|%s|%s|", e.profile.Resolution, e.profile.FPS, e.profile.Preset, e.profile.VideoBitrate, e.profile.AudioBitrate, e.profile.VideoCodec, e.profile.HardwareAccel)
 	for _, o := range e.outputs {
 		if o.Enabled {
 			fmt.Fprintf(&b, "%s:%s:%s:%s:%s|", o.ID, o.Type, o.URL, o.BridgeURL, o.StreamKey)
@@ -1868,20 +1884,72 @@ func (e *FFmpegEngine) cleanStaleHLSOutputsLocked() {
 	}
 }
 
-// DetectCapabilities inspects local FFmpeg and yt-dlp support.
+// DetectCapabilities inspects local FFmpeg, GPU hardware encoders (NVENC/QSV/AMF), and yt-dlp support.
 func DetectCapabilities(ffmpegBin, ytDlpBin string) domain.MediaCapabilities {
+	ff := fallbackStr(ffmpegBin, "ffmpeg")
 	caps := domain.MediaCapabilities{
 		Protocols: []string{"file", "rtmp", "rtmps", "srt", "udp", "rtsp", "http", "https", "hls"},
 	}
-	if _, err := exec.LookPath(fallbackStr(ffmpegBin, "ffmpeg")); err == nil {
+	if _, err := exec.LookPath(ff); err == nil {
 		caps.FFmpegAvailable = true
-		capCmd := exec.Command(fallbackStr(ffmpegBin, "ffmpeg"), "-hide_banner", "-formats")
+		capCmd := exec.Command(ff, "-hide_banner", "-formats")
 		proc.HideWindow(capCmd)
 		if out, err := capCmd.CombinedOutput(); err == nil {
 			text := string(out)
 			caps.HasNDI = strings.Contains(text, "libndi_newtek")
 			caps.HasTeeMuxer = strings.Contains(text, " tee ")
 		}
+
+		hwCmd := exec.Command(ff, "-hide_banner", "-hwaccels")
+		proc.HideWindow(hwCmd)
+		if hwOut, err := hwCmd.CombinedOutput(); err == nil {
+			hwText := strings.ToLower(string(hwOut))
+			if strings.Contains(hwText, "cuda") || strings.Contains(hwText, "d3d11va") || strings.Contains(hwText, "qsv") || strings.Contains(hwText, "dxva2") {
+				caps.HardwareDecode = true
+			}
+		}
+
+		encCmd := exec.Command(ff, "-hide_banner", "-encoders")
+		proc.HideWindow(encCmd)
+		if encOut, err := encCmd.CombinedOutput(); err == nil {
+			encText := string(encOut)
+			candidates := []string{"h264_nvenc", "hevc_nvenc", "h264_qsv", "hevc_qsv", "h264_amf", "hevc_amf"}
+			var present []string
+			for _, c := range candidates {
+				if strings.Contains(encText, c) {
+					present = append(present, c)
+				}
+			}
+			if len(present) > 0 {
+				results := make([]bool, len(present))
+				var wg sync.WaitGroup
+				for i, enc := range present {
+					wg.Add(1)
+					go func(idx int, codec string) {
+						defer wg.Done()
+						ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+						defer cancel()
+						probe := exec.CommandContext(ctx, ff,
+							"-hide_banner", "-loglevel", "error",
+							"-f", "lavfi", "-i", "color=black:s=640x360:d=0.04",
+							"-frames:v", "1", "-c:v", codec, "-f", "null", "-",
+						)
+						proc.HideWindow(probe)
+						if err := probe.Run(); err == nil {
+							results[idx] = true
+						}
+					}(i, enc)
+				}
+				wg.Wait()
+				for i, ok := range results {
+					if ok {
+						caps.VideoEncoders = append(caps.VideoEncoders, present[i])
+					}
+				}
+			}
+		}
+		caps.PreferredH264 = pickPreferredEncoder(caps.VideoEncoders, false)
+		caps.PreferredH265 = pickPreferredEncoder(caps.VideoEncoders, true)
 	}
 	if _, err := exec.LookPath(fallbackStr(ytDlpBin, "yt-dlp")); err == nil {
 		caps.HasYtDlp = true
@@ -1895,6 +1963,233 @@ func DetectCapabilities(ffmpegBin, ytDlpBin string) domain.MediaCapabilities {
 		caps.Protocols = append(caps.Protocols, "ndi")
 	}
 	return caps
+}
+
+func hasVerifiedEncoder(caps domain.MediaCapabilities, name string) bool {
+	for _, e := range caps.VideoEncoders {
+		if e == name {
+			return true
+		}
+	}
+	return false
+}
+
+func pickPreferredEncoder(encoders []string, wantH265 bool) string {
+	order := []string{"h264_nvenc", "h264_qsv", "h264_amf"}
+	fallback := "libx264"
+	if wantH265 {
+		order = []string{"hevc_nvenc", "hevc_qsv", "hevc_amf"}
+		fallback = "libx265"
+	}
+	for _, want := range order {
+		for _, have := range encoders {
+			if have == want {
+				return want
+			}
+		}
+	}
+	return fallback
+}
+
+func hasRTMPOutputTarget(outputs []domain.OutputTarget) bool {
+	for _, o := range outputs {
+		if !o.Enabled {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(o.Type)) {
+		case "youtube", "facebook", "twitch", "rtmp":
+			return true
+		}
+	}
+	return false
+}
+
+func stage1BitrateForSize(width, height int) (target, maxRate, bufSize string) {
+	pixels := width * height
+	switch {
+	case pixels > 3840*2160:
+		return "90000k", "120000k", "180000k"
+	case pixels > 2560*1440:
+		return "45000k", "60000k", "90000k"
+	case pixels > 1920*1080:
+		return "28000k", "36000k", "56000k"
+	default:
+		return "16000k", "22000k", "32000k"
+	}
+}
+
+// buildVideoEncodeArgs resolves CPU or GPU (NVENC/QSV/AMF) video encoder arguments for Stage-1 and Stage-2.
+func buildVideoEncodeArgs(caps domain.MediaCapabilities, profile domain.VideoProfile, width, height, fps int, vBitrate, preset string, outputs []domain.OutputTarget, isStage1 bool) ([]string, string, string) {
+	gop := maxInt(1, fps*2)
+	gopStr := fmt.Sprintf("%d", gop)
+	codec := strings.ToLower(strings.TrimSpace(profile.VideoCodec))
+	if codec == "hevc" {
+		codec = "h265"
+	}
+	if codec != "h265" {
+		codec = "h264"
+	}
+
+	hw := strings.ToLower(strings.TrimSpace(profile.HardwareAccel))
+	if hw == "" {
+		hw = "auto"
+	}
+
+	var warnings []string
+	if !isStage1 && codec == "h265" && hasRTMPOutputTarget(outputs) {
+		codec = "h264"
+		warnings = append(warnings, "H.265 (HEVC) seçili ancak aktif RTMP/YouTube/Facebook/Twitch çıkışları H.264 gerektirir; uyumluluk için H.264 kullanılıyor.")
+	}
+	if isStage1 {
+		// Stage-1 internal pipe uses fast H.264 unless >4K where h264_nvenc hardware limit (4096px) requires HEVC/CPU.
+		codec = "h264"
+		if (width > 4096 || height > 4096) && hw != "cpu" && hasVerifiedEncoder(caps, "hevc_nvenc") {
+			codec = "h265"
+		}
+	}
+
+	tooWideForH264NVENC := width > 4096 || height > 4096
+	tooWideForGPU := width > 8192 || height > 8192
+
+	if !isStage1 && tooWideForGPU && hw != "cpu" {
+		warnings = append(warnings, fmt.Sprintf("%dx%d çözünürlüğü GPU kodlayıcıların 8192px sınırını aşıyor; CPU kodlayıcıya geçiliyor.", width, height))
+		hw = "cpu"
+	} else if !isStage1 && tooWideForH264NVENC && codec == "h264" && (hw == "nvenc" || (hw == "auto" && hasVerifiedEncoder(caps, "h264_nvenc"))) {
+		if hasVerifiedEncoder(caps, "hevc_nvenc") && !hasRTMPOutputTarget(outputs) {
+			codec = "h265"
+			warnings = append(warnings, fmt.Sprintf("%dx%d için H.264 NVENC (max 4096px) aşıldı; otomatik H.265 NVENC kullanılıyor.", width, height))
+		}
+	}
+
+	chosen := ""
+	pickBackend := func(backend string, wantH265 bool) string {
+		switch backend {
+		case "nvenc":
+			if wantH265 && hasVerifiedEncoder(caps, "hevc_nvenc") && !tooWideForGPU {
+				return "hevc_nvenc"
+			}
+			if !wantH265 && hasVerifiedEncoder(caps, "h264_nvenc") && !tooWideForH264NVENC {
+				return "h264_nvenc"
+			}
+		case "qsv":
+			if wantH265 && hasVerifiedEncoder(caps, "hevc_qsv") && !tooWideForGPU {
+				return "hevc_qsv"
+			}
+			if !wantH265 && hasVerifiedEncoder(caps, "h264_qsv") && !tooWideForGPU {
+				return "h264_qsv"
+			}
+		case "amf":
+			if wantH265 && hasVerifiedEncoder(caps, "hevc_amf") && !tooWideForGPU {
+				return "hevc_amf"
+			}
+			if !wantH265 && hasVerifiedEncoder(caps, "h264_amf") && !tooWideForGPU {
+				return "h264_amf"
+			}
+		}
+		return ""
+	}
+
+	wantH265 := codec == "h265"
+	switch hw {
+	case "cpu":
+		if wantH265 {
+			chosen = "libx265"
+		} else {
+			chosen = "libx264"
+		}
+	case "nvenc", "qsv", "amf":
+		chosen = pickBackend(hw, wantH265)
+		if chosen == "" {
+			if !isStage1 {
+				warnings = append(warnings, fmt.Sprintf("Seçilen GPU kodlayıcı (%s) bu sistemde/çözünürlükte kullanılamıyor; CPU kodlayıcıya düşülüyor.", strings.ToUpper(hw)))
+			}
+			if wantH265 {
+				chosen = "libx265"
+			} else {
+				chosen = "libx264"
+			}
+		}
+	default: // "auto"
+		for _, b := range []string{"nvenc", "qsv", "amf"} {
+			if c := pickBackend(b, wantH265); c != "" {
+				chosen = c
+				break
+			}
+		}
+		if chosen == "" {
+			if wantH265 {
+				chosen = "libx265"
+			} else {
+				chosen = "libx264"
+			}
+		}
+	}
+
+	if isStage1 {
+		s1Bit, s1Max, s1Buf := stage1BitrateForSize(width, height)
+		switch chosen {
+		case "h264_nvenc", "hevc_nvenc":
+			return []string{
+				"-c:v", chosen, "-preset", "p1", "-tune", "ll", "-zerolatency", "1",
+				"-rc", "vbr", "-cq", "19", "-bf", "0", "-g", gopStr, "-keyint_min", gopStr,
+				"-b:v", s1Bit, "-maxrate", s1Max, "-bufsize", s1Buf,
+			}, chosen, strings.Join(warnings, " ")
+		case "h264_qsv", "hevc_qsv":
+			return []string{
+				"-c:v", chosen, "-preset", "veryfast", "-look_ahead", "0", "-global_quality", "19",
+				"-bf", "0", "-g", gopStr, "-keyint_min", gopStr,
+			}, chosen, strings.Join(warnings, " ")
+		case "h264_amf", "hevc_amf":
+			return []string{
+				"-c:v", chosen, "-usage", "ultralowlatency", "-quality", "speed", "-rc", "cqp",
+				"-qp_i", "19", "-qp_p", "19", "-bf", "0", "-g", gopStr,
+			}, chosen, strings.Join(warnings, " ")
+		default:
+			return []string{
+				"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "19", "-threads", "0",
+				"-g", gopStr, "-keyint_min", gopStr, "-sc_threshold", "0",
+			}, "libx264", strings.Join(warnings, " ")
+		}
+	}
+
+	bufSize := doubleBitrate(vBitrate)
+	switch chosen {
+	case "h264_nvenc", "hevc_nvenc":
+		return []string{
+			"-c:v", chosen, "-preset", "p4", "-tune", "ll", "-zerolatency", "1",
+			"-rc", "cbr", "-bf", "0", "-g", gopStr, "-keyint_min", gopStr,
+			"-b:v", vBitrate, "-maxrate", vBitrate, "-bufsize", bufSize,
+		}, chosen, strings.Join(warnings, " ")
+	case "h264_qsv", "hevc_qsv":
+		return []string{
+			"-c:v", chosen, "-preset", "veryfast", "-look_ahead", "0",
+			"-bf", "0", "-g", gopStr, "-keyint_min", gopStr,
+			"-b:v", vBitrate, "-maxrate", vBitrate, "-bufsize", bufSize,
+		}, chosen, strings.Join(warnings, " ")
+	case "h264_amf", "hevc_amf":
+		return []string{
+			"-c:v", chosen, "-usage", "ultralowlatency", "-quality", "speed", "-rc", "cbr",
+			"-bf", "0", "-g", gopStr, "-keyint_min", gopStr,
+			"-b:v", vBitrate, "-maxrate", vBitrate, "-bufsize", bufSize,
+		}, chosen, strings.Join(warnings, " ")
+	case "libx265":
+		cpuPreset := "ultrafast"
+		if preset == "superfast" || preset == "veryfast" || preset == "ultrafast" {
+			cpuPreset = preset
+		}
+		return []string{
+			"-c:v", "libx265", "-preset", cpuPreset, "-tune", "zerolatency", "-threads", "0",
+			"-bf", "0", "-g", gopStr, "-keyint_min", gopStr,
+			"-x265-params", "open-gop=0:scenecut=0:repeat-headers=1",
+			"-b:v", vBitrate, "-maxrate", vBitrate, "-bufsize", bufSize,
+		}, chosen, strings.Join(warnings, " ")
+	default:
+		return []string{
+			"-c:v", "libx264", "-preset", fallbackStr(preset, "veryfast"), "-tune", "zerolatency", "-threads", "0",
+			"-g", gopStr, "-keyint_min", gopStr, "-sc_threshold", "0",
+			"-b:v", vBitrate, "-maxrate", vBitrate, "-bufsize", bufSize,
+		}, "libx264", strings.Join(warnings, " ")
+	}
 }
 
 func logoCoords(l domain.LogoConfig, width, height int) (string, string) {
@@ -2481,7 +2776,7 @@ func buildBroadcastFilterComplex(baseFilter string, width, height, logoInputIdx 
 				outLabel := fmt.Sprintf("vlogo%d", stepSeq)
 				chains = append(chains,
 					fmt.Sprintf("[%d:v]scale=%d:-1,format=rgba,colorchannelmixer=aa=%.2f[%s]", logoInputIdx, scaleW, opacity, logoTmp),
-					fmt.Sprintf("[%s][%s]overlay=%s:%s[%s]", curLabel, logoTmp, xExpr, yExpr, outLabel),
+					fmt.Sprintf("[%s][%s]overlay=%s:%s:eval=init[%s]", curLabel, logoTmp, xExpr, yExpr, outLabel),
 				)
 				curLabel = outLabel
 			}

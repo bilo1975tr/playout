@@ -1049,9 +1049,11 @@
           <div class="sm:col-span-4">
             <label class="block text-xs text-slate-400 mb-1">Önayar</label>
             <select id="prof-res-preset" class="field">
-              <option value="1920x1080">1920x1080 (Full HD)</option>
               <option value="1280x720">1280x720 (HD 720p)</option>
+              <option value="1920x1080">1920x1080 (Full HD / 1K)</option>
+              <option value="2560x1440">2560x1440 (2K QHD)</option>
               <option value="3840x2160">3840x2160 (4K UHD)</option>
+              <option value="7680x4320">7680x4320 (8K UHD - GPU Önerilir)</option>
               <option value="1080x1920">1080x1920 (Dikey 9:16)</option>
               <option value="854x480">854x480 (SD 480p)</option>
               <option value="custom">Özel</option>
@@ -1066,8 +1068,8 @@
             <select id="prof-fps" class="field mono">
               <option value="25">25 fps (PAL)</option>
               <option value="30">30 fps</option>
-              <option value="50">50 fps</option>
-              <option value="60">60 fps</option>
+              <option value="50">50 fps (Akıcı Ticker/NDI)</option>
+              <option value="60">60 fps (Akıcı Ticker/NDI)</option>
             </select>
           </div>
           <div class="sm:col-span-3">
@@ -1079,12 +1081,32 @@
             <input id="prof-abit" class="field mono" value="192k" />
           </div>
           <div class="sm:col-span-3">
+            <label class="block text-xs text-slate-400 mb-1">Video Codec</label>
+            <select id="prof-codec" class="field">
+              <option value="h264">H.264 / AVC (RTMP + HLS + NDI)</option>
+              <option value="h265">H.265 / HEVC (SRT/UDP/8K)</option>
+            </select>
+          </div>
+          <div class="sm:col-span-3">
+            <label class="block text-xs text-slate-400 mb-1">Donanım Kodlayıcı</label>
+            <select id="prof-hwaccel" class="field">
+              <option value="auto">Otomatik GPU (NVENC/QSV/AMF → CPU)</option>
+              <option value="nvenc">NVIDIA NVENC (GPU)</option>
+              <option value="qsv">Intel QuickSync (QSV)</option>
+              <option value="amf">AMD AMF (GPU)</option>
+              <option value="cpu">İşlemci (CPU x264/x265)</option>
+            </select>
+          </div>
+          <div class="sm:col-span-4">
             <label class="block text-xs text-slate-400 mb-1">Ölçekleme</label>
             <select id="prof-aspect" class="field">
               <option value="fit">Sığdır (Pad)</option>
               <option value="fill">Doldur (Crop)</option>
               <option value="stretch">Esnet</option>
             </select>
+          </div>
+          <div class="sm:col-span-5 flex items-end">
+            <div class="text-[11px] text-slate-400 leading-snug">YouTube ve .m3u8 kaynaklar seçilen çözünürlüğe göre otomatik çekilir; RTMP yayınları için H.264 önerilir.</div>
           </div>
           <div class="sm:col-span-3 flex items-end">
             <button type="submit" class="btn btn-primary w-full">Profili Uygula</button>
@@ -1894,9 +1916,10 @@
     function renderState(s) {
       latestState = s;
       const fps = s.video_profile?.fps || 25;
+      const vCodec = (s.video_profile?.video_codec || 'h264').toUpperCase();
 
       document.getElementById('channel-label').textContent = s.channel_name || 'BIO TV HD';
-      document.getElementById('profile-label').textContent = s.video_profile ? `${s.video_profile.resolution} · ${fps}fps` : '1920x1080';
+      document.getElementById('profile-label').textContent = s.video_profile ? `${s.video_profile.resolution} · ${fps}fps · ${vCodec}` : '1920x1080';
 
       const stEl = document.getElementById('state-text');
       stEl.textContent = s.state;
@@ -1974,8 +1997,11 @@
 
       // Capabilities
       const caps = s.media_health?.capabilities || {};
+      const gpuEncList = Array.isArray(caps.video_encoders) ? caps.video_encoders : [];
+      const gpuLabel = gpuEncList.length > 0 ? gpuEncList.join(', ') : 'CPU (libx264)';
       document.getElementById('caps-banner').innerHTML = `
         <span>FFmpeg: <strong class="${caps.ffmpeg_available ? 'text-emerald-400' : 'text-red-400'}">${caps.ffmpeg_available ? 'Hazır' : 'Yok'}</strong></span>
+        <span>GPU Kodlayıcı: <strong class="${gpuEncList.length > 0 ? 'text-emerald-400' : 'text-slate-300'}">${esc(gpuLabel)}</strong></span>
         <span>Multi-Output Tee: <strong class="${caps.has_tee_muxer ? 'text-emerald-400' : 'text-amber-400'}">${caps.has_tee_muxer ? 'Aktif' : 'Yok'}</strong></span>
         <span>NDI SDK: <strong class="${caps.has_ndi ? 'text-emerald-400' : 'text-amber-400'}">${caps.has_ndi ? 'Kurulu' : 'Bridge'}</strong></span>
         <span>YouTube (yt-dlp): <strong class="${caps.has_yt_dlp ? 'text-emerald-400' : 'text-amber-400'}">${caps.has_yt_dlp ? 'Kurulu' : 'Yok'}</strong></span>`;
@@ -1989,6 +2015,8 @@
         document.getElementById('prof-vbit').value = s.video_profile.video_bitrate || '4500k';
         document.getElementById('prof-abit').value = s.video_profile.audio_bitrate || '192k';
         document.getElementById('prof-aspect').value = s.video_profile.aspect_mode || 'fit';
+        document.getElementById('prof-codec').value = s.video_profile.video_codec || 'h264';
+        document.getElementById('prof-hwaccel').value = s.video_profile.hardware_accel || 'auto';
       }
 
       if (!outputsSyncedOnce && s.outputs) {
@@ -3160,8 +3188,26 @@
     };
 
     // Outputs, SCTE-35, Weather, Reports
+    const recommendedBitrateByRes = {
+      '854x480': '2000k',
+      '1280x720': '4000k',
+      '1920x1080': '8000k',
+      '1080x1920': '8000k',
+      '2560x1440': '16000k',
+      '3840x2160': '35000k',
+      '7680x4320': '75000k',
+    };
     document.getElementById('prof-res-preset').onchange = (ev) => {
-      if (ev.target.value !== 'custom') document.getElementById('prof-res').value = ev.target.value;
+      const val = ev.target.value;
+      if (val !== 'custom') {
+        document.getElementById('prof-res').value = val;
+        const vbitEl = document.getElementById('prof-vbit');
+        const curVbit = (vbitEl.value || '').trim().toLowerCase();
+        const presetDefaults = ['2000k', '3500k', '4000k', '4500k', '6000k', '8000k', '12000k', '16000k', '35000k', '75000k'];
+        if (recommendedBitrateByRes[val] && (!curVbit || presetDefaults.includes(curVbit))) {
+          vbitEl.value = recommendedBitrateByRes[val];
+        }
+      }
     };
     document.getElementById('form-video-profile').onsubmit = async (ev) => {
       ev.preventDefault();
@@ -3172,6 +3218,8 @@
           video_bitrate: document.getElementById('prof-vbit').value,
           audio_bitrate: document.getElementById('prof-abit').value,
           aspect_mode: document.getElementById('prof-aspect').value,
+          video_codec: document.getElementById('prof-codec').value,
+          hardware_accel: document.getElementById('prof-hwaccel').value,
         });
         showToast('Video profili güncellendi.');
       } catch (err) { showToast(err.message, true); }

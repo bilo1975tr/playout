@@ -18,6 +18,8 @@ media:
   audio_bitrate: "192k"
   preset: "veryfast"
   aspect_mode: "fit" # fit | fill | stretch
+  video_codec: "h264" # h264 | h265
+  hardware_accel: "auto" # auto | nvenc | qsv | amf | cpu
   overlay_mode: "burnin" # burnin | html5
   failover_source: ""
   max_restarts: 2
