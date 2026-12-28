@@ -68,9 +68,10 @@ var allowedHLSProxyExts = map[string]bool{
 
 const (
 	maxHLSSessionEntries = 2048
-	maxPrefetchEntries   = 4
-	maxPrefetchSegBytes  = 6 * 1024 * 1024
-	maxPrefetchTTL       = 30 * time.Second
+	maxPrefetchEntries   = 6
+	maxPrefetchSegBytes  = 8 * 1024 * 1024
+	maxPrefetchTTL       = 35 * time.Second
+	prefetchWorkers      = 2
 )
 
 type cachedHLSSegment struct {
@@ -93,7 +94,7 @@ type hlsSession struct {
 	cancel    context.CancelFunc
 	segCache  map[string]*cachedHLSSegment
 	segOrder  []string
-	inflight  map[string]bool
+	inflight  map[string]chan struct{}
 	prefetchQ chan string
 }
 
@@ -108,8 +109,8 @@ func newHLSSession(rootURL string) *hlsSession {
 		ctx:         ctx,
 		cancel:      cancel,
 		segCache:    make(map[string]*cachedHLSSegment, maxPrefetchEntries+1),
-		inflight:    make(map[string]bool, maxPrefetchEntries+1),
-		prefetchQ:   make(chan string, 8),
+		inflight:    make(map[string]chan struct{}, maxPrefetchEntries+1),
+		prefetchQ:   make(chan string, 12),
 	}
 }
 
@@ -131,6 +132,27 @@ func (s *hlsSession) getCachedSegment(targetURL string) (*cachedHLSSegment, bool
 		return nil, false
 	}
 	return seg, true
+}
+
+// waitForInflightSegment waits for an in-progress prefetch of targetURL so we never
+// fetch the same slow 3MB segment twice concurrently.
+func (s *hlsSession) waitForInflightSegment(ctx context.Context, targetURL string) (*cachedHLSSegment, bool) {
+	s.mu.Lock()
+	if seg, ok := s.segCache[targetURL]; ok && seg != nil && time.Since(seg.fetchedAt) <= maxPrefetchTTL {
+		s.mu.Unlock()
+		return seg, true
+	}
+	doneCh, running := s.inflight[targetURL]
+	s.mu.Unlock()
+	if !running {
+		return nil, false
+	}
+	select {
+	case <-doneCh:
+		return s.getCachedSegment(targetURL)
+	case <-ctx.Done():
+		return nil, false
+	}
 }
 
 func (s *hlsSession) putCachedSegment(targetURL, contentType string, data []byte) {
@@ -167,25 +189,26 @@ func (s *hlsSession) enqueuePrefetch(targetURL string) {
 		s.mu.Unlock()
 		return
 	}
-	if s.inflight[targetURL] {
+	if _, busy := s.inflight[targetURL]; busy {
 		s.mu.Unlock()
 		return
 	}
-	s.inflight[targetURL] = true
+	s.inflight[targetURL] = make(chan struct{})
 	s.mu.Unlock()
 
 	select {
 	case s.prefetchQ <- targetURL:
 	default:
-		s.mu.Lock()
-		delete(s.inflight, targetURL)
-		s.mu.Unlock()
+		s.finishPrefetch(targetURL)
 	}
 }
 
 func (s *hlsSession) finishPrefetch(targetURL string) {
 	s.mu.Lock()
-	delete(s.inflight, targetURL)
+	if ch, ok := s.inflight[targetURL]; ok {
+		delete(s.inflight, targetURL)
+		close(ch)
+	}
 	s.mu.Unlock()
 }
 
@@ -383,7 +406,9 @@ func (p *hlsProxy) Register(upstreamURL string) string {
 	}
 	p.sessions[sid] = sess
 	p.mu.Unlock()
-	go p.runSessionPrefetcher(sess)
+	for i := 0; i < prefetchWorkers; i++ {
+		go p.runSessionPrefetcher(sess)
+	}
 
 	log.Printf("[HLS-PROXY] Oturum acildi: sid=%s upstream=%s", sid, redactLogURL(upstreamURL))
 	return fmt.Sprintf("%s/hls/%s/stream.m3u8", p.baseURL, sid)
@@ -455,24 +480,26 @@ func (p *hlsProxy) handleRequest(w http.ResponseWriter, r *http.Request) {
 	// because some CDNs respond 206 Partial Content with raw gzip bytes for ranged playlists.
 	rangeHdr := ""
 	if isSegment {
-		rangeHdr = r.Header.Get("Range")
+		rangeHdr = strings.TrimSpace(r.Header.Get("Range"))
 	}
 
-	// Serve full segment hits immediately from the per-session prefetch cache.
-	if isSegment && rangeHdr == "" && !strings.HasSuffix(lowerAction, ".key") {
-		if cached, ok := sess.getCachedSegment(targetURL); ok {
-			w.Header().Set("Content-Type", cached.contentType)
-			w.Header().Set("Content-Length", strconv.Itoa(len(cached.data)))
-			w.WriteHeader(http.StatusOK)
-			if r.Method != http.MethodHead {
-				_, _ = w.Write(cached.data)
-			}
+	// Serve full OR ranged segment hits immediately from the per-session prefetch cache
+	// (including FFmpeg's default "Range: bytes=0-" requests, which previously bypassed caching).
+	if isSegment && !strings.HasSuffix(lowerAction, ".key") {
+		cached, ok := sess.waitForInflightSegment(r.Context(), targetURL)
+		if ok && serveCachedSegment(w, r, cached, rangeHdr) {
 			return
 		}
 	}
 
+	// Convert FFmpeg's "Range: bytes=0-" full-file probe into a clean unthrottled GET upstream.
+	upstreamRange := rangeHdr
+	if strings.EqualFold(upstreamRange, "bytes=0-") {
+		upstreamRange = ""
+	}
+
 	reqStart := time.Now()
-	resp, err := p.fetchWithRetry(r.Context(), targetURL, isSegment, rangeHdr)
+	resp, err := p.fetchWithRetry(r.Context(), targetURL, isSegment, upstreamRange)
 	if err != nil {
 		if r.Context().Err() != nil || errors.Is(err, context.Canceled) {
 			return
@@ -579,9 +606,9 @@ func (p *hlsProxy) handleRequest(w http.ResponseWriter, r *http.Request) {
 		}
 		rewritten, segURLs := rewriteM3U8PlaylistWithSegments(string(cleanBody), finalBase, p.baseURL, sid, sess)
 		rewritten = strings.TrimLeft(rewritten, "\r\n\t ")
-		// Prefetch the newest 2 segments in the background so slow CDNs never stall Stage-1 playback.
+		// Prefetch the newest 3 segments in parallel so slow CDNs never stall Stage-1 playback.
 		if len(segURLs) > 0 {
-			start := len(segURLs) - 2
+			start := len(segURLs) - 3
 			if start < 0 {
 				start = 0
 			}
@@ -607,6 +634,56 @@ func (p *hlsProxy) handleRequest(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(body)
 	}
+}
+
+func serveCachedSegment(w http.ResponseWriter, r *http.Request, cached *cachedHLSSegment, rangeHdr string) bool {
+	if cached == nil || len(cached.data) == 0 {
+		return false
+	}
+	total := len(cached.data)
+	start, end := 0, total-1
+	status := http.StatusOK
+	if rangeHdr != "" {
+		if !strings.HasPrefix(strings.ToLower(rangeHdr), "bytes=") {
+			return false
+		}
+		spec := strings.TrimSpace(rangeHdr[len("bytes="):])
+		if strings.Contains(spec, ",") {
+			return false
+		}
+		parts := strings.SplitN(spec, "-", 2)
+		if len(parts) != 2 {
+			return false
+		}
+		if parts[0] == "" {
+			return false
+		}
+		v, err := strconv.Atoi(parts[0])
+		if err != nil || v < 0 || v >= total {
+			return false
+		}
+		start = v
+		if parts[1] != "" {
+			v, err := strconv.Atoi(parts[1])
+			if err != nil || v < start {
+				return false
+			}
+			if v < total {
+				end = v
+			}
+		}
+		status = http.StatusPartialContent
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+		w.Header().Set("Accept-Ranges", "bytes")
+	}
+	slice := cached.data[start : end+1]
+	w.Header().Set("Content-Type", cached.contentType)
+	w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
+	w.WriteHeader(status)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(slice)
+	}
+	return true
 }
 
 func isExpectedConnClose(err error) bool {

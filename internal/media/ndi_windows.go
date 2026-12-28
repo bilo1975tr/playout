@@ -329,7 +329,7 @@ func startNDISender(id, name string, udpPort, width, height, fps int, ffmpegBin 
 		"-f", "rawvideo",
 		"pipe:1",
 		"-map", "0:a:0?",
-		"-af", "aresample=async=1000:min_hard_comp=0.100000:first_pts=0",
+		"-af", "aresample=48000:async=1000:min_hard_comp=0.100000",
 		"-ac", "2", "-ar", "48000",
 		"-flush_packets", "1",
 		"-f", "f32le", "tcp://" + audioAddr,
@@ -586,12 +586,41 @@ func (s *ndiSender) audioLoop(ln net.Listener) {
 	if samplesPerChunk < 480 {
 		samplesPerChunk = 1024
 	}
-	rawBuf := make([]byte, samplesPerChunk*channels*4)
+	rawSize := samplesPerChunk * channels * 4
+	rawBuf := make([]byte, rawSize)
 	planar := make([]float32, samplesPerChunk*channels)
+
+	sendChunk := func(raw []byte, tc int64) bool {
+		// De-interleave f32le L,R,L,R into planar [L0..Ln-1, R0..Rn-1] for NDIlib_send_send_audio_v2.
+		for i := 0; i < samplesPerChunk; i++ {
+			off := i * 8
+			planar[i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[off : off+4]))
+			planar[samplesPerChunk+i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[off+4 : off+8]))
+		}
+		s.mu.RLock()
+		if s.stopped || s.handle == 0 {
+			s.mu.RUnlock()
+			return false
+		}
+		aFrame := ndiAudioFrameV2{
+			sampleRate:           sampleRate,
+			noChannels:           channels,
+			noSamples:            int32(samplesPerChunk),
+			timecode:             tc,
+			pData:                uintptr(unsafe.Pointer(&planar[0])),
+			channelStrideInBytes: int32(samplesPerChunk * 4),
+		}
+		_, _, _ = s.dll.procSendAudioV2.Call(s.handle, uintptr(unsafe.Pointer(&aFrame)))
+		runtime.KeepAlive(planar)
+		s.mu.RUnlock()
+		return true
+	}
+
+	const maxLeadInChunks = 150 // up to ~6s of 48kHz stereo f32le (~1.1 MB max)
+	var leadIn [][]byte
 	var baseTC int64
 	var totalSamples int64
 	var chunkIdx int64
-	var droppedLeadIn int64
 	var firstAudioAt time.Time
 	var lastGapWarn time.Time
 
@@ -613,25 +642,51 @@ func (s *ndiSender) audioLoop(ln net.Listener) {
 				}
 				s.syncMu.Unlock()
 			}
-			// Drain and discard lead-in audio chunks until video arrives and sets baseTC
-			// so audio never runs permanently ahead of video while TCP stays unblocked.
+			// Buffer early audio chunks (chunk 0, 1, ...) instead of discarding them.
+			// FFmpeg decodes audio/video from the same stream t=0; audio only arrives first
+			// because each chunk is ~7.6 KB vs ~4.15 MB per 1080p UYVY video frame.
+			// Once video anchors baseTC, flushing from chunk 0 yields exact 0ms A/V alignment.
 			s.syncMu.Lock()
 			if s.baseTC != 0 {
 				baseTC = s.baseTC
 				s.syncMu.Unlock()
-				log.Printf("[NDI-SYNC] name=%s ses video ile hizalandi: atilanErkenPaket=%d bekleme=%dms baseTC=%d",
-					s.name, droppedLeadIn, time.Since(firstAudioAt).Milliseconds(), baseTC)
+				log.Printf("[NDI-SYNC] name=%s ses video ile hizalandi: tamponlananPaket=%d bekleme=%dms baseTC=%d",
+					s.name, len(leadIn), time.Since(firstAudioAt).Milliseconds(), baseTC)
 			} else if time.Since(firstAudioAt) >= 5*time.Second {
 				s.baseTC = time.Now().UnixNano() / 100
 				baseTC = s.baseTC
 				s.syncMu.Unlock()
-				log.Printf("[NDI-SYNC] UYARI: name=%s 5sn icinde video gelmedi, ses kendi baseTC=%d ile baslatildi (atilanErkenPaket=%d)",
-					s.name, baseTC, droppedLeadIn)
+				log.Printf("[NDI-SYNC] UYARI: name=%s 5sn icinde video gelmedi, ses kendi baseTC=%d ile baslatildi (tampon=%d)",
+					s.name, baseTC, len(leadIn))
 			} else {
 				s.syncMu.Unlock()
-				droppedLeadIn++
+				cp := make([]byte, rawSize)
+				copy(cp, rawBuf)
+				if len(leadIn) < maxLeadInChunks {
+					leadIn = append(leadIn, cp)
+				} else {
+					copy(leadIn, leadIn[1:])
+					leadIn[len(leadIn)-1] = cp
+				}
 				continue
 			}
+
+			// Flush buffered chunks in strict order starting from t=0 (baseTC).
+			for _, pkt := range leadIn {
+				tc := baseTC + (totalSamples*10_000_000)/sampleRate
+				totalSamples += int64(samplesPerChunk)
+				chunkIdx++
+				if !sendChunk(pkt, tc) {
+					log.Printf("[NDI] audioLoop durduruldu (tampon bosaltma): name=%s chunks=%d samples=%d", s.name, chunkIdx, totalSamples)
+					return
+				}
+				s.syncMu.Lock()
+				s.audioChunks = chunkIdx
+				s.totalSamples = totalSamples
+				s.lastAudioTC = tc
+				s.syncMu.Unlock()
+			}
+			leadIn = nil
 		} else {
 			shouldWarn := false
 			s.syncMu.Lock()
@@ -647,34 +702,14 @@ func (s *ndiSender) audioLoop(ln net.Listener) {
 				log.Printf("[NDI-SYNC] UYARI: ses okuma gecikmesi name=%s chunk=%d gap=%dms", s.name, chunkIdx, gapMs)
 			}
 		}
+
 		tc := baseTC + (totalSamples*10_000_000)/sampleRate
 		totalSamples += int64(samplesPerChunk)
 		chunkIdx++
-
-		// De-interleave f32le L,R,L,R into planar [L0..Ln-1, R0..Rn-1] for NDIlib_send_send_audio_v2.
-		for i := 0; i < samplesPerChunk; i++ {
-			off := i * 8
-			planar[i] = math.Float32frombits(binary.LittleEndian.Uint32(rawBuf[off : off+4]))
-			planar[samplesPerChunk+i] = math.Float32frombits(binary.LittleEndian.Uint32(rawBuf[off+4 : off+8]))
-		}
-		s.mu.RLock()
-		if s.stopped || s.handle == 0 {
-			s.mu.RUnlock()
+		if !sendChunk(rawBuf, tc) {
 			log.Printf("[NDI] audioLoop durduruldu: name=%s chunks=%d samples=%d", s.name, chunkIdx, totalSamples)
 			return
 		}
-		aFrame := ndiAudioFrameV2{
-			sampleRate:           sampleRate,
-			noChannels:           channels,
-			noSamples:            int32(samplesPerChunk),
-			timecode:             tc,
-			pData:                uintptr(unsafe.Pointer(&planar[0])),
-			channelStrideInBytes: int32(samplesPerChunk * 4),
-		}
-		_, _, _ = s.dll.procSendAudioV2.Call(s.handle, uintptr(unsafe.Pointer(&aFrame)))
-		runtime.KeepAlive(planar)
-		s.mu.RUnlock()
-
 		s.syncMu.Lock()
 		s.audioChunks = chunkIdx
 		s.totalSamples = totalSamples

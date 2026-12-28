@@ -442,11 +442,17 @@ func TestExternalHLSM3U8RealtimePacingAndPTSReset(t *testing.T) {
 	for _, want := range []string{
 		"-analyzeduration 1000000 -probesize 1000000",
 		"-bufsize 9000k",
-		"asetpts=N/SR/TB",
+		"aresample=48000:async=1000:min_hard_comp=0.100000",
 	} {
 		if !strings.Contains(mJoined, want) {
 			t.Errorf("expected Stage-2 master args to contain %q, got: %s", want, mJoined)
 		}
+	}
+	if strings.Contains(mJoined, "first_pts=0") {
+		t.Errorf("did not expect Stage-2 master args to contain first_pts=0, got: %s", mJoined)
+	}
+	if strings.Contains(mJoined, "asetpts=N/SR/TB") {
+		t.Errorf("did not expect Stage-2 master args to contain asetpts=N/SR/TB, got: %s", mJoined)
 	}
 }
 

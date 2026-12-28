@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -190,3 +191,135 @@ func TestHLSProxyStripsRangeAndDecompressesGzipPlaylist(t *testing.T) {
 		t.Fatalf("expected decompressed #EXTM3U playlist, got %q", text)
 	}
 }
+
+func TestHLSProxyCachedRangeAndStripZeroRange(t *testing.T) {
+	var segHits atomic.Int64
+	var sawZeroRangeUpstream atomic.Bool
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/live.m3u8":
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = io.WriteString(w, "#EXTM3U\n#EXTINF:6.0,\nseg01.ts\n")
+		case "/seg01.ts":
+			segHits.Add(1)
+			if strings.EqualFold(r.Header.Get("Range"), "bytes=0-") {
+				sawZeroRangeUpstream.Store(true)
+			}
+			w.Header().Set("Content-Type", "video/mp2t")
+			_, _ = io.WriteString(w, "0123456789")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstreamSrv.Close()
+
+	px, err := newHLSProxy()
+	if err != nil {
+		t.Fatalf("newHLSProxy failed: %v", err)
+	}
+	defer px.Close()
+
+	localURL := px.Register(upstreamSrv.URL + "/live.m3u8")
+	resp, err := http.Get(localURL)
+	if err != nil {
+		t.Fatalf("GET playlist failed: %v", err)
+	}
+	plBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	lines := strings.Split(strings.TrimSpace(string(plBody)), "\n")
+	segURL := strings.TrimSpace(lines[len(lines)-1])
+
+	// First request uses FFmpeg's default Range: bytes=0-; must be served from prefetch cache
+	// (only 1 upstream hit total) and never forward Range: bytes=0- upstream.
+	req1, err := http.NewRequest(http.MethodGet, segURL, nil)
+	if err != nil {
+		t.Fatalf("NewRequest failed: %v", err)
+	}
+	req1.Header.Set("Range", "bytes=0-")
+	resp1, err := http.DefaultClient.Do(req1)
+	if err != nil {
+		t.Fatalf("GET bytes=0- failed: %v", err)
+	}
+	body1, _ := io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != http.StatusPartialContent || string(body1) != "0123456789" {
+		t.Fatalf("expected 206 full cached segment, got status=%d body=%q", resp1.StatusCode, string(body1))
+	}
+	if cr := resp1.Header.Get("Content-Range"); cr != "bytes 0-9/10" {
+		t.Fatalf("expected Content-Range bytes 0-9/10, got %q", cr)
+	}
+
+	// Sub-range must also be served from the same cached segment without hitting upstream again.
+	req2, err := http.NewRequest(http.MethodGet, segURL, nil)
+	if err != nil {
+		t.Fatalf("NewRequest failed: %v", err)
+	}
+	req2.Header.Set("Range", "bytes=0-1")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("GET bytes=0-1 failed: %v", err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusPartialContent || string(body2) != "01" {
+		t.Fatalf("expected 206 01 from cache, got status=%d body=%q", resp2.StatusCode, string(body2))
+	}
+	if cr := resp2.Header.Get("Content-Range"); cr != "bytes 0-1/10" {
+		t.Fatalf("expected Content-Range bytes 0-1/10, got %q", cr)
+	}
+
+	if sawZeroRangeUpstream.Load() {
+		t.Fatalf("expected proxy not to forward Range: bytes=0- upstream")
+	}
+	if got := segHits.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 upstream segment fetch via prefetch cache, got %d", got)
+	}
+
+	// Direct non-cached request with Range: bytes=0- must strip Range before hitting upstream.
+	var sawRangeOnUncached atomic.Bool
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			sawRangeOnUncached.Store(true)
+		}
+		w.Header().Set("Content-Type", "video/mp2t")
+		_, _ = io.WriteString(w, "ABCD")
+	}))
+	defer srv2.Close()
+
+	px2, err := newHLSProxy()
+	if err != nil {
+		t.Fatalf("newHLSProxy failed: %v", err)
+	}
+	defer px2.Close()
+	sid := "test02"
+	sess2 := newHLSSession(srv2.URL + "/master.m3u8")
+	px2.mu.Lock()
+	px2.sessions[sid] = sess2
+	px2.mu.Unlock()
+	defer sess2.close()
+
+	req3, err := http.NewRequest(http.MethodGet, px2.baseURL+"/hls/"+sid+"/seg_000001.ts", nil)
+	if err != nil {
+		t.Fatalf("NewRequest failed: %v", err)
+	}
+	req3.Header.Set("Range", "bytes=0-")
+	u, _ := http.NewRequest(http.MethodGet, srv2.URL+"/seg02.ts", nil)
+	sess2.mu.Lock()
+	sess2.nameToURL["seg_000001.ts"] = u.URL.String()
+	sess2.mu.Unlock()
+
+	resp3, err := http.DefaultClient.Do(req3)
+	if err != nil {
+		t.Fatalf("GET uncached bytes=0- failed: %v", err)
+	}
+	body3, _ := io.ReadAll(resp3.Body)
+	_ = resp3.Body.Close()
+	if resp3.StatusCode != http.StatusOK || string(body3) != "ABCD" {
+		t.Fatalf("expected 200 ABCD for uncached bytes=0-, got status=%d body=%q", resp3.StatusCode, string(body3))
+	}
+	if sawRangeOnUncached.Load() {
+		t.Fatalf("expected upstream Range: bytes=0- to be stripped on cache miss")
+	}
+}
+

@@ -878,7 +878,10 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 	}
 
 	baseFilter := fmt.Sprintf("[0:v]fps=%d,format=yuv420p,setsar=1[base]", fps)
-	const stage2AudioFilter = ";[0:a]aresample=48000:async=1000:min_hard_comp=0.100000:first_pts=0,asetpts=N/SR/TB[aout]"
+	// Do NOT set first_pts=0 here: on clip transitions over the persistent MPEG-TS pipe,
+	// libswresample resets to 0 and synthesizes tens of seconds of audio in a burst,
+	// causing thousands of Non-monotonic DTS warnings, FIFO queue full, and output stalls.
+	const stage2AudioFilter = ";[0:a]aresample=48000:async=1000:min_hard_comp=0.100000[aout]"
 	var filterComplex, finalVideoLabel string
 	if !burnIn {
 		filterComplex = baseFilter + stage2AudioFilter
