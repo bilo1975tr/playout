@@ -2533,8 +2533,10 @@
     async function loadDiagnostics() {
       try {
         const d = await apiCall('/api/studio/diagnostics');
+        const engineUp = !!(d.go_engine_healthy || d.builtin_engine_healthy);
+        const modeLabel = d.go_engine_healthy ? 'Çalışıyor (Go)' : (d.builtin_engine_healthy ? 'Çalışıyor (Dahili)' : 'Kapalı');
         document.getElementById('diag-grid').innerHTML = `
-          <div><div class="text-slate-400">Go Yayın Motoru</div><div class="font-bold mono mt-0.5 ${d.go_engine_healthy ? 'text-emerald-400' : 'text-red-400'}">${d.go_engine_healthy ? 'Çalışıyor' : 'Kapalı'}</div></div>
+          <div><div class="text-slate-400">Yayın Motoru</div><div class="font-bold mono mt-0.5 ${engineUp ? 'text-emerald-400' : 'text-red-400'}">${modeLabel}</div></div>
           <div><div class="text-slate-400">FFmpeg</div><div class="font-bold mono mt-0.5 text-white truncate">${esc((d.ffmpeg_version || 'Yok').split(' ')[2] || 'Hazır')}</div></div>
           <div><div class="text-slate-400">HLS Disk</div><div class="font-bold mono mt-0.5 text-white">${d.hls_files} dosya · ${d.hls_size_mb} MB</div></div>
           <div><div class="text-slate-400">Gateway Çalışma</div><div class="font-bold mono mt-0.5 text-white">${fmtSec(d.uptime_sec)}</div></div>`;

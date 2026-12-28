@@ -5,6 +5,7 @@ import path from 'node:path';
 import { spawn, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
+import { createBuiltinEngine } from './engine/index.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -284,6 +285,14 @@ function startGoBackend() {
   }, 400);
 }
 
+const builtinEngine = createBuiltinEngine({
+  rootDir: __dirname,
+  configPath: CONFIG_PATH,
+});
+void builtinEngine.start().catch((err) => {
+  console.error(`[gateway] Dahili playout motoru başlatma hatası: ${err.message}`);
+});
+
 function stopGoBackend() {
   shuttingDown = true;
   goHealthy = false;
@@ -296,6 +305,7 @@ function stopGoBackend() {
       goProcess.kill('SIGTERM');
     } catch {}
   }
+  builtinEngine.stop();
 }
 
 process.on('SIGINT', () => {
@@ -315,8 +325,11 @@ goHealthTimer = setInterval(() => {
 }, 2500);
 goHealthTimer.unref?.();
 
-// Helper to call internal Go API from Node
+// Helper to call active playout API (Go when healthy, otherwise built-in Node engine)
 function callGoAPI(method, apiPath, bodyObj = null) {
+  if (!(goProcess && goHealthy)) {
+    return builtinEngine.callLocalAPI(method, apiPath, bodyObj);
+  }
   return new Promise((resolve, reject) => {
     const payload = bodyObj !== null ? JSON.stringify(bodyObj) : null;
     const req = http.request(
@@ -1200,17 +1213,17 @@ app.get('/api/studio/diagnostics', async (req, res) => {
     }
   } catch {}
 
-  let goHealthy = false;
-  try {
-    const r = await callGoAPI('GET', '/api/state');
-    goHealthy = r.status === 200;
-  } catch {}
+  const goHealthyNow = Boolean(goProcess && (await refreshGoHealth()));
 
+  const builtinDiag = builtinEngine.diagnostics();
   res.json({
     node_version: process.version,
     uptime_sec: Math.round(process.uptime()),
     go_engine_running: !!goProcess,
-    go_engine_healthy: goHealthy,
+    go_engine_healthy: goHealthyNow,
+    builtin_engine_running: builtinDiag.builtin_engine_running,
+    builtin_engine_healthy: builtinDiag.builtin_engine_healthy,
+    engine_mode: goHealthyNow ? 'go' : 'builtin',
     go_started_at: goStartedAt,
     go_restart_count: goRestartCount,
     go_last_error: goLastError,
@@ -1226,18 +1239,22 @@ app.get('/api/studio/diagnostics', async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// Proxy all remaining /api/* and /hls/* to Go + FFmpeg Playout Engine
+// Built-in Playout Engine fallback for all remaining /api/* and /hls/* routes
 // ---------------------------------------------------------------------------
-app.use('/api', proxyToGo);
-app.use('/hls', proxyToGo);
+app.use(builtinEngine.router);
+app.use('/hls', builtinEngine.hlsHandler);
 
 // Fallback static assets
 app.use(express.static(STATIC_DIR, { dotfiles: 'ignore' }));
 
-// Raw TCP WebSocket upgrade tunnel for /ws -> Go engine
+// WebSocket upgrade handler for /ws (proxies to Go when healthy, otherwise uses built-in WS server)
 server.on('upgrade', (req, socket, head) => {
   if (!req.url || !req.url.startsWith('/ws')) {
     socket.destroy();
+    return;
+  }
+  if (!(goProcess && goHealthy)) {
+    builtinEngine.handleUpgrade(req, socket, head);
     return;
   }
   const upstream = http.request({
@@ -1271,5 +1288,5 @@ server.on('upgrade', (req, socket, head) => {
 });
 
 server.listen(PUBLIC_PORT, LISTEN_HOST, () => {
-  console.log(`[gateway] BIO Playout Studio Gateway listening on http://${LISTEN_HOST}:${PUBLIC_PORT} (Go engine -> 127.0.0.1:${GO_PORT})`);
+  console.log(`[gateway] BIO Playout Studio Gateway listening on http://${LISTEN_HOST}:${PUBLIC_PORT} (built-in engine ready; Go target -> 127.0.0.1:${GO_PORT})`);
 });

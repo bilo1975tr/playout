@@ -1,1 +1,32 @@
-[]
+[
+  {
+    "id": "ar-0871a8d2",
+    "item_id": "pl-6d55575b",
+    "title": "smpte_test_30s",
+    "media_type": "filler",
+    "category": "Dolgu",
+    "source": "data/media/uploads/smpte_test_30s.mp4",
+    "scheduled_start": null,
+    "actual_start": "2026-12-28T12:06:58.043Z",
+    "actual_end": "2026-12-28T12:07:00.678Z",
+    "planned_duration_sec": 30,
+    "actual_duration_sec": 2.63,
+    "status": "STOPPED",
+    "notes": ""
+  },
+  {
+    "id": "ar-0177cde2",
+    "item_id": "pl-6d55575b",
+    "title": "smpte_test_30s",
+    "media_type": "filler",
+    "category": "Dolgu",
+    "source": "data/media/uploads/smpte_test_30s.mp4",
+    "scheduled_start": null,
+    "actual_start": "2026-12-28T12:06:21.924Z",
+    "actual_end": "2026-12-28T12:06:24.650Z",
+    "planned_duration_sec": 30,
+    "actual_duration_sec": 2.73,
+    "status": "SKIPPED",
+    "notes": ""
+  }
+]
