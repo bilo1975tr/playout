@@ -333,7 +333,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/playlist", s.handleClearPlaylist)
 	mux.HandleFunc("PUT /api/playlist/{id}", s.handleUpdatePlaylistItem)
 	mux.HandleFunc("DELETE /api/playlist/{id}", s.handleDeletePlaylistItem)
-	mux.HandleFunc("POST /api/playlist/{id}/duplicate", s.handleDuplicatePlaylistItem)
+	mux.HandleFunc("POST /api/playlist/{id}/{action}", func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue("action") == "duplicate" {
+			s.handleDuplicatePlaylistItem(w, r)
+			return
+		}
+		http.NotFound(w, r)
+	})
 	mux.HandleFunc("POST /api/playlist/jump/{id}", s.handleJumpPlaylistItem)
 	mux.HandleFunc("POST /api/playlist/split-psa-break/{id}", s.handleSplitPSABreak)
 
