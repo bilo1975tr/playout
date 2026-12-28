@@ -624,6 +624,119 @@ func (e *Engine) RemoveItem(id string) bool {
 	return removed
 }
 
+// PlaylistItemPatch holds optional fields for atomic in-place playlist item updates.
+type PlaylistItemPatch struct {
+	Title        *string              `json:"title"`
+	Source       *string              `json:"source"`
+	MediaType    *domain.MediaType    `json:"media_type"`
+	Category     *string              `json:"category"`
+	DurationSec  *float64             `json:"duration_sec"`
+	ScheduleMode *domain.ScheduleMode `json:"schedule_mode"`
+	ScheduledAt  *time.Time           `json:"scheduled_at"`
+	HasSchedAt   bool                 `json:"-"`
+}
+
+// UpdateItem atomically updates an existing playlist item in place without changing its ID or rundown order.
+func (e *Engine) UpdateItem(id string, patch PlaylistItemPatch) (domain.PlaylistItem, bool) {
+	e.mu.Lock()
+	idx := -1
+	for i, it := range e.playlist {
+		if it.ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		e.mu.Unlock()
+		return domain.PlaylistItem{}, false
+	}
+
+	cur := e.playlist[idx]
+	if patch.Title != nil && strings.TrimSpace(*patch.Title) != "" {
+		cur.Title = strings.TrimSpace(*patch.Title)
+	}
+	if patch.Source != nil && strings.TrimSpace(*patch.Source) != "" {
+		cur.Source = strings.TrimSpace(*patch.Source)
+	}
+	if patch.MediaType != nil && strings.TrimSpace(string(*patch.MediaType)) != "" {
+		cur.MediaType = domain.MediaType(strings.TrimSpace(string(*patch.MediaType)))
+	}
+	if patch.Category != nil {
+		cur.Category = strings.TrimSpace(*patch.Category)
+	}
+	if patch.DurationSec != nil && *patch.DurationSec > 0 {
+		cur.DurationSec = *patch.DurationSec
+	}
+	if patch.ScheduleMode != nil {
+		switch *patch.ScheduleMode {
+		case domain.ScheduleSequential, domain.ScheduleHardTime, domain.ScheduleSoftTime:
+			cur.ScheduleMode = *patch.ScheduleMode
+		}
+	}
+	if cur.ScheduleMode == domain.ScheduleSequential {
+		cur.ScheduledAt = nil
+	} else if patch.HasSchedAt {
+		cur.ScheduledAt = patch.ScheduledAt
+	}
+
+	e.playlist[idx] = cur
+	e.savePlaylistLocked()
+	e.mu.Unlock()
+
+	if pw, ok := e.media.(interface{ Prewarm(string) }); ok && cur.Source != "" {
+		pw.Prewarm(cur.Source)
+	}
+	e.notify()
+	return cur, true
+}
+
+// DuplicateItem atomically inserts a sequential copy right after the source item without changing active playback indices.
+func (e *Engine) DuplicateItem(id string) (domain.PlaylistItem, bool) {
+	e.mu.Lock()
+	idx := -1
+	for i, it := range e.playlist {
+		if it.ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		e.mu.Unlock()
+		return domain.PlaylistItem{}, false
+	}
+
+	src := e.playlist[idx]
+	dup := src
+	dup.ID = fmt.Sprintf("item-%d", time.Now().UnixNano())
+	dup.Title = src.Title + " (Kopya)"
+	if dup.DurationSec <= 0 {
+		dup.DurationSec = 30
+	}
+	dup.ScheduleMode = domain.ScheduleSequential
+	dup.ScheduledAt = nil
+	dup.EndTime = nil
+	dup.Locked = false
+	dup.PSACampaignID = ""
+	dup.ParentItemID = ""
+	dup.SplitPartLabel = ""
+
+	insertAt := idx + 1
+	e.playlist = append(e.playlist, domain.PlaylistItem{})
+	copy(e.playlist[insertAt+1:], e.playlist[insertAt:])
+	e.playlist[insertAt] = dup
+	if e.currentIndex >= insertAt {
+		e.currentIndex++
+	}
+	e.savePlaylistLocked()
+	e.mu.Unlock()
+
+	if pw, ok := e.media.(interface{ Prewarm(string) }); ok && dup.Source != "" {
+		pw.Prewarm(dup.Source)
+	}
+	e.notify()
+	return dup, true
+}
+
 // Policy returns the active station automation policy.
 func (e *Engine) Policy() domain.PlayoutPolicy {
 	e.mu.RLock()

@@ -3,10 +3,12 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -308,3 +310,180 @@ func TestAPIEndpointsEndToEnd(t *testing.T) {
 		t.Fatalf("expected 200 on DELETE /api/playlist, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestStudioEndpointsAndPlaylistEditDuplicate(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Default()
+	cfg.Channel.Name = `BIO <script>alert(1)</script> TV`
+	cfg.Media.DryRunFFmpeg = true
+	cfg.Media.HLSDir = filepath.Join(tmp, "hls")
+	cfg.Storage.PlaylistFile = filepath.Join(tmp, "playlist.json")
+	cfg.Storage.PSACampaignFile = filepath.Join(tmp, "psa.json")
+	cfg.Storage.AsRunFile = filepath.Join(tmp, "asrun.json")
+	cfg.Storage.PolicyFile = filepath.Join(tmp, "policy.json")
+	cfg.Storage.LibraryUploadsDir = filepath.Join(tmp, "media", "uploads")
+
+	ff := media.NewFFmpegEngine(cfg.Media)
+	ov := overlay.NewManager(cfg.Overlay)
+	psaSvc, err := psa.NewService(cfg.PSA, cfg.Storage.PSACampaignFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wSvc := weather.NewService(cfg.Weather, weather.NewMockProvider())
+	tSvc := ticker.NewService(cfg.Overlay.NewsFeeds, 10, filepath.Join(tmp, "news.json"))
+	sched, err := scheduler.NewEngine(cfg, ff, ov, psaSvc, wSvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(cfg, sched, ov, psaSvc, wSvc, tSvc)
+	h := srv.Handler()
+
+	// 1. Studio settings GET / PUT / HEAD SSE
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/studio/settings", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "brand_title") {
+		t.Fatalf("GET /api/studio/settings failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/studio/settings", bytes.NewBufferString(`{"brand_title":"KANAL 4K","logo_x":120,"captions":{"enabled":true,"text":"Canlı Altyazı"}}`)))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "KANAL 4K") {
+		t.Fatalf("PUT /api/studio/settings failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodHead, "/api/studio/events", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("HEAD /api/studio/events failed: %d headers=%v", rec.Code, rec.Header())
+	}
+
+	// 2. Logo upload with valid PNG magic bytes -> served via /media-assets/
+	pngStub := append([]byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}, []byte("fake-png-body")...)
+	logoBody, _ := json.Marshal(map[string]string{
+		"data_url": "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngStub),
+		"filename": "kanal.png",
+	})
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/studio/logo/upload", bytes.NewReader(logoBody)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/studio/logo/upload failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var uploadResp struct {
+		URL string `json:"url"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &uploadResp)
+	if !strings.HasPrefix(uploadResp.URL, "/media-assets/custom_logo_") {
+		t.Fatalf("unexpected logo URL: %q", uploadResp.URL)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, uploadResp.URL, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s failed: %d", uploadResp.URL, rec.Code)
+	}
+
+	// Traversal on /media-assets/ must 404
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media-assets/.hidden", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for dotfile on /media-assets, got %d", rec.Code)
+	}
+
+	// 3. Presets & SCTE markers
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/studio/presets", bytes.NewBufferString(`{"name":"Acil","title":"FLAŞ","duration_sec":8}`)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/studio/presets failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/studio/scte", bytes.NewBufferString(`{"label":"Ara 1","duration_sec":45}`)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/studio/scte failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var marker StudioSCTEMarker
+	_ = json.Unmarshal(rec.Body.Bytes(), &marker)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/studio/scte/"+marker.ID+"/trigger", bytes.NewBufferString(`{}`)))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"trigger_count":1`) {
+		t.Fatalf("POST trigger scte failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 4. Playlist PUT /api/playlist/{id}, Duplicate, Templates & M3U8 Export/Import
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/playlist", bytes.NewBufferString(`{"title":"İlk Program","source":"lavfi://bars","duration_sec":40}`)))
+	var created domain.PlaylistItem
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/playlist/"+created.ID, bytes.NewBufferString(`{"title":"Güncel Program","duration_sec":95}`)))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"title":"Güncel Program"`) || !strings.Contains(rec.Body.String(), `"`+created.ID+`"`) {
+		t.Fatalf("PUT /api/playlist/{id} failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/playlist/"+created.ID+"/duplicate", bytes.NewBufferString(`{}`)))
+	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), "Güncel Program (Kopya)") {
+		t.Fatalf("POST /api/playlist/{id}/duplicate failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/studio/templates", bytes.NewBufferString(`{"name":"Sabah Akışı"}`)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/studio/templates failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var tpl StudioTemplate
+	_ = json.Unmarshal(rec.Body.Bytes(), &tpl)
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/studio/playlist/export?format=m3u8", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "#EXTM3U") {
+		t.Fatalf("GET /api/studio/playlist/export failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/studio/playlist/import", bytes.NewBufferString(`{"content":"#EXTM3U\n#EXTINF:25,Yeni Spot\nlavfi://bars\n","replace":true}`)))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"added":1`) {
+		t.Fatalf("POST /api/studio/playlist/import failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/studio/templates/"+tpl.ID+"/load", bytes.NewBufferString(`{"replace":true}`)))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"added":2`) {
+		t.Fatalf("POST /api/studio/templates/{id}/load failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 5. RTÜK Summary, escaped HTML report & Diagnostics
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/studio/rtuk/summary", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"law_4207_target_sec":5400`) {
+		t.Fatalf("GET /api/studio/rtuk/summary failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/studio/rtuk/report-html", nil))
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `<script>alert(1)</script>`) || !strings.Contains(rec.Body.String(), `&lt;script&gt;alert(1)&lt;/script&gt;`) {
+		t.Fatalf("GET /api/studio/rtuk/report-html escaping failed: %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/studio/diagnostics", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"go_engine_healthy":true`) {
+		t.Fatalf("GET /api/studio/diagnostics failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 6. Loudness endpoint must reject arbitrary filesystem paths & metadata IPs
+	outsidePath := filepath.Join(os.TempDir(), "outside.mp4")
+	rec = httptest.NewRecorder()
+	b, _ := json.Marshal(map[string]string{"source": outsidePath})
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/studio/tools/loudness", bytes.NewReader(b)))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 rejecting outside filesystem path, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/studio/tools/loudness", bytes.NewBufferString(`{"source":"http://169.254.169.254/latest/meta-data/"}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting metadata IP, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+

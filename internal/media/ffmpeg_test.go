@@ -637,3 +637,24 @@ func TestBuildVideoEncodeArgsAMFSafetyAndGlobalHeader(t *testing.T) {
 		t.Errorf("expected Stage-1 pipe:0 feeder to include -re pacing, got: %v", pipeArgs)
 	}
 }
+
+func TestYouTubePipeFormatArgs(t *testing.T) {
+	args4K := buildYouTubePipeArgs("yt-dlp", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", 2160)
+	joined4K := strings.Join(args4K, " ")
+	for _, want := range []string{
+		"--merge-output-format mkv",
+		"b[height<=2160][protocol^=m3u8]",
+		"bv*[height<=2160]+ba",
+		"-o -",
+	} {
+		if !strings.Contains(joined4K, want) {
+			t.Errorf("expected 4K yt-dlp pipe args to contain %q, got: %s", want, joined4K)
+		}
+	}
+
+	argsMin := buildYouTubePipeArgs("yt-dlp", "https://youtu.be/abc", 240)
+	if !strings.Contains(strings.Join(argsMin, " "), "height<=480") {
+		t.Errorf("expected minimum height floor 480 in yt-dlp pipe args, got: %v", argsMin)
+	}
+}
+

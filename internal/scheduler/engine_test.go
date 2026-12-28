@@ -367,3 +367,73 @@ func TestMidProgramBumperPSABreakAndLibraryMarkPlayed(t *testing.T) {
 	}
 }
 
+func TestUpdateAndDuplicatePlaylistItemAtomic(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Default()
+	cfg.Media.DryRunFFmpeg = true
+	cfg.Storage.PlaylistFile = filepath.Join(tmp, "playlist.json")
+	cfg.Storage.AsRunFile = filepath.Join(tmp, "asrun.json")
+
+	eng, err := NewEngine(cfg, media.NewFFmpegEngine(cfg.Media), overlay.NewManager(cfg.Overlay), nil, nil)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+
+	first := eng.AddItem(domain.PlaylistItem{
+		ID:          "item-a",
+		Title:       "Ana Program",
+		Source:      "lavfi://bars",
+		MediaType:   domain.MediaTypeProgram,
+		Category:    "Haber",
+		DurationSec: 120,
+	})
+	second := eng.AddItem(domain.PlaylistItem{
+		ID:          "item-b",
+		Title:       "İkinci Program",
+		Source:      "lavfi://bars",
+		MediaType:   domain.MediaTypeFilm,
+		Category:    "Sinema",
+		DurationSec: 180,
+	})
+	if err := eng.Play(); err != nil {
+		t.Fatalf("Play failed: %v", err)
+	}
+	_ = eng.JumpTo(second.ID)
+
+	newTitle := "Ana Program (Güncel)"
+	newDur := 150.0
+	seqMode := domain.ScheduleSequential
+	updated, ok := eng.UpdateItem(first.ID, PlaylistItemPatch{
+		Title:        &newTitle,
+		DurationSec:  &newDur,
+		ScheduleMode: &seqMode,
+		HasSchedAt:   true,
+	})
+	if !ok {
+		t.Fatal("expected UpdateItem to find item-a")
+	}
+	if updated.ID != first.ID || updated.Title != newTitle || updated.DurationSec != 150 || updated.ScheduledAt != nil {
+		t.Fatalf("unexpected updated item: %+v", updated)
+	}
+
+	dup, ok := eng.DuplicateItem(first.ID)
+	if !ok {
+		t.Fatal("expected DuplicateItem to succeed")
+	}
+	if dup.ID == first.ID || dup.Title != newTitle+" (Kopya)" || dup.ScheduleMode != domain.ScheduleSequential {
+		t.Fatalf("unexpected duplicate item: %+v", dup)
+	}
+
+	snap := eng.Snapshot()
+	if len(snap.Playlist) != 3 {
+		t.Fatalf("expected 3 items after duplicate, got %d", len(snap.Playlist))
+	}
+	if snap.Playlist[0].ID != first.ID || snap.Playlist[1].ID != dup.ID || snap.Playlist[2].ID != second.ID {
+		t.Fatalf("unexpected rundown order after duplicate: %+v", snap.Playlist)
+	}
+	if snap.CurrentIndex != 2 {
+		t.Fatalf("expected CurrentIndex shifted to 2 for item-b, got %d", snap.CurrentIndex)
+	}
+}
+
+

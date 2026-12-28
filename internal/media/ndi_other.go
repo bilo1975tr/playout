@@ -20,6 +20,10 @@ func startNDISender(_, _ string, _, _, _, _ int, _ string) (*ndiSender, error) {
 	return nil, fmt.Errorf("yerleşik NDI gönderici yalnızca Windows üzerinde desteklenir")
 }
 
+func (s *ndiSender) BoundPort() int {
+	return 0
+}
+
 func (s *ndiSender) matches(_ string, _, _, _, _ int) bool {
 	return false
 }

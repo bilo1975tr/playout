@@ -210,6 +210,7 @@ type Server struct {
 	clients      map[*wsClient]struct{}
 	hlsCache     *hlsCache
 	ndiInstaller *media.NDIRuntimeInstaller
+	studio       *studioStore
 }
 
 // AttachLibraryAndAI connects the media catalog and Gemini AI service to the HTTP API server.
@@ -251,6 +252,11 @@ func NewServer(
 	if cfg.Media.HLSDir != "" {
 		s.hlsCache = newHLSCache(cfg.Media.HLSDir)
 	}
+	dataDir := "data"
+	if strings.TrimSpace(cfg.Storage.PlaylistFile) != "" {
+		dataDir = filepath.Dir(filepath.Clean(cfg.Storage.PlaylistFile))
+	}
+	s.studio = newStudioStore(dataDir, cfg.Storage.LibraryUploadsDir)
 	s.ndiInstaller = media.NewNDIRuntimeInstaller(func() {
 		sched.RefreshMediaCapabilities()
 		s.Broadcast(sched.Snapshot())
@@ -325,9 +331,39 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/playlist", s.handleAddPlaylistItem)
 	mux.HandleFunc("PUT /api/playlist/reorder", s.handleReorderPlaylist)
 	mux.HandleFunc("DELETE /api/playlist", s.handleClearPlaylist)
+	mux.HandleFunc("PUT /api/playlist/{id}", s.handleUpdatePlaylistItem)
 	mux.HandleFunc("DELETE /api/playlist/{id}", s.handleDeletePlaylistItem)
+	mux.HandleFunc("POST /api/playlist/{id}/duplicate", s.handleDuplicatePlaylistItem)
 	mux.HandleFunc("POST /api/playlist/jump/{id}", s.handleJumpPlaylistItem)
 	mux.HandleFunc("POST /api/playlist/split-psa-break/{id}", s.handleSplitPSABreak)
+
+	// Studio Settings, Presets, SCTE-35, Templates, Tools & RTÜK Printable Reports
+	mux.HandleFunc("GET /api/studio/events", s.handleStudioEvents)
+	mux.HandleFunc("HEAD /api/studio/events", s.handleStudioEvents)
+	mux.HandleFunc("GET /api/studio/settings", s.handleGetStudioSettings)
+	mux.HandleFunc("PUT /api/studio/settings", s.handleUpdateStudioSettings)
+	mux.HandleFunc("POST /api/studio/logo/upload", s.handleUploadStudioLogo)
+	mux.HandleFunc("DELETE /api/studio/logo", s.handleDeleteStudioLogo)
+	mux.HandleFunc("GET /api/studio/presets", s.handleListPresets)
+	mux.HandleFunc("POST /api/studio/presets", s.handleCreatePreset)
+	mux.HandleFunc("DELETE /api/studio/presets/{id}", s.handleDeletePreset)
+	mux.HandleFunc("GET /api/studio/scte", s.handleListSCTE)
+	mux.HandleFunc("POST /api/studio/scte", s.handleCreateSCTE)
+	mux.HandleFunc("POST /api/studio/scte/{id}/trigger", s.handleTriggerSCTE)
+	mux.HandleFunc("DELETE /api/studio/scte/{id}", s.handleDeleteSCTE)
+	mux.HandleFunc("GET /api/studio/templates", s.handleListTemplates)
+	mux.HandleFunc("POST /api/studio/templates", s.handleCreateTemplate)
+	mux.HandleFunc("POST /api/studio/templates/{id}/load", s.handleLoadTemplate)
+	mux.HandleFunc("DELETE /api/studio/templates/{id}", s.handleDeleteTemplate)
+	mux.HandleFunc("GET /api/studio/playlist/export", s.handleExportStudioPlaylist)
+	mux.HandleFunc("POST /api/studio/playlist/import", s.handleImportStudioPlaylist)
+	mux.HandleFunc("POST /api/studio/tools/loudness", s.handleToolLoudness)
+	mux.HandleFunc("POST /api/studio/tools/test-pattern", s.handleToolTestPattern)
+	mux.HandleFunc("GET /api/studio/rtuk/summary", s.handleStudioRTUKSummary)
+	mux.HandleFunc("GET /api/studio/rtuk/report-html", s.handleStudioRTUKReportHTML)
+	mux.HandleFunc("GET /api/studio/diagnostics", s.handleStudioDiagnostics)
+	mux.HandleFunc("GET /media-assets/", s.handleServeMediaAsset)
+	mux.HandleFunc("HEAD /media-assets/", s.handleServeMediaAsset)
 
 	// Media Library (Folder Scan, URL Add, File Upload) & AI Broadcast Automation
 	mux.HandleFunc("GET /api/library", s.handleGetLibrary)

@@ -5,7 +5,7 @@
   "main": "server.js",
   "type": "module",
   "scripts": {
-    "build": "node --check server.js && chmod +x ./bin/playout && test -x ./bin/playout",
+    "build": "node --check server.js",
     "lint": "node --check server.js && (if command -v go >/dev/null 2>&1; then go vet ./...; fi)",
     "dev": "node server.js",
     "start": "node server.js"

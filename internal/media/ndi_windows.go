@@ -310,17 +310,20 @@ func startNDISender(id, name string, udpPort, width, height, fps int, ffmpegBin 
 	}
 
 	// Pre-bind loopback TCP listener BEFORE Stage-2 FFmpeg starts so Stage-2 connects
-	// with lossless TCP backpressure and zero UDP buffer overrun or bind races.
-	tsLn, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", udpPort))
-	if err != nil {
+	// with lossless TCP backpressure and zero UDP buffer overrun or bind/TOCTOU races.
+	var tsLn net.Listener
+	if udpPort > 0 {
+		tsLn, err = net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", udpPort))
+	}
+	if tsLn == nil {
 		tsLn, err = net.Listen("tcp4", "127.0.0.1:0")
 		if err != nil {
 			_, _, _ = dll.procSendDestroy.Call(handle)
 			return nil, fmt.Errorf("NDI TCP giriş dinleyicisi açılamadı: %w", err)
 		}
-		if addr, ok := tsLn.Addr().(*net.TCPAddr); ok && addr.Port > 0 {
-			udpPort = addr.Port
-		}
+	}
+	if addr, ok := tsLn.Addr().(*net.TCPAddr); ok && addr.Port > 0 {
+		udpPort = addr.Port
 	}
 
 	audioLn, err := net.Listen("tcp", "127.0.0.1:0")
@@ -529,6 +532,13 @@ func (s *ndiSender) markVideoReady() (baseTC int64, startFrameIdx int64) {
 	return tc, startIdx
 }
 
+func (s *ndiSender) BoundPort() int {
+	if s == nil {
+		return 0
+	}
+	return s.udpPort
+}
+
 func (s *ndiSender) tsRelayLoop(ln net.Listener, dst io.WriteCloser) {
 	defer s.wg.Done()
 	defer dst.Close()
@@ -543,16 +553,26 @@ func (s *ndiSender) tsRelayLoop(ln net.Listener, dst io.WriteCloser) {
 			_ = tcp.SetReadBuffer(2 * 1024 * 1024)
 		}
 		log.Printf("[NDI] TCP akis baglandi: name=%s remote=%s", s.name, conn.RemoteAddr().String())
-		_, copyErr := io.CopyBuffer(dst, conn, buf)
+		for {
+			n, rErr := conn.Read(buf)
+			if n > 0 {
+				if _, wErr := dst.Write(buf[:n]); wErr != nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			if rErr != nil {
+				break
+			}
+		}
 		_ = conn.Close()
 		s.mu.RLock()
-		stopped := s.stopped
+		done := s.stopped || s.cmdExited
 		s.mu.RUnlock()
-		if stopped || copyErr != nil {
+		if done {
 			return
 		}
-		// Stage-2 cleanly closed this TCP output connection; stop feeding stdin so FFmpeg exits cleanly.
-		return
+		log.Printf("[NDI] TCP akis kesildi, Stage-2 yeniden baglantisi bekleniyor: name=%s", s.name)
 	}
 }
 
@@ -614,7 +634,7 @@ func (s *ndiSender) videoLoop(r io.Reader) {
 					return
 				case <-timer.C:
 				}
-			} else if wait < -500*time.Millisecond {
+			} else if wait < -1500*time.Millisecond {
 				// Upstream stalled; re-anchor paceOrigin so we don't burst catch-up frames.
 				paceOrigin = time.Now()
 				paceIdx = 0

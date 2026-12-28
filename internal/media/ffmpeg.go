@@ -255,18 +255,14 @@ func (e *FFmpegEngine) reconcileNDISenders(outputs []domain.OutputTarget, profil
 	for id, o := range desired {
 		e.mu.Lock()
 		_, already := e.ndiSenders[id]
-		port, okPort := e.ensureNDILoopbackPortLocked(id)
+		preferredPort := e.ndiPorts[id]
 		e.mu.Unlock()
 		if already {
 			continue
 		}
-		if !okPort {
-			log.Printf("[NDI] HATA: loopback TCP portu ayrilamadi (id=%s)", id)
-			continue
-		}
 		name := fallbackStr(strings.TrimSpace(o.URL), fallbackStr(strings.TrimSpace(o.Name), "BIO_PLAYOUT_1"))
-		log.Printf("[NDI] Gonderici baslatiliyor: id=%s name=%s tcp=127.0.0.1:%d %dx%d@%dfps", id, name, port, width, height, fps)
-		sender, err := startNDISender(id, name, port, width, height, fps, ffBin)
+		log.Printf("[NDI] Gonderici baslatiliyor: id=%s name=%s preferredPort=%d %dx%d@%dfps", id, name, preferredPort, width, height, fps)
+		sender, err := startNDISender(id, name, preferredPort, width, height, fps, ffBin)
 		if err != nil {
 			log.Printf("[NDI] HATA: gonderici baslatilamadi (%s): %v", name, err)
 			e.mu.Lock()
@@ -274,9 +270,14 @@ func (e *FFmpegEngine) reconcileNDISenders(outputs []domain.OutputTarget, profil
 			e.mu.Unlock()
 			continue
 		}
+		boundPort := sender.BoundPort()
 		e.mu.Lock()
 		e.ndiSenders[id] = sender
+		if boundPort > 0 {
+			e.ndiPorts[id] = boundPort
+		}
 		e.mu.Unlock()
+		log.Printf("[NDI] Gonderici hazir: id=%s name=%s tcp=127.0.0.1:%d", id, name, boundPort)
 	}
 }
 
@@ -1252,18 +1253,7 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 		if stallSec < 25 {
 			stallSec = 25
 		}
-		ytFmt := fmt.Sprintf("b[height<=%d][protocol^=m3u8]/b[height<=%d][vcodec!=none][acodec!=none]/bv*[height<=%d]+ba/b[vcodec!=none][acodec!=none]/best",
-			maxInt(480, profileH), maxInt(480, profileH), maxInt(480, profileH))
-		ytArgs := append([]string{}, ytDlpRuntimeArgsForBin(ytExecBin)...)
-		ytArgs = append(ytArgs,
-			"--no-playlist",
-			"--no-warnings",
-			"--no-progress",
-			"--no-part",
-			"-f", ytFmt,
-			"-o", "-",
-			ytSourceURL,
-		)
+		ytArgs := buildYouTubePipeArgs(ytExecBin, ytSourceURL, profileH)
 		ytCmd := exec.CommandContext(fCtx, ytExecBin, ytArgs...)
 		proc.HideWindow(ytCmd)
 		pr, pw := io.Pipe()
@@ -1398,6 +1388,23 @@ func (e *FFmpegEngine) ensureYTCache() *ytCache {
 		e.ytCache = newYTCache(e.cfg.HLSDir)
 	}
 	return e.ytCache
+}
+
+func buildYouTubePipeArgs(ytExecBin, ytSourceURL string, profileHeight int) []string {
+	hCap := maxInt(480, profileHeight)
+	ytFmt := fmt.Sprintf("b[height<=%d][protocol^=m3u8]/b[height>=720][height<=%d][vcodec!=none][acodec!=none]/bv*[height<=%d]+ba/b[height<=%d][vcodec!=none][acodec!=none]/best",
+		hCap, hCap, hCap, hCap)
+	ytArgs := append([]string{}, ytDlpRuntimeArgsForBin(ytExecBin)...)
+	return append(ytArgs,
+		"--no-playlist",
+		"--no-warnings",
+		"--no-progress",
+		"--no-part",
+		"--merge-output-format", "mkv",
+		"-f", ytFmt,
+		"-o", "-",
+		ytSourceURL,
+	)
 }
 
 // Prewarm downloads an upcoming YouTube/VOD item in the background up to the active broadcast resolution height.

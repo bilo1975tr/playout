@@ -1,5 +1,6 @@
 import http from 'node:http';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { spawn, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -9,14 +10,67 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PUBLIC_PORT = Number(process.env.DEFAULT_APP_PORT || 3000);
+const LISTEN_HOST = process.env.HOST || (process.platform === 'win32' ? '127.0.0.1' : '0.0.0.0');
 const GO_PORT = Number(process.env.GO_BACKEND_PORT || 3001);
 const GO_HOST = '127.0.0.1';
 const CONFIG_PATH = path.resolve(__dirname, 'configs/config.yaml');
-const GO_BIN = path.resolve(__dirname, 'bin/playout');
+const TOOLS_DIR = path.resolve(__dirname, 'tools');
 const STATIC_DIR = path.resolve(__dirname, 'web/static');
 const DATA_DIR = path.resolve(__dirname, 'data');
 const MEDIA_DIR = path.resolve(DATA_DIR, 'media');
 const UPLOADS_DIR = path.resolve(MEDIA_DIR, 'uploads');
+
+function resolveGoBinary() {
+  const candidates = process.platform === 'win32'
+    ? [
+        path.resolve(__dirname, 'bin/playout.exe'),
+        path.resolve(__dirname, 'dist/BioPlayout.exe'),
+        path.resolve(__dirname, 'BioPlayout.exe'),
+        path.resolve(__dirname, 'bin/playout'),
+      ]
+    : [
+        path.resolve(__dirname, 'bin/playout'),
+        path.resolve(__dirname, 'dist/bioplayout'),
+      ];
+  return candidates.find((p) => fs.existsSync(p)) || candidates[0];
+}
+
+function collectToolDirs() {
+  const dirs = [];
+  if (fs.existsSync(TOOLS_DIR)) {
+    dirs.push(TOOLS_DIR);
+    const ffRoot = path.join(TOOLS_DIR, 'ffmpeg');
+    if (fs.existsSync(ffRoot)) {
+      const directBin = path.join(ffRoot, 'bin');
+      if (fs.existsSync(directBin)) dirs.push(directBin);
+      try {
+        for (const ent of fs.readdirSync(ffRoot, { withFileTypes: true })) {
+          if (ent.isDirectory()) {
+            const subBin = path.join(ffRoot, ent.name, 'bin');
+            if (fs.existsSync(subBin)) dirs.push(subBin);
+          }
+        }
+      } catch {}
+    }
+  }
+  return dirs;
+}
+
+function resolveToolBinary(name) {
+  const exeName = process.platform === 'win32' ? `${name}.exe` : name;
+  for (const dir of collectToolDirs()) {
+    const candidate = path.join(dir, exeName);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return name;
+}
+
+function buildChildEnv() {
+  const toolDirs = collectToolDirs();
+  const basePath = process.env.PATH || '';
+  const mergedPath = toolDirs.length ? `${toolDirs.join(path.delimiter)}${path.delimiter}${basePath}` : basePath;
+  return { ...process.env, PATH: mergedPath, PORT: String(GO_PORT) };
+}
 
 for (const dir of [DATA_DIR, MEDIA_DIR, UPLOADS_DIR]) {
   fs.mkdirSync(dir, { recursive: true });
@@ -152,12 +206,15 @@ function broadcastStudioEvent(type, payload) {
 // Go Backend Process Supervisor
 // ---------------------------------------------------------------------------
 let goProcess = null;
+let goHealthy = false;
 let shuttingDown = false;
 let goStartedAt = null;
 let goRestartCount = 0;
 let goLastError = '';
+let goHealthTimer = null;
 
 function ensureExecutable(binPath) {
+  if (process.platform === 'win32') return;
   try {
     fs.chmodSync(binPath, 0o755);
   } catch (err) {
@@ -165,23 +222,39 @@ function ensureExecutable(binPath) {
   }
 }
 
+async function refreshGoHealth() {
+  if (!goProcess) {
+    goHealthy = false;
+    return false;
+  }
+  try {
+    const r = await callGoAPI('GET', '/api/state');
+    goHealthy = r.status === 200;
+  } catch {
+    goHealthy = false;
+  }
+  return goHealthy;
+}
+
 function startGoBackend() {
   if (shuttingDown) return;
-  if (!fs.existsSync(GO_BIN)) {
-    goLastError = `Binary not found: ${GO_BIN}`;
+  const goBin = resolveGoBinary();
+  if (!fs.existsSync(goBin)) {
+    goHealthy = false;
+    goLastError = `Binary not found: ${goBin}`;
     console.error(`[gateway] ${goLastError}`);
     return;
   }
-  ensureExecutable(GO_BIN);
+  ensureExecutable(goBin);
 
-  const env = { ...process.env, PORT: String(GO_PORT) };
-  goProcess = spawn(GO_BIN, ['-config', CONFIG_PATH], {
+  goProcess = spawn(goBin, ['-config', CONFIG_PATH], {
     cwd: __dirname,
-    env,
+    env: buildChildEnv(),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   goStartedAt = new Date().toISOString();
   goLastError = '';
+  goHealthy = false;
 
   goProcess.stdout.on('data', (chunk) => {
     process.stdout.write(`[go] ${chunk}`);
@@ -191,11 +264,13 @@ function startGoBackend() {
     process.stderr.write(`[go] ${text}`);
   });
   goProcess.on('error', (err) => {
+    goHealthy = false;
     goLastError = err.message;
     console.error(`[gateway] Go process error: ${err.message}`);
   });
   goProcess.on('exit', (code, signal) => {
     goProcess = null;
+    goHealthy = false;
     if (!shuttingDown) {
       goRestartCount += 1;
       goLastError = `Go exited (code=${code}, signal=${signal})`;
@@ -203,10 +278,19 @@ function startGoBackend() {
       setTimeout(startGoBackend, 1500);
     }
   });
+
+  setTimeout(() => {
+    void refreshGoHealth();
+  }, 400);
 }
 
 function stopGoBackend() {
   shuttingDown = true;
+  goHealthy = false;
+  if (goHealthTimer) {
+    clearInterval(goHealthTimer);
+    goHealthTimer = null;
+  }
   if (goProcess && !goProcess.killed) {
     try {
       goProcess.kill('SIGTERM');
@@ -224,6 +308,12 @@ process.on('SIGTERM', () => {
 });
 
 startGoBackend();
+goHealthTimer = setInterval(() => {
+  if (goProcess) {
+    void refreshGoHealth();
+  }
+}, 2500);
+goHealthTimer.unref?.();
 
 // Helper to call internal Go API from Node
 function callGoAPI(method, apiPath, bodyObj = null) {
@@ -265,9 +355,14 @@ function callGoAPI(method, apiPath, bodyObj = null) {
 }
 
 // ---------------------------------------------------------------------------
-// Raw streaming HTTP reverse proxy to Go backend (preserves multipart uploads)
+// Raw streaming HTTP reverse proxy to Go backend (preserves multipart & SSE)
 // ---------------------------------------------------------------------------
 function proxyToGo(req, res) {
+  const isSSE = req.originalUrl.startsWith('/api/studio/events') || req.headers.accept?.includes('text/event-stream');
+  if (isSSE) {
+    req.setTimeout?.(0);
+    res.setTimeout?.(0);
+  }
   const headers = { ...req.headers, host: `${GO_HOST}:${GO_PORT}` };
   const proxyReq = http.request(
     {
@@ -282,6 +377,14 @@ function proxyToGo(req, res) {
       proxyRes.pipe(res, { end: true });
     }
   );
+  if (isSSE) {
+    proxyReq.setTimeout(0);
+  }
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      proxyReq.destroy();
+    }
+  });
   proxyReq.on('error', (err) => {
     if (!res.headersSent) {
       res.status(502).json({ error: `Yayın motoruna bağlanılamadı: ${err.message}` });
@@ -305,7 +408,15 @@ app.use((req, res, next) => {
   next();
 });
 
-// Serve uploaded media assets (logo, generated assets) safely
+// Single-source-of-truth proxy: when Go engine is up, forward all API/media routes to Go
+app.use(['/api', '/media-assets', '/hls'], (req, res, next) => {
+  if (goProcess && goHealthy) {
+    return proxyToGo(req, res);
+  }
+  return next();
+});
+
+// Fallback: serve uploaded media assets (logo, generated assets) safely when Go is offline
 app.use('/media-assets', express.static(MEDIA_DIR, { maxAge: '1h', dotfiles: 'ignore' }));
 
 // Static UI pages served directly from web/static (always live, no Go recompile needed)
@@ -319,6 +430,9 @@ app.get('/api/studio/events', (req, res) => {
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
+  if (req.method === 'HEAD') {
+    return res.status(200).end();
+  }
   res.flushHeaders?.();
 
   res.write(`event: settings\ndata: ${JSON.stringify(studioSettings)}\n\n`);
@@ -775,19 +889,57 @@ app.post('/api/studio/playlist/import', jsonParser, async (req, res) => {
 // ---------------------------------------------------------------------------
 // Real FFmpeg Tools: EBU R128 Loudness Check & SMPTE Test Pattern Generator
 // ---------------------------------------------------------------------------
+function isLinkLocalHost(hostname) {
+  const host = String(hostname || '').toLowerCase();
+  if (host === '169.254.169.254' || host === 'metadata.google.internal') return true;
+  if (net.isIPv4(host) && host.startsWith('169.254.')) return true;
+  if (net.isIPv6(host) && host.startsWith('fe80:')) return true;
+  return false;
+}
+
+function validateLoudnessTarget(rawSource) {
+  const trimmed = String(rawSource || '').trim();
+  if (!trimmed) return { status: 400, error: 'Kaynak yolu veya URL zorunludur.' };
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const u = new URL(trimmed);
+      if (isLinkLocalHost(u.hostname)) {
+        return { status: 400, error: 'Bu ağ adresine ses analizi yapılamaz.' };
+      }
+      return { target: trimmed };
+    } catch {
+      return { status: 400, error: 'Geçersiz medya URL adresi.' };
+    }
+  }
+  if (trimmed.includes('://')) {
+    return { status: 400, error: 'Yalnızca yerel medya dosyaları veya HTTP/HTTPS kaynakları analiz edilebilir.' };
+  }
+
+  const resolved = path.isAbsolute(trimmed) ? path.resolve(trimmed) : path.resolve(__dirname, trimmed);
+  const allowedRoots = [DATA_DIR, MEDIA_DIR, UPLOADS_DIR];
+  const allowed = allowedRoots.some((root) => {
+    const absRoot = path.resolve(root);
+    const rel = path.relative(absRoot, resolved);
+    return rel !== '' && rel !== '.' && !rel.startsWith('..') && !path.isAbsolute(rel);
+  });
+  if (!allowed) {
+    return { status: 403, error: 'Yalnızca uygulama veri veya kütüphane klasörlerindeki dosyalar analiz edilebilir.' };
+  }
+  try {
+    const st = fs.statSync(resolved);
+    if (!st.isFile()) return { status: 404, error: 'Yerel medya dosyası bulunamadı.' };
+  } catch {
+    return { status: 404, error: 'Yerel medya dosyası bulunamadı.' };
+  }
+  return { target: resolved };
+}
+
 app.post('/api/studio/tools/loudness', jsonParser, (req, res) => {
   const rawSource = String(req.body?.source || '').trim();
-  if (!rawSource) return res.status(400).json({ error: 'Kaynak yolu veya URL zorunludur.' });
-
-  // Restrict to safe local project paths or http(s) URLs
-  let target = rawSource;
-  if (!/^https?:\/\//i.test(rawSource)) {
-    const resolved = path.isAbsolute(rawSource) ? path.resolve(rawSource) : path.resolve(__dirname, rawSource);
-    if (!fs.existsSync(resolved)) {
-      return res.status(404).json({ error: 'Yerel medya dosyası bulunamadı.' });
-    }
-    target = resolved;
-  }
+  const check = validateLoudnessTarget(rawSource);
+  if (check.error) return res.status(check.status || 400).json({ error: check.error });
+  const target = check.target;
 
   const args = [
     '-hide_banner',
@@ -799,7 +951,7 @@ app.post('/api/studio/tools/loudness', jsonParser, (req, res) => {
     '-',
   ];
 
-  execFile('ffmpeg', args, { timeout: 25000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+  execFile(resolveToolBinary('ffmpeg'), args, { timeout: 25000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
     const out = `${stderr || ''}\n${stdout || ''}`;
     const summaryIdx = out.lastIndexOf('Summary:');
     const targetText = summaryIdx >= 0 ? out.slice(summaryIdx) : out;
@@ -857,7 +1009,7 @@ app.post('/api/studio/tools/test-pattern', jsonParser, (req, res) => {
     outPath,
   ];
 
-  execFile('ffmpeg', args, { timeout: 35000 }, async (err) => {
+  execFile(resolveToolBinary('ffmpeg'), args, { timeout: 35000 }, async (err) => {
     if (err) {
       return res.status(500).json({ error: `FFmpeg test videosu üretilemedi: ${err.message}` });
     }
@@ -1032,8 +1184,8 @@ function execVersion(bin, args = ['-version']) {
 
 app.get('/api/studio/diagnostics', async (req, res) => {
   const [ffmpegVer, ffprobeVer] = await Promise.all([
-    execVersion('ffmpeg', ['-version']),
-    execVersion('ffprobe', ['-version']),
+    execVersion(resolveToolBinary('ffmpeg'), ['-version']),
+    execVersion(resolveToolBinary('ffprobe'), ['-version']),
   ]);
   const hlsDir = path.join(DATA_DIR, 'hls');
   let hlsFiles = 0;
@@ -1118,6 +1270,6 @@ server.on('upgrade', (req, socket, head) => {
   upstream.end();
 });
 
-server.listen(PUBLIC_PORT, '0.0.0.0', () => {
-  console.log(`[gateway] BIO Playout Studio Gateway listening on http://0.0.0.0:${PUBLIC_PORT} (Go engine -> 127.0.0.1:${GO_PORT})`);
+server.listen(PUBLIC_PORT, LISTEN_HOST, () => {
+  console.log(`[gateway] BIO Playout Studio Gateway listening on http://${LISTEN_HOST}:${PUBLIC_PORT} (Go engine -> 127.0.0.1:${GO_PORT})`);
 });
