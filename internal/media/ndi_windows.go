@@ -798,10 +798,10 @@ func (s *ndiSender) audioLoop(ln net.Listener) {
 			}
 
 			// Flush buffered chunks in strict order starting from t=0 (baseTC).
-			for _, pkt := range leadIn {
-				tc := baseTC + (totalSamples*10_000_000)/sampleRate
-				totalSamples += int64(samplesPerChunk)
+			for i, pkt := range leadIn {
+				tc := baseTC + (int64(i)*10_000_000)/int64(s.fps)
 				chunkIdx++
+				totalSamples += int64(samplesPerChunk)
 				if !sendChunk(pkt, tc) {
 					log.Printf("[NDI] audioLoop durduruldu (tampon bosaltma): name=%s chunks=%d samples=%d", s.name, chunkIdx, totalSamples)
 					return
@@ -829,9 +829,9 @@ func (s *ndiSender) audioLoop(ln net.Listener) {
 			}
 		}
 
-		tc := baseTC + (totalSamples*10_000_000)/sampleRate
-		totalSamples += int64(samplesPerChunk)
+		tc := baseTC + (chunkIdx*10_000_000)/int64(s.fps)
 		chunkIdx++
+		totalSamples += int64(samplesPerChunk)
 		if !sendChunk(rawBuf, tc) {
 			log.Printf("[NDI] audioLoop durduruldu: name=%s chunks=%d samples=%d", s.name, chunkIdx, totalSamples)
 			return
