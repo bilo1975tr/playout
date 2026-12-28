@@ -46,8 +46,8 @@
 
   <main class="flex-1 flex flex-col items-center justify-center p-4 sm:p-6 gap-4">
     <div id="stage" class="relative w-full max-w-[1280px] aspect-video bg-black border border-white/10 rounded-lg overflow-hidden">
-      <video id="video" class="w-full h-full object-contain" controls controlslist="nofullscreen" autoplay muted playsinline crossorigin="anonymous"></video>
-      <iframe id="overlay-frame" src="/overlay" title="Canlı HTML5 Yayın Katmanı" style="display:block" class="absolute inset-0 w-full h-full border-0 pointer-events-none"></iframe>
+      <video id="video" class="w-full h-full object-contain" controls controlslist="nofullscreen" autoplay muted playsinline></video>
+      <iframe id="overlay-frame" src="/overlay?embed=1" title="Canlı HTML5 Yayın Katmanı" style="display:block" class="absolute inset-0 w-full h-full border-0 pointer-events-none"></iframe>
       <div id="safe-guides" class="hidden absolute inset-0 pointer-events-none">
         <div class="safe-guide-action"></div>
         <div class="safe-guide-title"></div>
@@ -108,13 +108,26 @@
     let stallRebuilds = 0;
     let lastTime = -1;
     let lastMoveAt = Date.now();
+    let userPaused = false;
+    let stateWS = null;
+    let wsReconnectTimer = null;
 
     video.addEventListener('playing', () => {
+      userPaused = false;
       waitMsg.classList.add('hidden');
       lastMoveAt = Date.now();
     });
     video.addEventListener('canplay', () => {
       if (!video.paused) waitMsg.classList.add('hidden');
+    });
+    video.addEventListener('pointerdown', () => {
+      // Distinguish manual pause clicks from browser-initiated stall/throttling pauses.
+      window.__lastVideoPointerAt = Date.now();
+    });
+    video.addEventListener('pause', () => {
+      if (Date.now() - (window.__lastVideoPointerAt || 0) < 1200) {
+        userPaused = true;
+      }
     });
     video.addEventListener('ended', () => scheduleReload(500, true));
     video.addEventListener('error', () => {
@@ -283,8 +296,11 @@
     function startWatchdog() {
       if (watchdogTimer) clearInterval(watchdogTimer);
       watchdogTimer = setInterval(() => {
-        if (video.paused || document.visibilityState !== 'visible') return;
+        if (userPaused || document.visibilityState !== 'visible') return;
         const now = Date.now();
+        if (video.paused && hls) {
+          video.play().catch(() => {});
+        }
         if (video.currentTime !== lastTime) {
           lastTime = video.currentTime;
           lastMoveAt = now;
@@ -303,13 +319,43 @@
       }, 2000);
     }
 
+    function connectOverlayBridgeWS() {
+      if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      try {
+        const ws = new WebSocket(`${proto}//${location.host}/ws`);
+        stateWS = ws;
+        ws.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.payload && overlayFrame && overlayFrame.contentWindow) {
+              overlayFrame.contentWindow.postMessage({ type: 'bio_state', payload: msg.payload }, location.origin);
+            }
+          } catch {}
+        };
+        ws.onclose = () => {
+          if (stateWS === ws) {
+            stateWS = null;
+            wsReconnectTimer = setTimeout(connectOverlayBridgeWS, 2000);
+          }
+        };
+      } catch {}
+    }
+
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible' && hls && !video.paused) {
+      if (document.visibilityState === 'visible' && hls && !userPaused) {
         if (Number.isFinite(hls.liveSyncPosition) && hls.liveSyncPosition - video.currentTime > 12) {
           seekToSafeEdge();
         }
         video.play().catch(() => {});
       }
+    });
+
+    window.addEventListener('beforeunload', () => {
+      if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
+      if (stateWS) { try { stateWS.close(); } catch {} stateWS = null; }
+      if (watchdogTimer) clearInterval(watchdogTimer);
+      destroyHLS();
     });
 
     function toggleSound() {
@@ -361,6 +407,7 @@
 
     startHLS(false);
     startWatchdog();
+    connectOverlayBridgeWS();
   </script>
 </body>
 </html>

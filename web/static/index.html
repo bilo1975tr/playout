@@ -189,13 +189,13 @@
 
         <!-- Program Monitor -->
         <div class="relative aspect-video bg-black overflow-hidden">
-          <video id="hls-video" class="w-full h-full object-contain" muted autoplay playsinline crossorigin="anonymous"></video>
+          <video id="hls-video" class="w-full h-full object-contain" muted autoplay playsinline></video>
           <div id="hls-fallback" class="absolute inset-0 flex flex-col items-center justify-center bg-[#090C12] text-center px-6 pointer-events-none">
             <div class="text-xs text-slate-400 mb-1.5">Canlı Yayın Önizlemesi</div>
             <div id="fallback-title" class="text-base font-bold text-white max-w-md">Hazır</div>
             <div id="fallback-source" class="text-xs text-slate-400 mt-1 max-w-md">Oynat tuşuna basıldığında canlı görüntü burada açılır.</div>
           </div>
-          <iframe id="hls-html-overlay" src="/overlay" title="Canlı HTML5 Grafik Katmanı" class="absolute inset-0 w-full h-full border-0 pointer-events-none"></iframe>
+          <iframe id="hls-html-overlay" src="/overlay?embed=1" title="Canlı HTML5 Grafik Katmanı" class="absolute inset-0 w-full h-full border-0 pointer-events-none"></iframe>
           <div id="monitor-safe-guides" class="hidden absolute inset-0 pointer-events-none">
             <div class="safe-guide-action"></div>
             <div class="safe-guide-title"></div>
@@ -217,7 +217,7 @@
           <div class="flex items-center gap-1 shrink-0">
             <button type="button" id="btn-overlay-toggle" class="btn-ghost text-xs rounded">HTML5: Açık</button>
             <button type="button" id="btn-safe-toggle" class="btn-ghost text-xs rounded">Güvenli Alan</button>
-            <a href="/player" target="_blank" rel="noopener noreferrer" class="btn-ghost text-xs rounded">Ayrı Pencere</a>
+            <a href="/player" target="bio_playout_player" class="btn-ghost text-xs rounded">Ayrı Pencere</a>
             <button type="button" id="btn-shortcuts" class="btn-ghost text-xs rounded" title="Klavye Kısayolları">Kısayollar</button>
           </div>
         </div>
@@ -1903,6 +1903,9 @@
           nudgeHLS(false);
         }
       }
+      if (htmlOverlay && htmlOverlay.contentWindow) {
+        try { htmlOverlay.contentWindow.postMessage({ type: 'bio_state', payload: s }, location.origin); } catch {}
+      }
 
       document.getElementById('cur-elapsed').textContent = fmtSec(s.elapsed_sec);
       document.getElementById('cur-remaining').textContent = fmtSMPTE(s.remaining_sec, fps);
@@ -2170,7 +2173,7 @@
             ? `<input data-out-bridge="${idx}" class="sm:col-span-3 field mono text-xs" value="${esc(o.bridge_url || '')}" placeholder="Bridge URL" />`
             : `<input data-out-key="${idx}" type="password" class="sm:col-span-3 field mono text-xs" value="${esc(o.stream_key || '')}" placeholder="Stream Key" ${['hls', 'srt', 'udp'].includes(o.type) ? 'disabled' : ''} />`}
           <div class="sm:col-span-2 flex items-center justify-end gap-2">
-            ${o.type === 'hls' && o.enabled ? '<a href="/player" target="_blank" rel="noopener noreferrer" class="btn btn-neutral btn-sm">İzle</a>' : ''}
+            ${o.type === 'hls' && o.enabled ? '<a href="/player" target="bio_playout_player" class="btn btn-neutral btn-sm">İzle</a>' : ''}
             <button type="button" data-out-del="${idx}" class="text-xs text-slate-400 hover:text-red-400">Sil</button>
           </div>
         </div>`).join('');
@@ -3235,11 +3238,28 @@
       };
     }
 
-    function connectStudioEvents() {
+    async function connectStudioEvents() {
       if (!window.EventSource) return;
+      try {
+        const probe = await fetch('/api/studio/events', { method: 'HEAD', cache: 'no-store' });
+        if (!probe.ok || !(probe.headers.get('content-type') || '').includes('text/event-stream')) return;
+      } catch {
+        return;
+      }
       const es = new EventSource('/api/studio/events');
       es.addEventListener('settings', (ev) => {
-        try { studioSettings = JSON.parse(ev.data); } catch {}
+        try {
+          studioSettings = JSON.parse(ev.data);
+          const f = document.getElementById('hls-html-overlay');
+          if (f && f.contentWindow) f.contentWindow.postMessage({ type: 'bio_settings', payload: studioSettings }, location.origin);
+        } catch {}
+      });
+      es.addEventListener('scte_cue', (ev) => {
+        try {
+          const payload = JSON.parse(ev.data);
+          const f = document.getElementById('hls-html-overlay');
+          if (f && f.contentWindow) f.contentWindow.postMessage({ type: 'bio_scte', payload }, location.origin);
+        } catch {}
       });
     }
 

@@ -905,6 +905,8 @@
       window.__scteTimer = setTimeout(() => el.classList.remove('active'), 4500);
     }
 
+    const isEmbedded = new URLSearchParams(location.search).get('embed') === '1';
+
     async function bootstrap() {
       try {
         const [stRes, setRes] = await Promise.all([fetch('/api/state'), fetch('/api/studio/settings')]);
@@ -926,8 +928,14 @@
       ws.onclose = () => setTimeout(connectWS, 1500);
     }
 
-    function connectStudioEvents() {
+    async function connectStudioEvents() {
       if (!window.EventSource) return;
+      try {
+        const probe = await fetch('/api/studio/events', { method: 'HEAD', cache: 'no-store' });
+        if (!probe.ok || !(probe.headers.get('content-type') || '').includes('text/event-stream')) return;
+      } catch {
+        return;
+      }
       const es = new EventSource('/api/studio/events');
       es.addEventListener('settings', (ev) => {
         try {
@@ -942,8 +950,24 @@
     }
 
     bootstrap();
-    connectWS();
-    connectStudioEvents();
+    if (isEmbedded) {
+      // Embedded overlay shares the parent window's single WebSocket to avoid exhausting HTTP/1.1 connection limits.
+      window.addEventListener('message', (ev) => {
+        if (ev.origin !== location.origin || !ev.data || typeof ev.data !== 'object') return;
+        if (ev.data.type === 'bio_state' && ev.data.payload) {
+          applyState(ev.data.payload);
+        } else if (ev.data.type === 'bio_settings' && ev.data.payload) {
+          studioSettings = ev.data.payload;
+          renderStudioLayers();
+          if (lastSnap) applyState(lastSnap);
+        } else if (ev.data.type === 'bio_scte' && ev.data.payload) {
+          showScteCue(ev.data.payload);
+        }
+      });
+    } else {
+      connectWS();
+      connectStudioEvents();
+    }
   </script>
 </body>
 </html>

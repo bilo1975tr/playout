@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -32,6 +33,165 @@ type wsEnvelope struct {
 	Payload domain.PlayoutSnapshot  `json:"payload"`
 }
 
+type wsClient struct {
+	conn *websocket.Conn
+	send chan []byte
+	done chan struct{}
+}
+
+type hlsCacheEntry struct {
+	data        []byte
+	contentType string
+	modTime     time.Time
+	size        int64
+	fetchedAt   time.Time
+}
+
+type hlsCache struct {
+	mu       sync.RWMutex
+	dir      string
+	entries  map[string]hlsCacheEntry
+	segOrder []string
+}
+
+func newHLSCache(dir string) *hlsCache {
+	return &hlsCache{
+		dir:      filepath.Clean(dir),
+		entries:  make(map[string]hlsCacheEntry, 16),
+		segOrder: make([]string, 0, 16),
+	}
+}
+
+func (c *hlsCache) serve(w http.ResponseWriter, r *http.Request) {
+	rel := strings.TrimPrefix(r.URL.Path, "/hls/")
+	rel = filepath.Clean(filepath.FromSlash(rel))
+	if rel == "." || rel == "" || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		http.NotFound(w, r)
+		return
+	}
+	fullPath := filepath.Join(c.dir, rel)
+	checkRel, err := filepath.Rel(c.dir, fullPath)
+	if err != nil || strings.HasPrefix(checkRel, "..") {
+		http.NotFound(w, r)
+		return
+	}
+	ext := strings.ToLower(filepath.Ext(fullPath))
+	var contentType string
+	isPlaylist := false
+	switch ext {
+	case ".m3u8":
+		contentType = "application/vnd.apple.mpegurl; charset=utf-8"
+		isPlaylist = true
+	case ".ts":
+		contentType = "video/mp2t"
+	case ".m4s":
+		contentType = "video/iso.segment"
+	case ".mp4":
+		contentType = "video/mp4"
+	default:
+		http.NotFound(w, r)
+		return
+	}
+
+	now := time.Now()
+	c.mu.RLock()
+	cached, hasCached := c.entries[rel]
+	c.mu.RUnlock()
+
+	if isPlaylist {
+		// Brief TTL shares one disk read across multiple tabs; fallback serves last valid playlist during Windows rename races.
+		if hasCached && now.Sub(cached.fetchedAt) < 350*time.Millisecond {
+			c.writeResponse(w, r, cached, "no-cache, no-store, must-revalidate")
+			return
+		}
+		raw, err := os.ReadFile(fullPath)
+		if err != nil {
+			if hasCached && now.Sub(cached.fetchedAt) < 5*time.Second {
+				c.writeResponse(w, r, cached, "no-cache, no-store, must-revalidate")
+				return
+			}
+			http.NotFound(w, r)
+			return
+		}
+		if len(raw) == 0 && hasCached {
+			c.writeResponse(w, r, cached, "no-cache, no-store, must-revalidate")
+			return
+		}
+		entry := hlsCacheEntry{
+			data:        raw,
+			contentType: contentType,
+			size:        int64(len(raw)),
+			fetchedAt:   now,
+		}
+		c.mu.Lock()
+		c.entries[rel] = entry
+		c.mu.Unlock()
+		c.writeResponse(w, r, entry, "no-cache, no-store, must-revalidate")
+		return
+	}
+
+	info, err := os.Stat(fullPath)
+	if err != nil {
+		if hasCached {
+			c.writeResponse(w, r, cached, "public, max-age=10")
+			return
+		}
+		http.NotFound(w, r)
+		return
+	}
+	if hasCached && cached.size == info.Size() && cached.modTime.Equal(info.ModTime()) {
+		c.writeResponse(w, r, cached, "public, max-age=10")
+		return
+	}
+	const maxCachedSegBytes = 6 * 1024 * 1024
+	if info.Size() > maxCachedSegBytes {
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Cache-Control", "public, max-age=10")
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		http.ServeFile(w, r, fullPath)
+		return
+	}
+	raw, err := os.ReadFile(fullPath)
+	if err != nil {
+		if hasCached {
+			c.writeResponse(w, r, cached, "public, max-age=10")
+			return
+		}
+		http.NotFound(w, r)
+		return
+	}
+	entry := hlsCacheEntry{
+		data:        raw,
+		contentType: contentType,
+		modTime:     info.ModTime(),
+		size:        info.Size(),
+		fetchedAt:   now,
+	}
+	c.mu.Lock()
+	if _, exists := c.entries[rel]; !exists {
+		c.segOrder = append(c.segOrder, rel)
+		for len(c.segOrder) > 12 {
+			oldest := c.segOrder[0]
+			c.segOrder = c.segOrder[1:]
+			delete(c.entries, oldest)
+		}
+	}
+	c.entries[rel] = entry
+	c.mu.Unlock()
+	c.writeResponse(w, r, entry, "public, max-age=10")
+}
+
+func (c *hlsCache) writeResponse(w http.ResponseWriter, r *http.Request, entry hlsCacheEntry, cacheControl string) {
+	w.Header().Set("Content-Type", entry.contentType)
+	w.Header().Set("Cache-Control", cacheControl)
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	_, _ = w.Write(entry.data)
+}
+
 // Server exposes REST endpoints, WebSocket state updates, HLS output, and the Web UI / HTML5 overlay.
 type Server struct {
 	cfg       *config.Config
@@ -47,7 +207,8 @@ type Server struct {
 
 	upgrader websocket.Upgrader
 	wsMu     sync.Mutex
-	clients  map[*websocket.Conn]struct{}
+	clients  map[*wsClient]struct{}
+	hlsCache *hlsCache
 }
 
 // AttachLibraryAndAI connects the media catalog and Gemini AI service to the HTTP API server.
@@ -84,7 +245,10 @@ func NewServer(
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return true },
 		},
-		clients: make(map[*websocket.Conn]struct{}),
+		clients: make(map[*wsClient]struct{}),
+	}
+	if cfg.Media.HLSDir != "" {
+		s.hlsCache = newHLSCache(cfg.Media.HLSDir)
 	}
 
 	sched.SetOnStateChange(func(snap domain.PlayoutSnapshot) {
@@ -121,14 +285,22 @@ func (s *Server) Broadcast(snap domain.PlayoutSnapshot) {
 	}
 
 	s.wsMu.Lock()
-	defer s.wsMu.Unlock()
-	for conn := range s.clients {
-		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-		if err := conn.WriteMessage(websocket.TextMessage, raw); err != nil {
-			_ = conn.Close()
-			delete(s.clients, conn)
+	for c := range s.clients {
+		select {
+		case c.send <- raw:
+		default:
+			// Drop oldest frame for a slow client instead of blocking all other clients.
+			select {
+			case <-c.send:
+			default:
+			}
+			select {
+			case c.send <- raw:
+			default:
+			}
 		}
 	}
+	s.wsMu.Unlock()
 }
 
 func (s *Server) Handler() http.Handler {
@@ -227,20 +399,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/update/apply", s.handleUpdateApply)
 	mux.HandleFunc("POST /api/app/shutdown", s.handleAppShutdown)
 
-	// HLS Live Video segments generated by FFmpeg
-	if s.cfg.Media.HLSDir != "" {
-		hlsFS := http.StripPrefix("/hls/", http.FileServer(http.Dir(filepath.Clean(s.cfg.Media.HLSDir))))
-		mux.Handle("GET /hls/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			low := strings.ToLower(r.URL.Path)
-			if strings.HasSuffix(low, ".m3u8") {
-				w.Header().Set("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
-			} else if strings.HasSuffix(low, ".ts") {
-				w.Header().Set("Content-Type", "video/mp2t")
-			}
-			w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
-			w.Header().Set("Access-Control-Allow-Origin", "*")
-			hlsFS.ServeHTTP(w, r)
-		}))
+	// HLS Live Video segments generated by FFmpeg (served via in-memory cache to avoid Windows file locks)
+	if s.hlsCache != nil {
+		mux.Handle("GET /hls/", http.HandlerFunc(s.hlsCache.serve))
+		mux.Handle("HEAD /hls/", http.HandlerFunc(s.hlsCache.serve))
 	}
 
 	// Embedded Web UI & HTML5 Overlay
@@ -285,21 +447,48 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	client := &wsClient{
+		conn: conn,
+		send: make(chan []byte, 8),
+		done: make(chan struct{}),
+	}
+
+	// Single writer goroutine eliminates concurrent WriteMessage races in gorilla/websocket.
+	go func() {
+		defer func() {
+			s.wsMu.Lock()
+			delete(s.clients, client)
+			s.wsMu.Unlock()
+			_ = conn.Close()
+		}()
+		for {
+			select {
+			case <-client.done:
+				return
+			case msg := <-client.send:
+				_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+				if err := conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+					return
+				}
+			}
+		}
+	}()
+
 	s.wsMu.Lock()
-	s.clients[conn] = struct{}{}
+	s.clients[client] = struct{}{}
 	s.wsMu.Unlock()
 
-	// Send initial snapshot immediately
+	// Send initial snapshot through the writer goroutine
 	if raw, err := json.Marshal(wsEnvelope{Type: "state_update", Payload: s.scheduler.Snapshot()}); err == nil {
-		_ = conn.WriteMessage(websocket.TextMessage, raw)
+		select {
+		case client.send <- raw:
+		default:
+		}
 	}
 
 	go func() {
 		defer func() {
-			s.wsMu.Lock()
-			delete(s.clients, conn)
-			s.wsMu.Unlock()
-			_ = conn.Close()
+			close(client.done)
 		}()
 		for {
 			if _, _, err := conn.ReadMessage(); err != nil {
