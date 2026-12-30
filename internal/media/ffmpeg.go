@@ -94,6 +94,9 @@ type FFmpegEngine struct {
 	ytCache         *ytCache
 	ndiSenders      map[string]*ndiSender
 	ndiPorts        map[string]int
+	sdiSenders      map[string]*sdiSender
+	rawHub          *RawBroadcastHub
+	activeInputDev  string
 	hlsStartSeq     int
 	stderrLines     []string
 	warnings        []string
@@ -139,6 +142,7 @@ func NewFFmpegEngine(cfg config.MediaConfig) *FFmpegEngine {
 		resolver:    NewDefaultResolver(cfg.YtDlpBinary),
 		ndiSenders:  make(map[string]*ndiSender),
 		ndiPorts:    make(map[string]int),
+		sdiSenders:  make(map[string]*sdiSender),
 		hlsStartSeq: int(time.Now().Unix()%86400)*10 + 100,
 		health: domain.MediaEngineHealth{
 			OutputMode:   fallbackStr(cfg.OutputMode, "hls"),
@@ -202,12 +206,26 @@ func (e *FFmpegEngine) ensureNDILoopbackPortLocked(id string) (int, bool) {
 	return port, true
 }
 
+func (e *FFmpegEngine) ensureRawHubLocked(width, height, fpsNum, fpsDen int, interlaced bool) (*RawBroadcastHub, error) {
+	if e.rawHub != nil {
+		e.rawHub.UpdateFormat(width, height, fpsNum, fpsDen, interlaced)
+		return e.rawHub, nil
+	}
+	hub, err := NewRawBroadcastHub(width, height, fpsNum, fpsDen, interlaced)
+	if err != nil {
+		return nil, err
+	}
+	e.rawHub = hub
+	return hub, nil
+}
+
 func (e *FFmpegEngine) reconcileNDISenders(outputs []domain.OutputTarget, profile domain.VideoProfile, caps domain.MediaCapabilities, forceRestart bool) {
 	if e.cfg.DryRunFFmpeg {
 		return
 	}
 	width, height := parseResolution(profile.Resolution)
-	fps := fallbackInt(profile.FPS, 25)
+	fpsNum, fpsDen := EffectiveFPSRational(profile)
+	interlaced := strings.EqualFold(strings.TrimSpace(profile.ScanMode), "interlaced")
 
 	desired := make(map[string]domain.OutputTarget)
 	for _, o := range outputs {
@@ -242,21 +260,45 @@ func (e *FFmpegEngine) reconcileNDISenders(outputs []domain.OutputTarget, profil
 			delete(e.ndiPorts, id)
 			continue
 		}
-		port := e.ndiPorts[id]
 		name := fallbackStr(strings.TrimSpace(o.URL), fallbackStr(strings.TrimSpace(o.Name), "BIO_PLAYOUT_1"))
-		if !s.matches(name, port, width, height, fps) {
+		if !s.matchesRational(name, width, height, fpsNum, fpsDen, interlaced) {
 			toStop = append(toStop, s)
-			stopReasons = append(stopReasons, fmt.Sprintf("%s:format_veya_durum_degisti", s.name))
+			stopReasons = append(stopReasons, fmt.Sprintf("%s:format_degisti", s.name))
 			delete(e.ndiSenders, id)
 			delete(e.ndiPorts, id)
 		}
 	}
-	ffBin := e.cfg.FFmpegBinary
+	hub := e.rawHub
 	e.mu.Unlock()
 
 	for i, s := range toStop {
 		log.Printf("[NDI] Gonderici yeniden duzenleniyor (durduruluyor): %s", stopReasons[i])
+		if hub != nil {
+			hub.Unregister(s.ConsumerID())
+		}
 		s.Stop()
+	}
+
+	if len(desired) == 0 {
+		e.mu.Lock()
+		oldHub := e.rawHub
+		e.rawHub = nil
+		e.mu.Unlock()
+		if oldHub != nil {
+			oldHub.Stop()
+		}
+		return
+	}
+
+	e.mu.Lock()
+	hub, hubErr := e.ensureRawHubLocked(width, height, fpsNum, fpsDen, interlaced)
+	e.mu.Unlock()
+	if hubErr != nil {
+		log.Printf("[NDI] HATA: RawHub baslatilamadi: %v", hubErr)
+		e.mu.Lock()
+		e.warnings = append(e.warnings, fmt.Sprintf("NDI ham yayın dağıtıcısı başlatılamadı: %v", hubErr))
+		e.mu.Unlock()
+		return
 	}
 
 	for id, o := range desired {
@@ -268,8 +310,9 @@ func (e *FFmpegEngine) reconcileNDISenders(outputs []domain.OutputTarget, profil
 			continue
 		}
 		name := fallbackStr(strings.TrimSpace(o.URL), fallbackStr(strings.TrimSpace(o.Name), "BIO_PLAYOUT_1"))
-		log.Printf("[NDI] Gonderici baslatiliyor: id=%s name=%s preferredPort=%d %dx%d@%dfps", id, name, preferredPort, width, height, fps)
-		sender, err := startNDISender(id, name, preferredPort, width, height, fps, ffBin)
+		log.Printf("[NDI] PTS-senkron gonderici baslatiliyor: id=%s name=%s %dx%d@%d/%d interlaced=%v hub=%s",
+			id, name, width, height, fpsNum, fpsDen, interlaced, hub.Addr())
+		sender, err := startNDISenderRational(id, name, preferredPort, width, height, fpsNum, fpsDen, interlaced)
 		if err != nil {
 			log.Printf("[NDI] HATA: gonderici baslatilamadi (%s): %v", name, err)
 			e.mu.Lock()
@@ -277,19 +320,87 @@ func (e *FFmpegEngine) reconcileNDISenders(outputs []domain.OutputTarget, profil
 			e.mu.Unlock()
 			continue
 		}
-		boundPort := sender.BoundPort()
+		hub.Register(sender)
 		e.mu.Lock()
 		e.ndiSenders[id] = sender
-		if boundPort > 0 {
-			e.ndiPorts[id] = boundPort
-		}
 		e.mu.Unlock()
-		log.Printf("[NDI] Gonderici hazir: id=%s name=%s tcp=127.0.0.1:%d", id, name, boundPort)
+		log.Printf("[NDI] PTS-senkron gonderici hazir (Stage-3 yok): id=%s name=%s hub=%s", id, name, hub.Addr())
+	}
+}
+
+func (e *FFmpegEngine) reconcileSDISenders(outputs []domain.OutputTarget, profile domain.VideoProfile, caps domain.MediaCapabilities, forceRestart bool) {
+	if e.cfg.DryRunFFmpeg {
+		return
+	}
+	desired := make(map[string]sdiSenderConfig)
+	for _, o := range outputs {
+		if !o.Enabled || !strings.EqualFold(strings.TrimSpace(o.Type), "sdi") {
+			continue
+		}
+		key := fallbackStr(o.ID, fallbackStr(o.DeviceID, fallbackStr(o.URL, o.Name)))
+		spec := InferSDIModeFromProfile(profile, o.VideoMode)
+		desired[key] = sdiSenderConfig{
+			ID:            key,
+			Name:          fallbackStr(o.Name, "SDI Çıkışı"),
+			Device:        fallbackStr(strings.TrimSpace(o.DeviceID), strings.TrimSpace(o.URL)),
+			VideoMode:     fallbackStr(strings.TrimSpace(o.VideoMode), spec.Code),
+			AudioChannels: fallbackInt(o.AudioChannels, 2),
+			PixelFormat:   fallbackStr(strings.TrimSpace(o.PixelFormat), "uyvy422"),
+			ReferenceMode: fallbackStr(strings.TrimSpace(o.ReferenceMode), "internal"),
+			KeyFillMode:   fallbackStr(strings.TrimSpace(o.KeyFillMode), "none"),
+			Width:         spec.Width,
+			Height:        spec.Height,
+			FPSNum:        spec.FPSNum,
+			FPSDen:        spec.FPSDen,
+			Interlaced:    spec.Interlaced,
+			FFmpegBin:     e.cfg.FFmpegBinary,
+			HasDeckLinkFF: caps.HasDeckLinkFFmpeg,
+		}
+	}
+
+	var toStop []*sdiSender
+	e.mu.Lock()
+	if e.sdiSenders == nil {
+		e.sdiSenders = make(map[string]*sdiSender)
+	}
+	for id, s := range e.sdiSenders {
+		cfg, keep := desired[id]
+		if !keep || forceRestart || !s.matches(cfg) {
+			toStop = append(toStop, s)
+			delete(e.sdiSenders, id)
+		}
+	}
+	e.mu.Unlock()
+
+	for _, s := range toStop {
+		s.Stop()
+	}
+
+	for id, cfg := range desired {
+		e.mu.Lock()
+		_, already := e.sdiSenders[id]
+		e.mu.Unlock()
+		if already {
+			continue
+		}
+		sender, err := startSDISender(cfg)
+		if err != nil {
+			log.Printf("[SDI-OUT] HATA: %v", err)
+			e.mu.Lock()
+			e.warnings = append(e.warnings, err.Error())
+			e.mu.Unlock()
+			continue
+		}
+		e.mu.Lock()
+		e.sdiSenders[id] = sender
+		e.mu.Unlock()
 	}
 }
 
 func (e *FFmpegEngine) stopAllNDISenders() {
 	e.mu.Lock()
+	hub := e.rawHub
+	e.rawHub = nil
 	var list []*ndiSender
 	for id, s := range e.ndiSenders {
 		if s != nil {
@@ -298,10 +409,118 @@ func (e *FFmpegEngine) stopAllNDISenders() {
 		delete(e.ndiSenders, id)
 		delete(e.ndiPorts, id)
 	}
+	var sdiList []*sdiSender
+	for id, s := range e.sdiSenders {
+		if s != nil {
+			sdiList = append(sdiList, s)
+		}
+		delete(e.sdiSenders, id)
+	}
 	e.mu.Unlock()
+	if hub != nil {
+		hub.Stop()
+	}
 	for _, s := range list {
 		s.Stop()
 	}
+	for _, s := range sdiList {
+		s.Stop()
+	}
+}
+
+// SyncStatuses returns real-time A/V sync telemetry for RawHub, NDI, and SDI outputs.
+func (e *FFmpegEngine) SyncStatuses() []domain.AVSyncStatus {
+	e.mu.Lock()
+	hub := e.rawHub
+	sdiList := make([]*sdiSender, 0, len(e.sdiSenders))
+	for _, s := range e.sdiSenders {
+		if s != nil {
+			sdiList = append(sdiList, s)
+		}
+	}
+	e.mu.Unlock()
+
+	var out []domain.AVSyncStatus
+	if hub != nil {
+		out = append(out, hub.Statuses()...)
+	}
+	for _, s := range sdiList {
+		out = append(out, s.SyncStatus())
+	}
+	return out
+}
+
+// SDIStatus returns live hardware SDI driver status, discovered devices, and active I/O signals.
+func (e *FFmpegEngine) SDIStatus() SDIStatusSnapshot {
+	e.mu.Lock()
+	caps := e.caps
+	activeIn := e.activeInputDev
+	sdiList := make([]*sdiSender, 0, len(e.sdiSenders))
+	for _, s := range e.sdiSenders {
+		if s != nil {
+			sdiList = append(sdiList, s)
+		}
+	}
+	e.mu.Unlock()
+
+	devices := make([]domain.SDIDeviceInfo, len(caps.SDIDevices))
+	copy(devices, caps.SDIDevices)
+	for i := range devices {
+		if activeIn != "" && strings.EqualFold(devices[i].ID, activeIn) {
+			devices[i].BusyInput = true
+		}
+		for _, s := range sdiList {
+			if strings.EqualFold(devices[i].ID, s.cfg.Device) || strings.EqualFold(devices[i].Name, s.cfg.Device) {
+				devices[i].BusyOutput = true
+			}
+		}
+	}
+
+	var signals []domain.SDISignalStatus
+	if activeIn != "" {
+		signals = append(signals, domain.SDISignalStatus{
+			ID:           "sdi-in",
+			Name:         "Aktif SDI/Capture Girişi",
+			Direction:    "input",
+			Device:       activeIn,
+			Backend:      "capture",
+			Active:       true,
+			SignalLocked: true,
+		})
+	}
+	for _, s := range sdiList {
+		signals = append(signals, s.SignalStatus())
+	}
+
+	msg := "Blackmagic DeckLink sürücüsü veya DirectShow capture cihazı bulunamadı."
+	if caps.HasSDI {
+		if caps.HasDeckLinkFFmpeg {
+			msg = "DeckLink SDI giriş ve çıkışı kullanıma hazır (donanım saatli doğrudan aktarım)."
+		} else if caps.HasDeckLink {
+			msg = "Blackmagic Desktop Video sürücüsü kurulu. SDI çıkışı için DeckLink destekli FFmpeg gereklidir; giriş için DirectShow kullanılabilir."
+		} else if caps.HasDirectShow {
+			msg = "DirectShow capture girişleri hazır. Profesyonel SDI çıkışı için DeckLink sürücüsü ve DeckLink destekli FFmpeg gereklidir."
+		}
+	}
+	return SDIStatusSnapshot{
+		Supported:         runtime.GOOS == "windows" || caps.HasDeckLinkFFmpeg,
+		Available:         caps.HasSDI,
+		HasDeckLink:       caps.HasDeckLink,
+		HasDeckLinkFFmpeg: caps.HasDeckLinkFFmpeg,
+		HasDirectShow:     caps.HasDirectShow,
+		DeckLinkPath:      caps.DeckLinkPath,
+		Devices:           devices,
+		Signals:           signals,
+		Modes:             DefaultSDIModeCodes(),
+		Message:           msg,
+	}
+}
+
+// ActiveInputDevice returns the currently playing SDI/capture device identifier, if any.
+func (e *FFmpegEngine) ActiveInputDevice() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.activeInputDev
 }
 
 func (e *FFmpegEngine) Profile() domain.VideoProfile {
@@ -318,6 +537,13 @@ func (e *FFmpegEngine) SetProfile(p domain.VideoProfile) {
 	}
 	if p.FPS > 0 {
 		e.profile.FPS = p.FPS
+	}
+	if p.FrameRateNum > 0 && p.FrameRateDen > 0 {
+		e.profile.FrameRateNum = p.FrameRateNum
+		e.profile.FrameRateDen = p.FrameRateDen
+	}
+	if p.ScanMode != "" {
+		e.profile.ScanMode = strings.ToLower(strings.TrimSpace(p.ScanMode))
 	}
 	if p.VideoBitrate != "" {
 		e.profile.VideoBitrate = p.VideoBitrate
@@ -377,7 +603,6 @@ func (e *FFmpegEngine) SetStallTimeout(sec int) {
 
 func (e *FFmpegEngine) Health() domain.MediaEngineHealth {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	h := e.health
 	h.OverlaysBurnedIn = e.shouldBurnInOverlaysLocked()
 	h.VideoProfile = e.profile
@@ -391,6 +616,20 @@ func (e *FFmpegEngine) Health() domain.MediaEngineHealth {
 		}
 	}
 	h.ActiveOutputs = active
+	hub := e.rawHub
+	sdiList := make([]*sdiSender, 0, len(e.sdiSenders))
+	for _, s := range e.sdiSenders {
+		if s != nil {
+			sdiList = append(sdiList, s)
+		}
+	}
+	e.mu.Unlock()
+	if hub != nil {
+		h.SyncStatuses = append(h.SyncStatuses, hub.Statuses()...)
+	}
+	for _, s := range sdiList {
+		h.SyncStatuses = append(h.SyncStatuses, s.SyncStatus())
+	}
 	return h
 }
 
@@ -403,7 +642,7 @@ func (e *FFmpegEngine) shouldBurnInOverlaysLocked() bool {
 			continue
 		}
 		switch strings.ToLower(strings.TrimSpace(o.Type)) {
-		case "ndi", "youtube", "facebook", "twitch", "rtmp", "srt", "udp":
+		case "ndi", "sdi", "youtube", "facebook", "twitch", "rtmp", "srt", "udp":
 			return true
 		}
 	}
@@ -440,7 +679,8 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 			resolvedSource = strings.TrimPrefix(resolvedSource, "ndi://")
 		}
 
-		isPushLive := kind == KindRTMP || kind == KindSRT || kind == KindUDP || kind == KindRTSP || kind == KindNDI
+		isSDI := kind == KindSDI || kind == KindDeckLink || kind == KindDShow
+		isPushLive := kind == KindRTMP || kind == KindSRT || kind == KindUDP || kind == KindRTSP || kind == KindNDI || isSDI
 		isNetworkPull := kind == KindHLS || kind == KindHTTP
 		isPipe := strings.HasPrefix(strings.ToLower(resolvedSource), "pipe:")
 		if !isPushLive {
@@ -456,6 +696,20 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 			}
 			if kind == KindNDI {
 				args = append(args, "-f", "libndi_newtek")
+			}
+			if isSDI {
+				if parsed, pErr := ParseSDIInputURI(resolvedSource); pErr == nil {
+					resolvedSource = parsed.RawInput
+					args = append(args, "-thread_queue_size", "1024", "-f", parsed.Backend)
+					if parsed.Backend == "dshow" {
+						args = append(args, "-audio_buffer_size", "50")
+					} else if parsed.Backend == "decklink" {
+						if spec, ok := LookupSDIMode(parsed.VideoMode); ok {
+							args = append(args, "-format_code", spec.DeckLinkID)
+						}
+						args = append(args, "-channels", fmt.Sprintf("%d", fallbackInt(parsed.AudioChannels, 2)))
+					}
+				}
 			}
 			if kind == KindRTSP {
 				args = append(args, "-rtsp_transport", "tcp")
@@ -709,6 +963,15 @@ func buildOutputBranchWithOptions(o domain.OutputTarget, hlsDir string, caps dom
 		}
 		return "", "NDI için gerekli bileşen (NDI 6 Runtime) kurulu değil. Çıkışlar sekmesinden \"NDI Bileşenini Kur\" düğmesine basın veya Bridge URL girin.", nil
 
+	case "sdi":
+		if caps.HasDeckLinkFFmpeg {
+			return "", "", nil // handled directly as uncompressed -f decklink branch in BuildMasterArgs
+		}
+		if caps.HasDeckLink {
+			return "", "Blackmagic Desktop Video sürücüsü bulundu ancak FFmpeg derlemesinde 'decklink' çıkışı yok.", nil
+		}
+		return "", "SDI çıkışı için Blackmagic Desktop Video sürücüsü ve 'decklink' destekli FFmpeg gereklidir.", nil
+
 	default:
 		return "", fmt.Sprintf("Bilinmeyen çıkış türü: %s", o.Type), nil
 	}
@@ -788,7 +1051,8 @@ func (e *FFmpegEngine) BuildFeederArgs(req PlayRequest, tsOffsetSec float64) ([]
 		if kind == KindNDI && strings.HasPrefix(strings.ToLower(resolvedSource), "ndi://") {
 			resolvedSource = strings.TrimPrefix(resolvedSource, "ndi://")
 		}
-		isPushLive := kind == KindRTMP || kind == KindSRT || kind == KindUDP || kind == KindRTSP || kind == KindNDI
+		isSDI := kind == KindSDI || kind == KindDeckLink || kind == KindDShow
+		isPushLive := kind == KindRTMP || kind == KindSRT || kind == KindUDP || kind == KindRTSP || kind == KindNDI || isSDI
 		isNetworkPull := kind == KindHLS || kind == KindHTTP
 		isPipe := strings.HasPrefix(strings.ToLower(resolvedSource), "pipe:")
 		// Enforce real-time pacing (-re) on pipe:0 (yt-dlp VOD streams) so downloads cannot burst 5x-170x into Stage-1/Stage-2.
@@ -805,6 +1069,20 @@ func (e *FFmpegEngine) BuildFeederArgs(req PlayRequest, tsOffsetSec float64) ([]
 			}
 			if kind == KindNDI {
 				args = append(args, "-f", "libndi_newtek")
+			}
+			if isSDI {
+				if parsed, pErr := ParseSDIInputURI(resolvedSource); pErr == nil {
+					resolvedSource = parsed.RawInput
+					args = append(args, "-thread_queue_size", "1024", "-f", parsed.Backend)
+					if parsed.Backend == "dshow" {
+						args = append(args, "-audio_buffer_size", "50")
+					} else if parsed.Backend == "decklink" {
+						if spec, ok := LookupSDIMode(parsed.VideoMode); ok {
+							args = append(args, "-format_code", spec.DeckLinkID)
+						}
+						args = append(args, "-channels", fmt.Sprintf("%d", fallbackInt(parsed.AudioChannels, 2)))
+					}
+				}
 			}
 			if kind == KindRTSP {
 				args = append(args, "-rtsp_transport", "tcp")
@@ -923,11 +1201,44 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 		}
 	}
 
-	baseFilter := fmt.Sprintf("[0:v]fps=%d,format=yuv420p,setsar=1[base]", fps)
-	// Do NOT set first_pts=0 here: on clip transitions over the persistent MPEG-TS pipe,
-	// libswresample resets to 0 and synthesizes tens of seconds of audio in a burst,
-	// causing thousands of Non-monotonic DTS warnings, FIFO queue full, and output stalls.
+	// Determine whether any uncompressed broadcast output (direct NDI Runtime via RawHub or DeckLink SDI)
+	// needs a direct PTS-preserving UYVY422 + PCM tap from Stage-2's filter graph.
+	e.mu.Lock()
+	rawHubAddr := ""
+	if e.rawHub != nil {
+		rawHubAddr = e.rawHub.Addr()
+	}
+	e.mu.Unlock()
+
+	var sdiDirectTargets []domain.OutputTarget
+	hasRawHubNDI := false
+	for _, o := range outputs {
+		if !o.Enabled {
+			continue
+		}
+		typ := strings.ToLower(strings.TrimSpace(o.Type))
+		if typ == "ndi" && !caps.HasNDI && strings.TrimSpace(o.BridgeURL) == "" && caps.HasNDIRuntime && rawHubAddr != "" {
+			hasRawHubNDI = true
+		}
+		if typ == "sdi" && caps.HasDeckLinkFFmpeg {
+			sdiDirectTargets = append(sdiDirectTargets, o)
+		}
+	}
+
+	rawTapCount := len(sdiDirectTargets)
+	if hasRawHubNDI {
+		rawTapCount++
+	}
+
+	fpsNum, fpsDen := EffectiveFPSRational(profile)
+	fpsExpr := fmt.Sprintf("%d/%d", fpsNum, fpsDen)
+	if fpsDen == 1 {
+		fpsExpr = fmt.Sprintf("%d", fpsNum)
+	}
+	baseFilter := fmt.Sprintf("[0:v]fps=%s,format=yuv420p,setsar=1[base]", fpsExpr)
+	// Single audio clock corrector (no second aresample downstream in NDI/SDI bridges).
 	const stage2AudioFilter = ";[0:a]aresample=48000:async=1000:min_hard_comp=0.100000[aout]"
+
 	var filterComplex, finalVideoLabel string
 	if !burnIn {
 		filterComplex = baseFilter + stage2AudioFilter
@@ -938,33 +1249,77 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 		filterComplex += stage2AudioFilter
 	}
 
-	args = append(args, "-filter_complex", filterComplex, "-map", "["+finalVideoLabel+"]", "-map", "[aout]")
-
+	// Build compressed outputs list (HLS/SRT/UDP/RTMP/native libndi/bridge NDI).
 	enabled := make([]domain.OutputTarget, 0, len(outputs))
 	for _, o := range outputs {
-		if o.Enabled {
-			enabled = append(enabled, o)
+		if !o.Enabled {
+			continue
+		}
+		typ := strings.ToLower(strings.TrimSpace(o.Type))
+		if typ == "ndi" && !caps.HasNDI && strings.TrimSpace(o.BridgeURL) == "" && caps.HasNDIRuntime && rawHubAddr != "" {
+			continue // fed directly via PTS-tagged uncompressed Matroska RawHub (zero Stage-3 FFmpeg)
+		}
+		if typ == "sdi" && caps.HasDeckLinkFFmpeg {
+			continue // fed directly via uncompressed -f decklink branch
+		}
+		enabled = append(enabled, o)
+	}
+
+	useCompressed := len(enabled) > 0
+	if !useCompressed && rawTapCount == 0 {
+		enabled = []domain.OutputTarget{{ID: "fallback-null", Type: "null", Enabled: true}}
+		useCompressed = true
+	}
+
+	// Split finalVideo and aout inside the single filter_complex graph so every branch
+	// shares exact identical frame boundaries and monotonic PTS timestamps.
+	encVideoLabel := finalVideoLabel
+	encAudioLabel := "aout"
+	var rawVideoLabels []string
+	var rawAudioLabels []string
+
+	if rawTapCount > 0 {
+		totalTaps := rawTapCount
+		if useCompressed {
+			totalTaps++
+		}
+		if totalTaps > 1 {
+			var vSplits, aSplits []string
+			if useCompressed {
+				encVideoLabel = "v_enc"
+				encAudioLabel = "a_enc"
+				vSplits = append(vSplits, "["+encVideoLabel+"]")
+				aSplits = append(aSplits, "["+encAudioLabel+"]")
+			}
+			for i := 0; i < rawTapCount; i++ {
+				pre := fmt.Sprintf("v_raw_pre_%d", i)
+				vl := fmt.Sprintf("v_raw_%d", i)
+				al := fmt.Sprintf("a_raw_%d", i)
+				vSplits = append(vSplits, "["+pre+"]")
+				aSplits = append(aSplits, "["+al+"]")
+				rawVideoLabels = append(rawVideoLabels, vl)
+				rawAudioLabels = append(rawAudioLabels, al)
+			}
+			filterComplex += fmt.Sprintf(";%s%s%s", "["+finalVideoLabel+"]", fmt.Sprintf("split=%d", totalTaps), strings.Join(vSplits, ""))
+			for i, vl := range rawVideoLabels {
+				filterComplex += fmt.Sprintf(";[v_raw_pre_%d]format=uyvy422[%s]", i, vl)
+			}
+			filterComplex += fmt.Sprintf(";[aout]asplit=%d%s", totalTaps, strings.Join(aSplits, ""))
+		} else {
+			vl := "v_raw_0"
+			filterComplex += fmt.Sprintf(";[%s]format=uyvy422[%s]", finalVideoLabel, vl)
+			rawVideoLabels = append(rawVideoLabels, vl)
+			rawAudioLabels = append(rawAudioLabels, "aout")
 		}
 	}
-	if len(enabled) == 0 {
-		enabled = []domain.OutputTarget{{ID: "fallback-null", Type: "null", Enabled: true}}
-	}
+
+	args = append(args, "-filter_complex", filterComplex)
 
 	useGlobalHeader := hasRTMPOutputTarget(enabled)
 	var teeBranches []string
 	var warnings []string
 	for _, o := range enabled {
-		ndiAddr := ""
-		if strings.ToLower(o.Type) == "ndi" && !caps.HasNDI && strings.TrimSpace(o.BridgeURL) == "" && caps.HasNDIRuntime {
-			key := fallbackStr(o.ID, fallbackStr(o.URL, o.Name))
-			e.mu.Lock()
-			port, ok := e.ensureNDILoopbackPortLocked(key)
-			e.mu.Unlock()
-			if ok {
-				ndiAddr = fmt.Sprintf("tcp://127.0.0.1:%d?tcp_nodelay=1", port)
-			}
-		}
-		branch, warn, err := buildOutputBranchWithOptions(o, hlsDir, caps, ndiAddr, useGlobalHeader, hlsStartSeq)
+		branch, warn, err := buildOutputBranchWithOptions(o, hlsDir, caps, "", useGlobalHeader, hlsStartSeq)
 		if warn != "" {
 			warnings = append(warnings, warn)
 		}
@@ -984,50 +1339,99 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 	e.warnings = warnings
 	e.mu.Unlock()
 
-	if len(teeBranches) == 0 || (len(enabled) == 1 && enabled[0].Type == "null") {
-		args = append(args, "-f", "null", "-")
-		return args, nil
+	if useCompressed {
+		args = append(args, "-map", "["+encVideoLabel+"]", "-map", "["+encAudioLabel+"]")
+		if len(teeBranches) == 0 || (len(enabled) == 1 && enabled[0].Type == "null") {
+			args = append(args, "-f", "null", "-")
+		} else {
+			encodeArgs, encName, encWarn := buildVideoEncodeArgs(caps, profile, width, height, fps, vBitrate, preset, enabled, false)
+			if encWarn != "" {
+				warnings = append(warnings, encWarn)
+				log.Printf("[OUT] UYARI (Encoder): %s", redactLogText(encWarn))
+				e.mu.Lock()
+				e.warnings = append([]string(nil), warnings...)
+				e.mu.Unlock()
+			}
+			log.Printf("[STAGE2] Encoder secildi: %s %dx%d@%s vbit=%s globalHeader=%v rawTaps=%d",
+				encName, width, height, fpsExpr, vBitrate, useGlobalHeader, rawTapCount)
+			args = append(args, encodeArgs...)
+			args = append(args,
+				"-c:a", "aac", "-ac", "2", "-b:a", aBitrate, "-ar", "48000",
+				"-max_muxing_queue_size", "2048",
+			)
+
+			if len(teeBranches) == 1 && enabled[0].Type == "hls" {
+				target := resolveOutputDest(enabled[0], hlsDir)
+				_ = os.MkdirAll(filepath.Dir(target), 0o755)
+				args = append(args,
+					"-f", "hls",
+					"-hls_time", "2",
+					"-hls_list_size", "15",
+					"-hls_delete_threshold", "10",
+					"-start_number", fmt.Sprintf("%d", hlsStartSeq),
+					"-hls_flags", "delete_segments+independent_segments+temp_file",
+					target,
+				)
+			} else {
+				if useGlobalHeader {
+					args = append(args, "-flags", "+global_header")
+				}
+				args = append(args,
+					"-f", "tee",
+					"-use_fifo", "1",
+					"-fifo_options", "queue_size=1024:drop_pkts_on_overflow=1:restart_with_keyframe=1:attempt_recovery=1:recovery_wait_time=1:recover_any_error=1",
+					strings.Join(teeBranches, "|"),
+				)
+			}
+		}
 	}
 
-	encodeArgs, encName, encWarn := buildVideoEncodeArgs(caps, profile, width, height, fps, vBitrate, preset, enabled, false)
-	if encWarn != "" {
-		warnings = append(warnings, encWarn)
-		log.Printf("[OUT] UYARI (Encoder): %s", redactLogText(encWarn))
-		e.mu.Lock()
-		e.warnings = append([]string(nil), warnings...)
-		e.mu.Unlock()
-	}
-	log.Printf("[STAGE2] Encoder secildi: %s %dx%d@%dfps vbit=%s globalHeader=%v", encName, width, height, fps, vBitrate, useGlobalHeader)
-	args = append(args, encodeArgs...)
-	args = append(args,
-		"-c:a", "aac", "-ac", "2", "-b:a", aBitrate, "-ar", "48000",
-		"-max_muxing_queue_size", "2048",
-	)
-
-	if len(teeBranches) == 1 && enabled[0].Type == "hls" {
-		target := resolveOutputDest(enabled[0], hlsDir)
-		_ = os.MkdirAll(filepath.Dir(target), 0o755)
+	// Append PTS-preserving uncompressed Matroska tap for NDI Runtime (RawBroadcastHub).
+	tapIdx := 0
+	if hasRawHubNDI && tapIdx < len(rawVideoLabels) {
 		args = append(args,
-			"-f", "hls",
-			"-hls_time", "2",
-			"-hls_list_size", "15",
-			"-hls_delete_threshold", "10",
-			"-start_number", fmt.Sprintf("%d", hlsStartSeq),
-			"-hls_flags", "delete_segments+independent_segments+temp_file",
-			target,
+			"-map", "["+rawVideoLabels[tapIdx]+"]",
+			"-map", "["+rawAudioLabels[tapIdx]+"]",
+			"-c:v", "rawvideo", "-pix_fmt", "uyvy422",
+			"-c:a", "pcm_f32le", "-ac", "2", "-ar", "48000",
+			"-live", "1",
+			"-cluster_time_limit", "100",
+			"-cluster_size_limit", "0",
+			"-flush_packets", "1",
+			"-f", "matroska",
+			fmt.Sprintf("tcp://%s?tcp_nodelay=1", rawHubAddr),
 		)
-		return args, nil
+		tapIdx++
 	}
 
-	if useGlobalHeader {
-		args = append(args, "-flags", "+global_header")
+	// Append direct hardware-clocked DeckLink SDI outputs (zero extra encode/decode).
+	for _, sdiOut := range sdiDirectTargets {
+		if tapIdx >= len(rawVideoLabels) {
+			break
+		}
+		dev := fallbackStr(strings.TrimSpace(sdiOut.DeviceID), strings.TrimSpace(sdiOut.URL))
+		if dev == "" {
+			tapIdx++
+			continue
+		}
+		spec := InferSDIModeFromProfile(profile, sdiOut.VideoMode)
+		pixFmt := fallbackStr(strings.TrimSpace(sdiOut.PixelFormat), "uyvy422")
+		audioCh := fallbackInt(sdiOut.AudioChannels, 2)
+		args = append(args,
+			"-map", "["+rawVideoLabels[tapIdx]+"]",
+			"-map", "["+rawAudioLabels[tapIdx]+"]",
+			"-pix_fmt", pixFmt,
+			"-ac", fmt.Sprintf("%d", audioCh),
+			"-ar", "48000",
+			"-f", "decklink",
+		)
+		if spec.DeckLinkID != "" {
+			args = append(args, "-format_code", spec.DeckLinkID)
+		}
+		args = append(args, dev)
+		tapIdx++
 	}
-	args = append(args,
-		"-f", "tee",
-		"-use_fifo", "1",
-		"-fifo_options", "queue_size=1024:drop_pkts_on_overflow=1:restart_with_keyframe=1:attempt_recovery=1:recovery_wait_time=1:recover_any_error=1",
-		strings.Join(teeBranches, "|"),
-	)
+
 	return args, nil
 }
 
@@ -1192,9 +1596,21 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 		e.mu.Unlock()
 	}
 
-	// Ensure NDI loopback receivers are bound and ready BEFORE Stage-2 master starts emitting packets
-	// so initial PAT/PMT/SPS/PPS/keyframe and first audio frames are never dropped.
+	// Track active SDI/capture input device for half-duplex port conflict checks.
+	activeDev := ""
+	if kind := e.resolver.Classify(req.Item.Source); kind == KindSDI || kind == KindDeckLink || kind == KindDShow {
+		if parsed, pErr := ParseSDIInputURI(req.Item.Source); pErr == nil {
+			activeDev = parsed.Device
+		}
+	}
+	e.mu.Lock()
+	e.activeInputDev = activeDev
+	e.mu.Unlock()
+
+	// Ensure RawBroadcastHub + NDI/SDI outputs are bound and ready BEFORE Stage-2 master starts emitting packets
+	// so the Matroska header, TrackEntry descriptors, and first frame/audio PTS are never dropped.
 	e.reconcileNDISenders(curOutputs, curProfile, curCaps, needNewMaster)
+	e.reconcileSDISenders(curOutputs, curProfile, curCaps, needNewMaster)
 
 	if needNewMaster {
 		masterArgs, err := e.BuildMasterArgs(req)
@@ -1821,10 +2237,15 @@ func (e *FFmpegEngine) superviseMaster(parentCtx context.Context, mCmd *exec.Cmd
 
 func (e *FFmpegEngine) computeOverlaySignatureLocked(req PlayRequest) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s|%d|%s|%s|%s|%s|%s|", e.profile.Resolution, e.profile.FPS, e.profile.Preset, e.profile.VideoBitrate, e.profile.AudioBitrate, e.profile.VideoCodec, e.profile.HardwareAccel)
+	fmt.Fprintf(&b, "%s|%d|%d/%d|%s|%s|%s|%s|%s|%s|",
+		e.profile.Resolution, e.profile.FPS, e.profile.FrameRateNum, e.profile.FrameRateDen,
+		e.profile.ScanMode, e.profile.Preset, e.profile.VideoBitrate, e.profile.AudioBitrate,
+		e.profile.VideoCodec, e.profile.HardwareAccel)
 	for _, o := range e.outputs {
 		if o.Enabled {
-			fmt.Fprintf(&b, "%s:%s:%s:%s:%s|", o.ID, o.Type, o.URL, o.BridgeURL, o.StreamKey)
+			fmt.Fprintf(&b, "%s:%s:%s:%s:%s:%s:%s:%d:%s:%s:%s|",
+				o.ID, o.Type, o.URL, o.BridgeURL, o.StreamKey,
+				o.DeviceID, o.VideoMode, o.AudioChannels, o.PixelFormat, o.ReferenceMode, o.KeyFillMode)
 		}
 	}
 	burnIn := e.shouldBurnInOverlaysLocked()
@@ -1891,6 +2312,7 @@ func (e *FFmpegEngine) Stop() error {
 	e.masterIn = nil
 	e.masterSig = ""
 	e.lastFeederPTS = 0
+	e.activeInputDev = ""
 	e.health.Running = false
 	e.health.PID = 0
 	e.health.MasterPID = 0
@@ -2037,6 +2459,22 @@ func DetectCapabilities(ffmpegBin, ytDlpBin string) domain.MediaCapabilities {
 	}
 	if caps.HasNDI || caps.HasNDIRuntime {
 		caps.Protocols = append(caps.Protocols, "ndi")
+	}
+	if caps.FFmpegAvailable {
+		hasDL, hasDS := detectFFmpegDevices(ff)
+		caps.HasDeckLinkFFmpeg = hasDL
+		caps.HasDirectShow = hasDS
+		if hasDL || hasDS {
+			caps.SDIDevices = discoverSDIDevices(ff, hasDL, hasDS)
+		}
+	}
+	if dlPath := detectDeckLinkRuntimeDLL(); dlPath != "" {
+		caps.HasDeckLink = true
+		caps.DeckLinkPath = dlPath
+	}
+	if caps.HasDeckLink || caps.HasDeckLinkFFmpeg || caps.HasDirectShow || len(caps.SDIDevices) > 0 {
+		caps.HasSDI = true
+		caps.Protocols = append(caps.Protocols, "sdi")
 	}
 	return caps
 }

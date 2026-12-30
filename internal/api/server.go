@@ -415,6 +415,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/media/outputs/watch.m3u", s.handleWatchM3U)
 	mux.HandleFunc("GET /api/media/ndi/status", s.handleNDIStatus)
 	mux.HandleFunc("POST /api/media/ndi/install", s.handleNDIInstall)
+	mux.HandleFunc("GET /api/media/sdi/devices", s.handleSDIDevices)
+	mux.HandleFunc("GET /api/media/sdi/status", s.handleSDIStatus)
+	mux.HandleFunc("GET /api/media/sync/status", s.handleAVSyncStatus)
 	mux.HandleFunc("GET /api/media/probe", s.handleProbeMedia)
 
 	// Ticker RSS Feeds & News
@@ -772,6 +775,11 @@ func (s *Server) handleUpdateOutputs(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	sdiSt := s.scheduler.SDIStatus()
+	if err := media.ValidateSDIPortConflicts(body.Outputs, s.scheduler.ActiveInputDevice(), sdiSt.Devices); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
 	snap := s.scheduler.UpdateOutputs(body.Outputs)
 	writeJSON(w, http.StatusOK, snap.Outputs)
 }
@@ -779,7 +787,45 @@ func (s *Server) handleUpdateOutputs(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleNDIStatus(w http.ResponseWriter, _ *http.Request) {
 	caps := s.scheduler.Snapshot().MediaHealth.Capabilities
 	st := s.ndiInstaller.Status(caps.HasNDI, s.scheduler.ActiveNDISenders())
-	writeJSON(w, http.StatusOK, st)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"supported":         st.Supported,
+		"available":         st.Available,
+		"has_ffmpeg_ndi":    st.HasFFmpegNDI,
+		"dll_path":          st.DLLPath,
+		"bundled_exe_found": st.BundledExeFound,
+		"installing":        st.Installing,
+		"progress_pct":      st.ProgressPct,
+		"downloaded_bytes":  st.DownloadedBytes,
+		"total_bytes":       st.TotalBytes,
+		"message":           st.Message,
+		"error":             st.Error,
+		"download_url":      st.DownloadURL,
+		"active_senders":    st.ActiveSenders,
+		"sync":              s.scheduler.SyncStatuses(),
+	})
+}
+
+func (s *Server) handleSDIDevices(w http.ResponseWriter, _ *http.Request) {
+	st := s.scheduler.SDIStatus()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"devices": st.Devices,
+		"modes":   st.Modes,
+		"message": st.Message,
+	})
+}
+
+func (s *Server) handleSDIStatus(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.scheduler.SDIStatus())
+}
+
+func (s *Server) handleAVSyncStatus(w http.ResponseWriter, _ *http.Request) {
+	statuses := s.scheduler.SyncStatuses()
+	if statuses == nil {
+		statuses = []domain.AVSyncStatus{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"statuses": statuses,
+	})
 }
 
 func (s *Server) handleNDIInstall(w http.ResponseWriter, r *http.Request) {

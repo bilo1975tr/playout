@@ -99,6 +99,13 @@ func ResolveWatchTarget(o domain.OutputTarget, hlsDir string, caps domain.MediaC
 		}
 		return WatchInfo{Reason: "NDI Runtime veya Bridge URL tanımlı değil"}
 
+	case "sdi":
+		dev := fallbackStr(strings.TrimSpace(o.DeviceID), strings.TrimSpace(rawURL))
+		if dev == "" {
+			return WatchInfo{Reason: "SDI çıkış cihazı seçilmemiş"}
+		}
+		return WatchInfo{Reason: fmt.Sprintf("SDI donanım çıkışı (%s) bağlı monitörden doğrudan izlenir", dev)}
+
 	case "rtmp":
 		if isLocalOrLANURL(rawURL) {
 			dest := combineRTMPDest(o.Type, rawURL, o.StreamKey)

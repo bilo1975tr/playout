@@ -3,15 +3,11 @@
 package media
 
 import (
-	"context"
 	"encoding/binary"
 	"fmt"
-	"io"
 	"log"
 	"math"
-	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -20,17 +16,16 @@ import (
 	"time"
 	"unsafe"
 
-	"bioplayout-go/internal/proc"
+	"bioplayout-go/internal/domain"
 )
 
 const (
-	ndiFourCCUYVY       uint32 = 0x59565955 // 'U' | 'Y'<<8 | 'V'<<16 | 'Y'<<24
-	ndiFrameProgressive int32  = 1
-	ndiTimecodeSynth    int64  = math.MaxInt64
-
+	ndiFourCCUYVY        uint32 = 0x59565955 // 'U' | 'Y'<<8 | 'V'<<16 | 'Y'<<24
+	ndiFrameInterleaved  int32  = 0
+	ndiFrameProgressive  int32  = 1
 	seeMaskNoCloseProcess uint32 = 0x00000040
-	swHide                int32  = 0
-	infiniteWait          uint32 = 0xFFFFFFFF
+	swHide               int32  = 0
+	infiniteWait         uint32 = 0xFFFFFFFF
 )
 
 // Exact x64 C ABI structs for Processing.NDI.Lib.x64.dll (NDI 4/5/6).
@@ -241,46 +236,51 @@ func runSilentNDIInstaller(exePath string) error {
 	return nil
 }
 
+// ndiSender consumes PTS-tagged uncompressed UYVY422 frames and PCM f32le audio directly
+// from RawBroadcastHub (zero extra FFmpeg decode process, zero guessed timestamps, single clock).
 type ndiSender struct {
-	id        string
-	name      string
-	udpPort   int
-	width     int
-	height    int
-	fps       int
-	ffmpegBin string
+	id         string
+	name       string
+	udpPort    int // retained for API/test compatibility; RawHub supplies frames directly
+	width      int
+	height     int
+	fpsNum     int
+	fpsDen     int
+	interlaced bool
 
-	mu        sync.RWMutex
-	cancel    context.CancelFunc
-	cmd       *exec.Cmd
-	tsLn      net.Listener
-	audioLn   net.Listener
-	tsConn    net.Conn
-	audioConn net.Conn
-	dll       *ndiDLL
-	handle    uintptr
-	stopped   bool
-	cmdExited bool
-	doneCh    chan struct{}
-	wg        sync.WaitGroup
+	mu      sync.RWMutex
+	dll     *ndiDLL
+	handle  uintptr
+	stopped bool
+	doneCh  chan struct{}
+	wg      sync.WaitGroup
+
+	planarMu  sync.Mutex
+	planarBuf []float32
 
 	syncMu        sync.Mutex
-	videoReady    bool
-	audioReady    bool
-	videoReadyCh  chan struct{}
-	audioReadyCh  chan struct{}
+	anchored      bool
+	anchorPTSNs   int64
 	baseTC        int64
-	startedAt     time.Time
 	videoFrames   int64
 	audioChunks   int64
 	totalSamples  int64
-	lastVideoTC   int64
-	lastAudioTC   int64
+	lastVideoPTS  int64
+	lastAudioPTS  int64
+	lastVideoAt   time.Time
+	lastAudioAt   time.Time
 	maxVideoGapMs int64
 	maxAudioGapMs int64
+	actualFPS     float64
+	lastFPSAt     time.Time
+	lastFPSFrame  int64
 }
 
-func startNDISender(id, name string, udpPort, width, height, fps int, ffmpegBin string) (*ndiSender, error) {
+func startNDISender(id, name string, udpPort, width, height, fps int, _ string) (*ndiSender, error) {
+	return startNDISenderRational(id, name, udpPort, width, height, fps, 1, false)
+}
+
+func startNDISenderRational(id, name string, udpPort, width, height, fpsNum, fpsDen int, interlaced bool) (*ndiSender, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		name = "BIO_PLAYOUT_1"
@@ -288,18 +288,21 @@ func startNDISender(id, name string, udpPort, width, height, fps int, ffmpegBin 
 	if width <= 0 || height <= 0 {
 		width, height = 1920, 1080
 	}
-	if fps <= 0 {
-		fps = 25
+	if fpsNum <= 0 || fpsDen <= 0 {
+		fpsNum, fpsDen = 25, 1
 	}
 	dll, err := loadNDIDLL()
 	if err != nil {
 		return nil, err
 	}
 
+	// Single master clock policy: Stage-2 Master PTS drives timing for BOTH video and audio.
+	// Setting clockVideo=0 and clockAudio=0 eliminates double-clocking beat jitter and ensures
+	// NDI receivers align video and audio purely by their shared real 100ns timecode.
 	nameC := append([]byte(name), 0)
 	createCfg := ndiSendCreate{
 		pNDIName:   &nameC[0],
-		clockVideo: 1,
+		clockVideo: 0,
 		clockAudio: 0,
 	}
 	handle, _, createErr := dll.procSendCreate.Call(uintptr(unsafe.Pointer(&createCfg)))
@@ -311,544 +314,228 @@ func startNDISender(id, name string, udpPort, width, height, fps int, ffmpegBin 
 		return nil, fmt.Errorf("NDIlib_send_create başarısız (%s): %v", name, createErr)
 	}
 
-	// Pre-bind loopback TCP listener BEFORE Stage-2 FFmpeg starts so Stage-2 connects
-	// with lossless TCP backpressure and zero UDP buffer overrun or bind/TOCTOU races.
-	var tsLn net.Listener
-	if udpPort > 0 {
-		tsLn, err = net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", udpPort))
-	}
-	if tsLn == nil {
-		tsLn, err = net.Listen("tcp4", "127.0.0.1:0")
-		if err != nil {
-			_, _, _ = dll.procSendDestroy.Call(handle)
-			return nil, fmt.Errorf("NDI TCP giriş dinleyicisi açılamadı: %w", err)
-		}
-	}
-	if addr, ok := tsLn.Addr().(*net.TCPAddr); ok && addr.Port > 0 {
-		udpPort = addr.Port
-	}
-
-	audioLn, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		_ = tsLn.Close()
-		_, _, _ = dll.procSendDestroy.Call(handle)
-		return nil, fmt.Errorf("NDI ses köprüsü dinleyicisi açılamadı: %w", err)
-	}
-	audioAddr := audioLn.Addr().String()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	vf := fmt.Sprintf("fps=%d,scale=%d:%d:flags=bilinear,format=uyvy422", fps, width, height)
-	args := []string{
-		"-hide_banner", "-loglevel", "warning",
-		"-fflags", "+genpts+discardcorrupt",
-		"-analyzeduration", "1500000", "-probesize", "1048576",
-		"-f", "mpegts", "-i", "pipe:0",
-		"-map", "0:v:0",
-		"-vf", vf,
-		"-f", "rawvideo",
-		"pipe:1",
-		"-map", "0:a:0?",
-		"-af", "aresample=48000:async=1000:min_hard_comp=0.100000",
-		"-ac", "2", "-ar", "48000",
-		"-flush_packets", "1",
-		"-f", "f32le", "tcp://" + audioAddr,
-	}
-	cmd := exec.CommandContext(ctx, fallbackStr(ffmpegBin, "ffmpeg"), args...)
-	proc.HideWindow(cmd)
-	stdinPipe, err := cmd.StdinPipe()
-	if err != nil {
-		cancel()
-		_ = tsLn.Close()
-		_ = audioLn.Close()
-		_, _, _ = dll.procSendDestroy.Call(handle)
-		return nil, fmt.Errorf("NDI giriş borusu açılamadı: %w", err)
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		cancel()
-		_ = stdinPipe.Close()
-		_ = tsLn.Close()
-		_ = audioLn.Close()
-		_, _, _ = dll.procSendDestroy.Call(handle)
-		return nil, fmt.Errorf("NDI video borusu açılamadı: %w", err)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		cancel()
-		_ = stdinPipe.Close()
-		_ = tsLn.Close()
-		_ = audioLn.Close()
-		_, _, _ = dll.procSendDestroy.Call(handle)
-		return nil, fmt.Errorf("NDI stderr borusu açılamadı: %w", err)
-	}
-	if err := cmd.Start(); err != nil {
-		cancel()
-		_ = stdinPipe.Close()
-		_ = tsLn.Close()
-		_ = audioLn.Close()
-		_, _, _ = dll.procSendDestroy.Call(handle)
-		return nil, fmt.Errorf("NDI FFmpeg köprüsü başlatılamadı: %w", err)
-	}
-
 	s := &ndiSender{
-		id:           id,
-		name:         name,
-		udpPort:      udpPort,
-		width:        width,
-		height:       height,
-		fps:          fps,
-		ffmpegBin:    ffmpegBin,
-		cancel:       cancel,
-		cmd:          cmd,
-		tsLn:         tsLn,
-		audioLn:      audioLn,
-		dll:          dll,
-		handle:       handle,
-		doneCh:       make(chan struct{}),
-		videoReadyCh: make(chan struct{}),
-		audioReadyCh: make(chan struct{}),
-		startedAt:    time.Now(),
+		id:         id,
+		name:       name,
+		udpPort:    udpPort,
+		width:      width,
+		height:     height,
+		fpsNum:     fpsNum,
+		fpsDen:     fpsDen,
+		interlaced: interlaced,
+		dll:        dll,
+		handle:     handle,
+		doneCh:     make(chan struct{}),
+		lastFPSAt:  time.Now(),
+	}
+	s.wg.Add(1)
+	go s.heartbeatLoop()
+	log.Printf("[NDI] Dogrudan PTS-senkron gonderici baslatildi (Stage-3 yok): name=%s %dx%d@%d/%d interlaced=%v clockVideo=0 clockAudio=0",
+		name, width, height, fpsNum, fpsDen, interlaced)
+	return s, nil
+}
+
+func (s *ndiSender) ConsumerID() string   { return "ndi:" + s.id }
+func (s *ndiSender) ConsumerName() string { return s.name }
+func (s *ndiSender) ConsumerType() string { return "ndi" }
+func (s *ndiSender) BoundPort() int       { return s.udpPort }
+
+// mapPTSToTimecode maps a real Stage-2 Matroska PTS (ns) onto a shared 100ns NDI timeline.
+// Anchoring on the first observed packet (video OR audio) preserves the exact real PTS delta
+// between video frame 0 and audio chunk 0 (zero GOP offset, zero buffer-drop skew).
+func (s *ndiSender) mapPTSToTimecode(ptsNs int64) int64 {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+	if !s.anchored {
+		s.anchored = true
+		s.anchorPTSNs = ptsNs
+		s.baseTC = time.Now().UnixNano() / 100
+		log.Printf("[NDI-SYNC] name=%s ortak PTS saati kilitlendi: anchorPTS=%dms baseTC=%d",
+			s.name, ptsNs/1_000_000, s.baseTC)
+	}
+	deltaNs := ptsNs - s.anchorPTSNs
+	// Re-anchor cleanly only on massive discontinuity (>10s jump backward/forward).
+	if deltaNs < -10_000_000_000 || deltaNs > 86_400_000_000_000 {
+		s.anchorPTSNs = ptsNs
+		s.baseTC = time.Now().UnixNano() / 100
+		deltaNs = 0
+		log.Printf("[NDI-SYNC] name=%s buyuk PTS sicramasi algilandi, ortak saat yenilendi: pts=%dms",
+			s.name, ptsNs/1_000_000)
+	}
+	return s.baseTC + (deltaNs / 100)
+}
+
+func (s *ndiSender) OnVideoFrame(f RawVideoFrame) {
+	if len(f.Data) == 0 || f.Width <= 0 || f.Height <= 0 {
+		return
+	}
+	tc := s.mapPTSToTimecode(f.PTSNs)
+	fNum := f.FrameRateN
+	fDen := f.FrameRateD
+	if fNum <= 0 || fDen <= 0 {
+		fNum, fDen = s.fpsNum, s.fpsDen
+	}
+	formatType := ndiFrameProgressive
+	if f.Interlaced || s.interlaced {
+		formatType = ndiFrameInterleaved
+	}
+	aspect := float32(f.Width) / float32(f.Height)
+
+	s.mu.RLock()
+	if s.stopped || s.handle == 0 {
+		s.mu.RUnlock()
+		return
+	}
+	frame := ndiVideoFrameV2{
+		xres:               int32(f.Width),
+		yres:               int32(f.Height),
+		fourCC:             ndiFourCCUYVY,
+		frameRateN:         int32(fNum),
+		frameRateD:         int32(fDen),
+		pictureAspectRatio: aspect,
+		frameFormatType:    formatType,
+		timecode:           tc,
+		pData:              uintptr(unsafe.Pointer(&f.Data[0])),
+		lineStrideInBytes:  int32(f.Stride),
+	}
+	_, _, _ = s.dll.procSendVideoV2.Call(s.handle, uintptr(unsafe.Pointer(&frame)))
+	runtime.KeepAlive(f.Data)
+	s.mu.RUnlock()
+
+	now := time.Now()
+	s.syncMu.Lock()
+	s.videoFrames++
+	s.lastVideoPTS = f.PTSNs
+	if !s.lastVideoAt.IsZero() {
+		if gap := now.Sub(s.lastVideoAt).Milliseconds(); gap > s.maxVideoGapMs {
+			s.maxVideoGapMs = gap
+		}
+	}
+	s.lastVideoAt = now
+	if dt := now.Sub(s.lastFPSAt).Seconds(); dt >= 1.0 {
+		s.actualFPS = float64(s.videoFrames-s.lastFPSFrame) / dt
+		s.lastFPSFrame = s.videoFrames
+		s.lastFPSAt = now
+	}
+	s.syncMu.Unlock()
+}
+
+func (s *ndiSender) OnAudioChunk(c RawAudioChunk) {
+	if c.Samples <= 0 || c.Channels <= 0 || len(c.Data) < c.Samples*c.Channels*4 {
+		return
+	}
+	tc := s.mapPTSToTimecode(c.PTSNs)
+	sr := c.SampleRate
+	if sr <= 0 {
+		sr = 48000
+	}
+	ch := c.Channels
+	totalFloats := c.Samples * ch
+
+	s.planarMu.Lock()
+	if cap(s.planarBuf) < totalFloats {
+		s.planarBuf = make([]float32, totalFloats)
+	}
+	planar := s.planarBuf[:totalFloats]
+
+	// De-interleave f32le [L0,R0,L1,R1...] into NDI planar [L0..Ln-1, R0..Rn-1].
+	frameBytes := ch * 4
+	for i := 0; i < c.Samples; i++ {
+		base := i * frameBytes
+		for chIdx := 0; chIdx < ch; chIdx++ {
+			off := base + chIdx*4
+			planar[chIdx*c.Samples+i] = math.Float32frombits(binary.LittleEndian.Uint32(c.Data[off : off+4]))
+		}
 	}
 
-	log.Printf("[NDI] Kopru baslatildi: name=%s pid=%d %dx%d@%dfps tcp=127.0.0.1:%d audioTCP=%s clockVideo=1 cmd=%s %s",
-		name, cmd.Process.Pid, width, height, fps, udpPort, audioAddr, fallbackStr(ffmpegBin, "ffmpeg"), strings.Join(args, " "))
-	s.wg.Add(4)
-	go s.tsRelayLoop(tsLn, stdinPipe)
-	go s.videoLoop(stdout)
-	go s.audioLoop(audioLn)
-	go s.heartbeatLoop()
-	go func() {
-		dedup := newDedupLogger("FFMPEG-NDI:" + name)
-		var tail []string
-		buf := make([]byte, 4096)
-		var lineBuf strings.Builder
-		flushLine := func(raw string) {
-			ln := strings.TrimSpace(raw)
-			if ln == "" {
-				return
-			}
-			dedup.Log(ln)
-			tail = append(tail, redactLogText(ln))
-			if len(tail) > 5 {
-				tail = tail[len(tail)-5:]
-			}
+	s.mu.RLock()
+	if s.stopped || s.handle == 0 {
+		s.mu.RUnlock()
+		s.planarMu.Unlock()
+		return
+	}
+	aFrame := ndiAudioFrameV2{
+		sampleRate:           int32(sr),
+		noChannels:           int32(ch),
+		noSamples:            int32(c.Samples),
+		timecode:             tc,
+		pData:                uintptr(unsafe.Pointer(&planar[0])),
+		channelStrideInBytes: int32(c.Samples * 4),
+	}
+	_, _, _ = s.dll.procSendAudioV2.Call(s.handle, uintptr(unsafe.Pointer(&aFrame)))
+	runtime.KeepAlive(planar)
+	s.mu.RUnlock()
+	s.planarMu.Unlock()
+
+	now := time.Now()
+	s.syncMu.Lock()
+	s.audioChunks++
+	s.totalSamples += int64(c.Samples)
+	s.lastAudioPTS = c.PTSNs
+	if !s.lastAudioAt.IsZero() {
+		if gap := now.Sub(s.lastAudioAt).Milliseconds(); gap > s.maxAudioGapMs {
+			s.maxAudioGapMs = gap
 		}
-		for {
-			n, rErr := stderr.Read(buf)
-			if n > 0 {
-				lineBuf.Write(buf[:n])
-				text := lineBuf.String()
-				if idx := strings.LastIndex(text, "\n"); idx >= 0 {
-					for _, ln := range strings.Split(text[:idx], "\n") {
-						flushLine(ln)
-					}
-					lineBuf.Reset()
-					lineBuf.WriteString(text[idx+1:])
-				}
-			}
-			if rErr != nil {
-				break
-			}
-		}
-		if rem := lineBuf.String(); strings.TrimSpace(rem) != "" {
-			flushLine(rem)
-		}
-		dedup.Flush()
-		waitErr := cmd.Wait()
-		s.mu.Lock()
-		wasStopped := s.stopped
-		s.cmdExited = true
-		s.mu.Unlock()
-		log.Printf("[NDI] Kopru cikis: name=%s pid=%d wasStopped=%v err=%v stderr=%s",
-			name, cmd.Process.Pid, wasStopped, waitErr, truncateForLog(strings.Join(tail, " | "), 300))
-	}()
-	return s, nil
+	}
+	s.lastAudioAt = now
+	s.syncMu.Unlock()
+}
+
+func (s *ndiSender) SyncStatus() domain.AVSyncStatus {
+	s.mu.RLock()
+	active := !s.stopped && s.handle != 0
+	s.mu.RUnlock()
+
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+	driftMs := int64(0)
+	if s.lastVideoPTS > 0 && s.lastAudioPTS > 0 {
+		driftMs = (s.lastVideoPTS - s.lastAudioPTS) / 1_000_000
+	}
+	return domain.AVSyncStatus{
+		ID:            s.id,
+		Name:          s.name,
+		Type:          "ndi",
+		Active:        active,
+		ClockSource:   "stage2_pts",
+		VideoFrames:   s.videoFrames,
+		AudioChunks:   s.audioChunks,
+		AudioSamples:  s.totalSamples,
+		ActualFPS:     math.Round(s.actualFPS*100) / 100,
+		AVDriftMs:     driftMs,
+		LastVideoPTS:  s.lastVideoPTS / 1_000_000,
+		LastAudioPTS:  s.lastAudioPTS / 1_000_000,
+		MaxVideoGapMs: s.maxVideoGapMs,
+		MaxAudioGapMs: s.maxAudioGapMs,
+	}
 }
 
 func (s *ndiSender) heartbeatLoop() {
 	defer s.wg.Done()
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
-	var prevFrames int64
-	prevAt := time.Now()
 	for {
 		select {
 		case <-s.doneCh:
 			return
-		case now := <-t.C:
-			dt := now.Sub(prevAt).Seconds()
-			s.syncMu.Lock()
-			vf := s.videoFrames
-			ac := s.audioChunks
-			ts := s.totalSamples
-			vtc := s.lastVideoTC
-			atc := s.lastAudioTC
-			vg := s.maxVideoGapMs
-			ag := s.maxAudioGapMs
-			base := s.baseTC
-			s.syncMu.Unlock()
-
-			actualFPS := 0.0
-			if dt > 0.1 {
-				actualFPS = float64(vf-prevFrames) / dt
-			}
-			prevFrames = vf
-			prevAt = now
-			driftStr := "n/a"
-			if vtc > 0 && atc > 0 {
-				driftMs := (vtc - atc) / 10000
-				driftStr = fmt.Sprintf("%+dms", driftMs)
-			}
-			log.Printf("[NDI-SYNC] name=%s baseTC=%d vFrames=%d actualFPS=%.2f aChunks=%d aSamples=%d avDrift=%s maxVideoGapMs=%d maxAudioGapMs=%d",
-				s.name, base, vf, actualFPS, ac, ts, driftStr, vg, ag)
+		case <-t.C:
+			st := s.SyncStatus()
+			log.Printf("[NDI-SYNC] name=%s clock=%s vFrames=%d actualFPS=%.2f aChunks=%d aSamples=%d avDrift=%+dms maxVideoGapMs=%d maxAudioGapMs=%d",
+				s.name, st.ClockSource, st.VideoFrames, st.ActualFPS, st.AudioChunks, st.AudioSamples, st.AVDriftMs, st.MaxVideoGapMs, st.MaxAudioGapMs)
 		}
 	}
 }
 
-// markVideoReady anchors the shared NDI t=0 timecode on the very first decoded video frame.
-// If audio already had to start after the safety fallback timeout, return that existing baseTC
-// and compute the starting video frame offset so A/V remain aligned.
-func (s *ndiSender) markVideoReady() (baseTC int64, startFrameIdx int64) {
-	nowTC := time.Now().UnixNano() / 100
-	s.syncMu.Lock()
-	if !s.videoReady {
-		s.videoReady = true
-		close(s.videoReadyCh)
-	}
-	if s.baseTC == 0 {
-		s.baseTC = nowTC
-		s.syncMu.Unlock()
-		log.Printf("[NDI-SYNC] name=%s ilk video karesi alindi, ortak baseTC=%d secildi", s.name, nowTC)
-		return nowTC, 0
-	}
-	tc := s.baseTC
-	elapsed100ns := nowTC - tc
-	fps64 := int64(maxInt(1, s.fps))
-	var startIdx int64
-	if elapsed100ns > 0 {
-		startIdx = (elapsed100ns * fps64) / 10_000_000
-	}
-	s.syncMu.Unlock()
-	log.Printf("[NDI-SYNC] name=%s video gec hazir oldu, ortak baseTC=%d ile hizalandi (startFrame=%d offset=%dms)",
-		s.name, tc, startIdx, elapsed100ns/10000)
-	return tc, startIdx
+func (s *ndiSender) matches(name string, _, width, height, fps int) bool {
+	return s.matchesRational(name, width, height, fps, 1, false)
 }
 
-func (s *ndiSender) BoundPort() int {
-	if s == nil {
-		return 0
-	}
-	return s.udpPort
-}
-
-func (s *ndiSender) tsRelayLoop(ln net.Listener, dst io.WriteCloser) {
-	defer s.wg.Done()
-	defer dst.Close()
-	buf := make([]byte, 64*1024)
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		s.mu.Lock()
-		if s.stopped {
-			s.mu.Unlock()
-			_ = conn.Close()
-			return
-		}
-		s.tsConn = conn
-		s.mu.Unlock()
-		if tcp, ok := conn.(*net.TCPConn); ok {
-			_ = tcp.SetNoDelay(true)
-			_ = tcp.SetReadBuffer(2 * 1024 * 1024)
-		}
-		log.Printf("[NDI] TCP akis baglandi: name=%s remote=%s", s.name, conn.RemoteAddr().String())
-		for {
-			n, rErr := conn.Read(buf)
-			if n > 0 {
-				if _, wErr := dst.Write(buf[:n]); wErr != nil {
-					_ = conn.Close()
-					return
-				}
-			}
-			if rErr != nil {
-				break
-			}
-		}
-		_ = conn.Close()
-		s.mu.Lock()
-		if s.tsConn == conn {
-			s.tsConn = nil
-		}
-		done := s.stopped || s.cmdExited
-		s.mu.Unlock()
-		if done {
-			return
-		}
-		log.Printf("[NDI] TCP akis kesildi, Stage-2 yeniden baglantisi bekleniyor: name=%s", s.name)
-	}
-}
-
-func (s *ndiSender) videoLoop(r io.Reader) {
-	defer s.wg.Done()
-	frameSize := s.width * s.height * 2 // UYVY 4:2:2 packed
-	buf := make([]byte, frameSize)
-	stride := int32(s.width * 2)
-	aspect := float32(s.width) / float32(s.height)
-	fps64 := int64(maxInt(1, s.fps))
-	frameDur := time.Second / time.Duration(fps64)
-	var baseTC int64
-	var frameIdx int64
-	var paceOrigin time.Time
-	var paceIdx int64
-	var lastGapWarn time.Time
-
-	for {
-		readStart := time.Now()
-		_, err := io.ReadFull(r, buf)
-		gapMs := time.Since(readStart).Milliseconds()
-		if err != nil {
-			log.Printf("[NDI] videoLoop cikis: name=%s frames=%d err=%v", s.name, frameIdx, err)
-			return
-		}
-		if baseTC == 0 {
-			baseTC, frameIdx = s.markVideoReady()
-			paceOrigin = time.Now()
-			paceIdx = 0
-		} else {
-			shouldWarn := false
-			s.syncMu.Lock()
-			if gapMs > s.maxVideoGapMs {
-				s.maxVideoGapMs = gapMs
-			}
-			s.syncMu.Unlock()
-			if gapMs > 500 && time.Since(lastGapWarn) > 2*time.Second {
-				lastGapWarn = time.Now()
-				shouldWarn = true
-			}
-			if shouldWarn {
-				log.Printf("[NDI-SYNC] UYARI: video okuma gecikmesi name=%s frame=%d gap=%dms", s.name, frameIdx, gapMs)
-			}
-
-			// Enforce strict monotonic wall-clock FPS ceiling so upstream bursts never overdrive NDI.
-			paceIdx++
-			target := paceOrigin.Add(time.Duration(paceIdx) * frameDur)
-			wait := time.Until(target)
-			if wait > 2*time.Millisecond {
-				if wait > 500*time.Millisecond {
-					wait = frameDur
-					paceOrigin = time.Now()
-					paceIdx = 0
-				}
-				timer := time.NewTimer(wait)
-				select {
-				case <-s.doneCh:
-					timer.Stop()
-					return
-				case <-timer.C:
-				}
-			} else if wait < -1500*time.Millisecond {
-				// Upstream stalled; re-anchor paceOrigin so we don't burst catch-up frames.
-				paceOrigin = time.Now()
-				paceIdx = 0
-			}
-		}
-		tc := baseTC + (frameIdx*10_000_000)/fps64
-		frameIdx++
-
-		s.mu.RLock()
-		if s.stopped || s.handle == 0 {
-			s.mu.RUnlock()
-			log.Printf("[NDI] videoLoop durduruldu: name=%s frames=%d", s.name, frameIdx)
-			return
-		}
-		frame := ndiVideoFrameV2{
-			xres:               int32(s.width),
-			yres:               int32(s.height),
-			fourCC:             ndiFourCCUYVY,
-			frameRateN:         int32(s.fps),
-			frameRateD:         1,
-			pictureAspectRatio: aspect,
-			frameFormatType:    ndiFrameProgressive,
-			timecode:           tc,
-			pData:              uintptr(unsafe.Pointer(&buf[0])),
-			lineStrideInBytes:  stride,
-		}
-		_, _, _ = s.dll.procSendVideoV2.Call(s.handle, uintptr(unsafe.Pointer(&frame)))
-		runtime.KeepAlive(buf)
-		s.mu.RUnlock()
-
-		s.syncMu.Lock()
-		s.videoFrames = frameIdx
-		s.lastVideoTC = tc
-		s.syncMu.Unlock()
-	}
-}
-
-func (s *ndiSender) audioLoop(ln net.Listener) {
-	defer s.wg.Done()
-	conn, err := ln.Accept()
-	if err != nil {
-		log.Printf("[NDI] audioLoop accept cikis: name=%s err=%v", s.name, err)
-		return
-	}
-	s.mu.Lock()
-	if s.stopped {
-		s.mu.Unlock()
-		_ = conn.Close()
-		return
-	}
-	s.audioConn = conn
-	s.mu.Unlock()
-	if tcp, ok := conn.(*net.TCPConn); ok {
-		_ = tcp.SetNoDelay(true)
-	}
-	log.Printf("[NDI] audioLoop baglandi: name=%s remote=%s", s.name, conn.RemoteAddr().String())
-	defer conn.Close()
-
-	const sampleRate = 48000
-	const channels = 2
-	samplesPerChunk := sampleRate / maxInt(1, s.fps)
-	if samplesPerChunk < 480 {
-		samplesPerChunk = 1024
-	}
-	rawSize := samplesPerChunk * channels * 4
-	rawBuf := make([]byte, rawSize)
-	planar := make([]float32, samplesPerChunk*channels)
-
-	sendChunk := func(raw []byte, tc int64) bool {
-		// De-interleave f32le L,R,L,R into planar [L0..Ln-1, R0..Rn-1] for NDIlib_send_send_audio_v2.
-		for i := 0; i < samplesPerChunk; i++ {
-			off := i * 8
-			planar[i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[off : off+4]))
-			planar[samplesPerChunk+i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[off+4 : off+8]))
-		}
-		s.mu.RLock()
-		if s.stopped || s.handle == 0 {
-			s.mu.RUnlock()
-			return false
-		}
-		aFrame := ndiAudioFrameV2{
-			sampleRate:           sampleRate,
-			noChannels:           channels,
-			noSamples:            int32(samplesPerChunk),
-			timecode:             tc,
-			pData:                uintptr(unsafe.Pointer(&planar[0])),
-			channelStrideInBytes: int32(samplesPerChunk * 4),
-		}
-		_, _, _ = s.dll.procSendAudioV2.Call(s.handle, uintptr(unsafe.Pointer(&aFrame)))
-		runtime.KeepAlive(planar)
-		s.mu.RUnlock()
-		return true
-	}
-
-	const maxLeadInChunks = 150 // up to ~6s of 48kHz stereo f32le (~1.1 MB max)
-	var leadIn [][]byte
-	var baseTC int64
-	var totalSamples int64
-	var chunkIdx int64
-	var firstAudioAt time.Time
-	var lastGapWarn time.Time
-
-	for {
-		readStart := time.Now()
-		_, err := io.ReadFull(conn, rawBuf)
-		gapMs := time.Since(readStart).Milliseconds()
-		if err != nil {
-			log.Printf("[NDI] audioLoop cikis: name=%s chunks=%d samples=%d err=%v", s.name, chunkIdx, totalSamples, err)
-			return
-		}
-		if baseTC == 0 {
-			if firstAudioAt.IsZero() {
-				firstAudioAt = time.Now()
-				s.syncMu.Lock()
-				if !s.audioReady {
-					s.audioReady = true
-					close(s.audioReadyCh)
-				}
-				s.syncMu.Unlock()
-			}
-			// Buffer early audio chunks (chunk 0, 1, ...) instead of discarding them.
-			// FFmpeg decodes audio/video from the same stream t=0; audio only arrives first
-			// because each chunk is ~7.6 KB vs ~4.15 MB per 1080p UYVY video frame.
-			// Once video anchors baseTC, flushing from chunk 0 yields exact 0ms A/V alignment.
-			s.syncMu.Lock()
-			if s.baseTC != 0 {
-				baseTC = s.baseTC
-				s.syncMu.Unlock()
-				log.Printf("[NDI-SYNC] name=%s ses video ile hizalandi: tamponlananPaket=%d bekleme=%dms baseTC=%d",
-					s.name, len(leadIn), time.Since(firstAudioAt).Milliseconds(), baseTC)
-			} else if time.Since(firstAudioAt) >= 5*time.Second {
-				s.baseTC = time.Now().UnixNano() / 100
-				baseTC = s.baseTC
-				s.syncMu.Unlock()
-				log.Printf("[NDI-SYNC] UYARI: name=%s 5sn icinde video gelmedi, ses kendi baseTC=%d ile baslatildi (tampon=%d)",
-					s.name, baseTC, len(leadIn))
-			} else {
-				s.syncMu.Unlock()
-				cp := make([]byte, rawSize)
-				copy(cp, rawBuf)
-				if len(leadIn) < maxLeadInChunks {
-					leadIn = append(leadIn, cp)
-				} else {
-					copy(leadIn, leadIn[1:])
-					leadIn[len(leadIn)-1] = cp
-				}
-				continue
-			}
-
-			// Flush buffered chunks in strict order starting from t=0 (baseTC).
-			for i, pkt := range leadIn {
-				tc := baseTC + (int64(i)*10_000_000)/int64(s.fps)
-				chunkIdx++
-				totalSamples += int64(samplesPerChunk)
-				if !sendChunk(pkt, tc) {
-					log.Printf("[NDI] audioLoop durduruldu (tampon bosaltma): name=%s chunks=%d samples=%d", s.name, chunkIdx, totalSamples)
-					return
-				}
-				s.syncMu.Lock()
-				s.audioChunks = chunkIdx
-				s.totalSamples = totalSamples
-				s.lastAudioTC = tc
-				s.syncMu.Unlock()
-			}
-			leadIn = nil
-		} else {
-			shouldWarn := false
-			s.syncMu.Lock()
-			if gapMs > s.maxAudioGapMs {
-				s.maxAudioGapMs = gapMs
-			}
-			s.syncMu.Unlock()
-			if gapMs > 500 && time.Since(lastGapWarn) > 2*time.Second {
-				lastGapWarn = time.Now()
-				shouldWarn = true
-			}
-			if shouldWarn {
-				log.Printf("[NDI-SYNC] UYARI: ses okuma gecikmesi name=%s chunk=%d gap=%dms", s.name, chunkIdx, gapMs)
-			}
-		}
-
-		tc := baseTC + (chunkIdx*10_000_000)/int64(s.fps)
-		chunkIdx++
-		totalSamples += int64(samplesPerChunk)
-		if !sendChunk(rawBuf, tc) {
-			log.Printf("[NDI] audioLoop durduruldu: name=%s chunks=%d samples=%d", s.name, chunkIdx, totalSamples)
-			return
-		}
-		s.syncMu.Lock()
-		s.audioChunks = chunkIdx
-		s.totalSamples = totalSamples
-		s.lastAudioTC = tc
-		s.syncMu.Unlock()
-	}
-}
-
-func (s *ndiSender) matches(name string, udpPort, width, height, fps int) bool {
+func (s *ndiSender) matchesRational(name string, width, height, fpsNum, fpsDen int, interlaced bool) bool {
 	s.mu.RLock()
-	alive := !s.stopped && !s.cmdExited
+	alive := !s.stopped && s.handle != 0
 	s.mu.RUnlock()
-	return alive && s.name == name && s.udpPort == udpPort && s.width == width && s.height == height && s.fps == fps
+	return alive && s.name == name && s.width == width && s.height == height &&
+		s.fpsNum == fpsNum && s.fpsDen == fpsDen && s.interlaced == interlaced
 }
 
 func (s *ndiSender) Stop() {
@@ -858,44 +545,18 @@ func (s *ndiSender) Stop() {
 		return
 	}
 	s.stopped = true
-	cancel := s.cancel
-	cmd := s.cmd
-	tsLn := s.tsLn
-	ln := s.audioLn
-	tsConn := s.tsConn
-	audioConn := s.audioConn
 	doneCh := s.doneCh
 	handle := s.handle
 	dll := s.dll
-	s.tsConn = nil
-	s.audioConn = nil
 	s.handle = 0
 	s.mu.Unlock()
 
 	if doneCh != nil {
 		close(doneCh)
 	}
-	if cancel != nil {
-		cancel()
-	}
-	if tsConn != nil {
-		_ = tsConn.Close()
-	}
-	if audioConn != nil {
-		_ = audioConn.Close()
-	}
-	if tsLn != nil {
-		_ = tsLn.Close()
-	}
-	if ln != nil {
-		_ = ln.Close()
-	}
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Kill()
-	}
 	s.wg.Wait()
 	if handle != 0 && dll != nil {
 		_, _, _ = dll.procSendDestroy.Call(handle)
 	}
-	log.Printf("NDI yayını durduruldu: %s", s.name)
+	log.Printf("[NDI] Yayin durduruldu: %s", s.name)
 }

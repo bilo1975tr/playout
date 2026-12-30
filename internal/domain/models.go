@@ -180,21 +180,30 @@ type OverlayConfig struct {
 	EmergencyActive      bool                 `json:"emergency_active"`
 }
 
-// OutputTarget defines a single simulcast broadcast destination (HLS, YouTube, Facebook, NDI, RTMP, SRT, UDP).
+// OutputTarget defines a single simulcast broadcast destination (HLS, YouTube, Facebook, NDI, SDI, RTMP, SRT, UDP).
 type OutputTarget struct {
-	ID        string `json:"id" yaml:"id"`
-	Name      string `json:"name" yaml:"name"`
-	Type      string `json:"type" yaml:"type"` // hls | youtube | facebook | twitch | rtmp | ndi | srt | udp | null
-	Enabled   bool   `json:"enabled" yaml:"enabled"`
-	URL       string `json:"url" yaml:"url"`
-	StreamKey string `json:"stream_key,omitempty" yaml:"stream_key,omitempty"`
-	BridgeURL string `json:"bridge_url,omitempty" yaml:"bridge_url,omitempty"`
+	ID            string `json:"id" yaml:"id"`
+	Name          string `json:"name" yaml:"name"`
+	Type          string `json:"type" yaml:"type"` // hls | youtube | facebook | twitch | rtmp | ndi | sdi | srt | udp | null
+	Enabled       bool   `json:"enabled" yaml:"enabled"`
+	URL           string `json:"url" yaml:"url"`
+	StreamKey     string `json:"stream_key,omitempty" yaml:"stream_key,omitempty"`
+	BridgeURL     string `json:"bridge_url,omitempty" yaml:"bridge_url,omitempty"`
+	DeviceID      string `json:"device_id,omitempty" yaml:"device_id,omitempty"`           // SDI/DeckLink device name or index
+	VideoMode     string `json:"video_mode,omitempty" yaml:"video_mode,omitempty"`         // auto | 1080p25 | 1080p50 | 1080i50 | 1080p2997 | 1080p5994 | 720p50 | 2160p25
+	AudioChannels int    `json:"audio_channels,omitempty" yaml:"audio_channels,omitempty"` // 2 (default) | 8
+	PixelFormat   string `json:"pixel_format,omitempty" yaml:"pixel_format,omitempty"`     // uyvy422 (default) | v210 | bgra
+	ReferenceMode string `json:"reference_mode,omitempty" yaml:"reference_mode,omitempty"` // internal | genlock | free_run
+	KeyFillMode   string `json:"key_fill_mode,omitempty" yaml:"key_fill_mode,omitempty"`   // none | internal | external
 }
 
 // VideoProfile holds broadcast encoding resolution, framerate, bitrate, codec, hardware acceleration, and aspect handling.
 type VideoProfile struct {
 	Resolution    string `json:"resolution" yaml:"resolution"`
 	FPS           int    `json:"fps" yaml:"fps"`
+	FrameRateNum  int    `json:"frame_rate_num,omitempty" yaml:"frame_rate_num,omitempty"` // Optional rational FPS numerator (e.g., 30000 for 29.97)
+	FrameRateDen  int    `json:"frame_rate_den,omitempty" yaml:"frame_rate_den,omitempty"` // Optional rational FPS denominator (e.g., 1001 for 29.97)
+	ScanMode      string `json:"scan_mode,omitempty" yaml:"scan_mode,omitempty"`           // progressive (default) | interlaced
 	VideoBitrate  string `json:"video_bitrate" yaml:"video_bitrate"`
 	AudioBitrate  string `json:"audio_bitrate" yaml:"audio_bitrate"`
 	Preset        string `json:"preset" yaml:"preset"`
@@ -203,19 +212,72 @@ type VideoProfile struct {
 	HardwareAccel string `json:"hardware_accel" yaml:"hardware_accel"` // auto | nvenc | qsv | amf | cpu
 }
 
-// MediaCapabilities reports host FFmpeg / ingest tool / GPU encoder support.
+// SDIDeviceInfo describes a detected SDI or capture/playout hardware device.
+type SDIDeviceInfo struct {
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	Backend      string   `json:"backend"` // "decklink" | "dshow" | "v4l2"
+	CanInput     bool     `json:"can_input"`
+	CanOutput    bool     `json:"can_output"`
+	DuplexMode   string   `json:"duplex_mode,omitempty"` // "half" | "full"
+	BusyInput    bool     `json:"busy_input,omitempty"`
+	BusyOutput   bool     `json:"busy_output,omitempty"`
+	SupportedModes []string `json:"supported_modes,omitempty"`
+}
+
+// SDISignalStatus describes the live status of an SDI input or output binding.
+type SDISignalStatus struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Direction     string `json:"direction"` // "input" | "output"
+	Device        string `json:"device"`
+	Backend       string `json:"backend"`
+	VideoMode     string `json:"video_mode,omitempty"`
+	AudioChannels int    `json:"audio_channels,omitempty"`
+	Active        bool   `json:"active"`
+	SignalLocked  bool   `json:"signal_locked"`
+	LastError     string `json:"last_error,omitempty"`
+}
+
+// AVSyncStatus exposes real-time audio/video synchronization telemetry for uncompressed outputs (NDI / SDI).
+type AVSyncStatus struct {
+	ID            string  `json:"id"`
+	Name          string  `json:"name"`
+	Type          string  `json:"type"` // "ndi" | "sdi" | "raw_hub"
+	Active        bool    `json:"active"`
+	ClockSource   string  `json:"clock_source"` // "stage2_pts" | "decklink_hw" | "bridge_mpegts"
+	VideoFrames   int64   `json:"video_frames"`
+	AudioChunks   int64   `json:"audio_chunks"`
+	AudioSamples  int64   `json:"audio_samples"`
+	DroppedFrames int64   `json:"dropped_frames"`
+	DroppedAudio  int64   `json:"dropped_audio"`
+	ActualFPS     float64 `json:"actual_fps"`
+	AVDriftMs     int64   `json:"av_drift_ms"`
+	LastVideoPTS  int64   `json:"last_video_pts_ms"`
+	LastAudioPTS  int64   `json:"last_audio_pts_ms"`
+	MaxVideoGapMs int64   `json:"max_video_gap_ms"`
+	MaxAudioGapMs int64   `json:"max_audio_gap_ms"`
+}
+
+// MediaCapabilities reports host FFmpeg / ingest tool / GPU encoder / NDI / SDI support.
 type MediaCapabilities struct {
-	FFmpegAvailable bool     `json:"ffmpeg_available"`
-	HasNDI          bool     `json:"has_ndi"`
-	HasNDIRuntime   bool     `json:"has_ndi_runtime"`
-	NDIRuntimePath  string   `json:"ndi_runtime_path,omitempty"`
-	HasYtDlp        bool     `json:"has_yt_dlp"`
-	HasTeeMuxer     bool     `json:"has_tee_muxer"`
-	Protocols       []string `json:"protocols"`
-	VideoEncoders   []string `json:"video_encoders,omitempty"`
-	PreferredH264   string   `json:"preferred_h264,omitempty"`
-	PreferredH265   string   `json:"preferred_h265,omitempty"`
-	HardwareDecode  bool     `json:"hardware_decode,omitempty"`
+	FFmpegAvailable   bool            `json:"ffmpeg_available"`
+	HasNDI            bool            `json:"has_ndi"`
+	HasNDIRuntime     bool            `json:"has_ndi_runtime"`
+	NDIRuntimePath    string          `json:"ndi_runtime_path,omitempty"`
+	HasSDI            bool            `json:"has_sdi"`
+	HasDeckLink       bool            `json:"has_decklink"`
+	HasDeckLinkFFmpeg bool            `json:"has_decklink_ffmpeg"`
+	HasDirectShow     bool            `json:"has_directshow"`
+	DeckLinkPath      string          `json:"decklink_path,omitempty"`
+	SDIDevices        []SDIDeviceInfo `json:"sdi_devices,omitempty"`
+	HasYtDlp          bool            `json:"has_yt_dlp"`
+	HasTeeMuxer       bool            `json:"has_tee_muxer"`
+	Protocols         []string        `json:"protocols"`
+	VideoEncoders     []string        `json:"video_encoders,omitempty"`
+	PreferredH264     string          `json:"preferred_h264,omitempty"`
+	PreferredH265     string          `json:"preferred_h265,omitempty"`
+	HardwareDecode    bool            `json:"hardware_decode,omitempty"`
 }
 
 // PSAMediaType distinguishes between full video/audio spots and lower-third PSAs per RTÜK rules.
@@ -293,24 +355,25 @@ type AsRunEntry struct {
 
 // MediaEngineHealth reports FFmpeg subprocess status and diagnostics.
 type MediaEngineHealth struct {
-	Running       bool              `json:"running"`
-	PID           int               `json:"pid"`
-	PipelineMode  string            `json:"pipeline_mode,omitempty"`
-	MasterPID     int               `json:"master_pid,omitempty"`
-	FeederPID     int               `json:"feeder_pid,omitempty"`
+	Running          bool              `json:"running"`
+	PID              int               `json:"pid"`
+	PipelineMode     string            `json:"pipeline_mode,omitempty"`
+	MasterPID        int               `json:"master_pid,omitempty"`
+	FeederPID        int               `json:"feeder_pid,omitempty"`
 	OutputMode       string            `json:"output_mode"`
 	OutputTarget     string            `json:"output_target"`
 	OverlaysBurnedIn bool              `json:"overlays_burned_in"`
 	ActiveOutputs    []OutputTarget    `json:"active_outputs"`
-	VideoProfile  VideoProfile      `json:"video_profile"`
-	Capabilities  MediaCapabilities `json:"capabilities"`
-	Warnings      []string          `json:"warnings,omitempty"`
-	LastCommand   string            `json:"last_command"`
-	LastError     string            `json:"last_error,omitempty"`
-	RestartCount  int               `json:"restart_count"`
-	FailoverCount int               `json:"failover_count"`
-	LastStartedAt time.Time         `json:"last_started_at,omitempty"`
-	RecentStderr  []string          `json:"recent_stderr"`
+	VideoProfile     VideoProfile      `json:"video_profile"`
+	Capabilities     MediaCapabilities `json:"capabilities"`
+	SyncStatuses     []AVSyncStatus    `json:"sync_statuses,omitempty"`
+	Warnings         []string          `json:"warnings,omitempty"`
+	LastCommand      string            `json:"last_command"`
+	LastError        string            `json:"last_error,omitempty"`
+	RestartCount     int               `json:"restart_count"`
+	FailoverCount    int               `json:"failover_count"`
+	LastStartedAt    time.Time         `json:"last_started_at,omitempty"`
+	RecentStderr     []string          `json:"recent_stderr"`
 }
 
 // PlayoutPolicy controls station automation rules: looping, gap-filling, PSA breaks, filler weather, and freeze watchdog.

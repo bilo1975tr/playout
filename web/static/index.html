@@ -365,7 +365,7 @@
         <form id="form-add-item" class="pt-5 divider-t grid grid-cols-1 sm:grid-cols-12 gap-3">
           <div class="sm:col-span-12 flex flex-wrap items-center justify-between gap-2">
             <span class="text-sm font-bold text-white">Yeni Yayın Kaynağı Ekle</span>
-            <span class="text-xs text-slate-400">MP4/MKV · RTMP · NDI · YouTube · SRT/UDP · HLS</span>
+            <span class="text-xs text-slate-400">MP4/MKV · RTMP · NDI · SDI/Capture · YouTube · SRT/UDP · HLS</span>
           </div>
           <div class="sm:col-span-4">
             <label class="block text-xs text-slate-400 mb-1">Protokol</label>
@@ -373,6 +373,7 @@
               <option value="file">Yerel Dosya</option>
               <option value="rtmp">RTMP / RTMPS</option>
               <option value="ndi">NDI Kaynağı</option>
+              <option value="sdi">SDI / Capture Kart</option>
               <option value="youtube">YouTube / Twitch</option>
               <option value="srt">SRT / UDP / RTSP</option>
               <option value="hls">HLS (.m3u8)</option>
@@ -386,10 +387,25 @@
             <label class="block text-xs text-slate-400 mb-1">Süre (sn)</label>
             <input id="pl-dur" type="number" min="1" value="30" class="field mono" />
           </div>
+          <div id="pl-sdi-picker" class="hidden sm:col-span-12 grid grid-cols-1 sm:grid-cols-12 gap-2 p-2.5 rounded bg-[#0E131D] border border-white/10">
+            <select id="pl-sdi-device" class="sm:col-span-6 field text-xs">
+              <option value="">Cihazlar taranıyor...</option>
+            </select>
+            <select id="pl-sdi-mode" class="sm:col-span-3 field text-xs">
+              <option value="auto">Otomatik Mod</option>
+              <option value="1080p25">1080p25</option>
+              <option value="1080p50">1080p50</option>
+              <option value="1080i50">1080i50</option>
+              <option value="1080p2997">1080p29.97</option>
+              <option value="1080p5994">1080p59.94</option>
+              <option value="720p50">720p50</option>
+            </select>
+            <button type="button" id="btn-refresh-sdi-in" class="sm:col-span-3 btn btn-neutral btn-sm">Cihazları Yenile</button>
+          </div>
           <div class="sm:col-span-12">
             <label class="block text-xs text-slate-400 mb-1">Kaynak Adresi / Dosya Yolu</label>
             <div class="flex gap-2">
-              <input id="pl-source" required class="field mono flex-1" placeholder="/medya/program.mp4 veya rtmp://... / https://..." />
+              <input id="pl-source" required class="field mono flex-1" placeholder="/medya/program.mp4 veya rtmp://... / sdi://..." />
               <button type="button" id="btn-probe-source" class="btn btn-neutral shrink-0 whitespace-nowrap">İncele</button>
             </div>
             <div id="pl-probe-status" class="hidden text-[11px] mt-1"></div>
@@ -1138,6 +1154,20 @@
               <div id="ndi-progress-text" class="text-[11px] mono text-slate-400">0%</div>
             </div>
           </div>
+          <div id="sdi-runtime-panel" class="p-3 rounded bg-[#0E131D] border border-white/10 flex flex-col gap-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="min-w-0">
+                <div class="text-xs font-semibold text-white">SDI / Capture Donanım Durumu (DeckLink &amp; DirectShow)</div>
+                <div id="sdi-runtime-msg" class="text-[11px] text-slate-400">Cihazlar kontrol ediliyor...</div>
+              </div>
+              <button type="button" id="btn-refresh-sdi" class="btn btn-neutral btn-sm shrink-0">Cihazları Tara</button>
+            </div>
+            <div id="sdi-devices-summary" class="hidden text-[11px] mono text-slate-300"></div>
+          </div>
+          <div id="av-sync-panel" class="p-3 rounded bg-[#0E131D] border border-white/10 flex flex-col gap-1.5">
+            <div class="text-xs font-semibold text-white">Canlı A/V Senkronizasyon (NDI / SDI · Ortak PTS)</div>
+            <div id="av-sync-body" class="text-[11px] mono text-slate-400">Aktif ham çıkış (NDI/SDI) bekleniyor...</div>
+          </div>
           <div id="outputs-list" class="flex flex-col divide-y divide-white/5"></div>
           <form id="form-add-output" class="pt-3 divider-t grid grid-cols-1 sm:grid-cols-12 gap-2">
             <select id="new-out-type" class="sm:col-span-3 field text-xs">
@@ -1146,11 +1176,12 @@
               <option value="youtube">YouTube Live</option>
               <option value="twitch">Twitch</option>
               <option value="ndi">NDI</option>
+              <option value="sdi">SDI (DeckLink)</option>
               <option value="srt">SRT</option>
               <option value="udp">UDP MPEG-TS</option>
             </select>
             <input id="new-out-name" required class="sm:col-span-3 field text-xs" placeholder="Çıkış Adı" />
-            <input id="new-out-url" required class="sm:col-span-4 field mono text-xs" placeholder="rtmp://... veya srt://..." />
+            <input id="new-out-url" required class="sm:col-span-4 field mono text-xs" placeholder="rtmp://... / srt://... / cihaz adı" />
             <button type="submit" class="sm:col-span-2 btn btn-neutral btn-sm">Hedef Ekle</button>
           </form>
         </div>
@@ -2049,7 +2080,8 @@
         <span>FFmpeg: <strong class="${caps.ffmpeg_available ? 'text-emerald-400' : 'text-red-400'}">${caps.ffmpeg_available ? 'Hazır' : 'Yok'}</strong></span>
         <span>GPU Kodlayıcı: <strong class="${gpuEncList.length > 0 ? 'text-emerald-400' : 'text-slate-300'}">${esc(gpuLabel)}</strong></span>
         <span>Multi-Output Tee: <strong class="${caps.has_tee_muxer ? 'text-emerald-400' : 'text-amber-400'}">${caps.has_tee_muxer ? 'Aktif' : 'Yok'}</strong></span>
-        <span>NDI SDK: <strong class="${caps.has_ndi ? 'text-emerald-400' : 'text-amber-400'}">${caps.has_ndi ? 'Kurulu' : 'Bridge'}</strong></span>
+        <span>NDI SDK: <strong class="${caps.has_ndi || caps.has_ndi_runtime ? 'text-emerald-400' : 'text-amber-400'}">${caps.has_ndi ? 'FFmpeg Native' : (caps.has_ndi_runtime ? 'Runtime PTS' : 'Bridge')}</strong></span>
+        <span>SDI: <strong class="${caps.has_sdi ? 'text-emerald-400' : 'text-slate-400'}">${caps.has_decklink_ffmpeg ? 'DeckLink I/O' : (caps.has_sdi ? 'Capture Hazır' : 'Yok')}</strong></span>
         <span>YouTube (yt-dlp): <strong class="${caps.has_yt_dlp ? 'text-emerald-400' : 'text-amber-400'}">${caps.has_yt_dlp ? 'Kurulu' : 'Yok'}</strong></span>`;
 
       if (!profileSyncedOnce && s.video_profile) {
@@ -2271,10 +2303,11 @@
     // -----------------------------------------------------------------------
     function renderOutputsList() {
       const note = document.getElementById('outputs-dirty-note');
-      note.textContent = outputsDirty ? 'Kaydedilmemiş değişiklikler var — "Çıkışları Uygula"ya basın.' : 'HLS, YouTube, Facebook, Twitch, NDI, SRT ve UDP eşzamanlı çalışır.';
+      note.textContent = outputsDirty ? 'Kaydedilmemiş değişiklikler var — "Çıkışları Uygula"ya basın.' : 'HLS, YouTube, Facebook, Twitch, NDI (Ortak PTS), SDI, SRT ve UDP eşzamanlı çalışır.';
       note.className = outputsDirty ? 'text-xs text-amber-400 font-semibold' : 'text-xs text-slate-400';
 
       const ndiReady = !!(latestState?.media_health?.capabilities?.has_ndi || latestState?.media_health?.capabilities?.has_ndi_runtime);
+      const sdiModes = ['auto', '1080p25', '1080p50', '1080i50', '1080p2997', '1080p5994', '720p50', '2160p25'];
       document.getElementById('outputs-list').innerHTML = outputsDraft.map((o, idx) => `
         <div class="py-3 grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
           <label class="sm:col-span-3 flex items-center gap-2 min-w-0 cursor-pointer">
@@ -2284,10 +2317,20 @@
               <span class="block text-[11px] mono text-slate-400">${esc((o.type || '').toUpperCase())}</span>
             </span>
           </label>
-          <input data-out-url="${idx}" class="sm:col-span-4 field mono text-xs" value="${esc(o.url || '')}" placeholder="Hedef URL" />
+          <input data-out-url="${idx}" class="sm:col-span-4 field mono text-xs" value="${esc(o.type === 'sdi' ? (o.device_id || o.url || '') : (o.url || ''))}" placeholder="${o.type === 'sdi' ? 'DeckLink cihaz adı (ör. DeckLink Duo (1))' : 'Hedef URL'}" />
           ${o.type === 'ndi'
-            ? `<input data-out-bridge="${idx}" class="sm:col-span-3 field mono text-xs" value="${esc(o.bridge_url || '')}" placeholder="${ndiReady ? 'Opsiyonel Bridge (boş = doğrudan NDI)' : 'Bridge URL veya NDI Bileşenini Kur'}" title="${ndiReady ? 'Boş bırakırsanız doğrudan ağa NDI yayını verilir' : 'Doğrudan NDI için üstteki NDI Bileşenini Kur düğmesini kullanın veya UDP/SRT köprüsü girin'}" />`
-            : `<input data-out-key="${idx}" type="password" class="sm:col-span-3 field mono text-xs" value="${esc(o.stream_key || '')}" placeholder="Stream Key" ${['hls', 'srt', 'udp'].includes(o.type) ? 'disabled' : ''} />`}
+            ? `<input data-out-bridge="${idx}" class="sm:col-span-3 field mono text-xs" value="${esc(o.bridge_url || '')}" placeholder="${ndiReady ? 'Opsiyonel Bridge (boş = ortak PTS NDI)' : 'Bridge URL veya NDI Bileşenini Kur'}" title="${ndiReady ? 'Boş bırakırsanız Stage-2 ortak PTS üzerinden doğrudan ağa NDI yayını verilir' : 'Doğrudan NDI için üstteki NDI Bileşenini Kur düğmesini kullanın veya UDP/SRT köprüsü girin'}" />`
+            : o.type === 'sdi'
+              ? `<div class="sm:col-span-3 flex gap-1.5">
+                  <select data-out-mode="${idx}" class="field text-xs flex-1">
+                    ${sdiModes.map((m) => `<option value="${m}" ${(o.video_mode || 'auto') === m ? 'selected' : ''}>${m}</option>`).join('')}
+                  </select>
+                  <select data-out-audio="${idx}" class="field text-xs w-16" title="Ses kanal sayısı">
+                    <option value="2" ${(o.audio_channels || 2) === 2 ? 'selected' : ''}>2ch</option>
+                    <option value="8" ${o.audio_channels === 8 ? 'selected' : ''}>8ch</option>
+                  </select>
+                </div>`
+              : `<input data-out-key="${idx}" type="password" class="sm:col-span-3 field mono text-xs" value="${esc(o.stream_key || '')}" placeholder="Stream Key" ${['hls', 'srt', 'udp'].includes(o.type) ? 'disabled' : ''} />`}
           <div class="sm:col-span-2 flex items-center justify-end gap-2">
             ${o.type === 'hls' && o.enabled ? '<a href="/player" target="bio_playout_player" class="btn btn-neutral btn-sm">İzle</a>' : ''}
             <button type="button" data-out-del="${idx}" class="text-xs text-slate-400 hover:text-red-400">Sil</button>
@@ -2735,12 +2778,19 @@
         if (it) try { await apiCall(`/api/library/${encodeURIComponent(it.id)}`, 'PUT', { ...it, media_type: t.value, category: mediaTypeLabel(t.value) }); loadLibrary(); } catch (err) { showToast(err.message, true); }
       }
       if (t.dataset.outToggle !== undefined) { outputsDraft[Number(t.dataset.outToggle)].enabled = t.checked; outputsDirty = true; renderOutputsList(); }
+      if (t.dataset.outMode !== undefined) { outputsDraft[Number(t.dataset.outMode)].video_mode = t.value; outputsDirty = true; }
+      if (t.dataset.outAudio !== undefined) { outputsDraft[Number(t.dataset.outAudio)].audio_channels = Number(t.value) || 2; outputsDirty = true; }
       if (t.dataset.feedToggle !== undefined) { feedsDraft[Number(t.dataset.feedToggle)].enabled = t.checked; try { await apiCall('/api/ticker/feeds', 'PUT', { feeds: feedsDraft, refresh: true }); feedsLastSig = ''; } catch (err) { showToast(err.message, true); } }
     });
 
     document.addEventListener('input', (ev) => {
       const t = ev.target;
-      if (t.dataset.outUrl !== undefined) { outputsDraft[Number(t.dataset.outUrl)].url = t.value; outputsDirty = true; }
+      if (t.dataset.outUrl !== undefined) {
+        const idx = Number(t.dataset.outUrl);
+        outputsDraft[idx].url = t.value;
+        if (outputsDraft[idx].type === 'sdi') outputsDraft[idx].device_id = t.value.trim();
+        outputsDirty = true;
+      }
       if (t.dataset.outKey !== undefined) { outputsDraft[Number(t.dataset.outKey)].stream_key = t.value; outputsDirty = true; }
       if (t.dataset.outBridge !== undefined) { outputsDraft[Number(t.dataset.outBridge)].bridge_url = t.value; outputsDirty = true; }
     });
@@ -2817,13 +2867,36 @@
       const k = ev.target.value;
       const src = document.getElementById('pl-source');
       const tp = document.getElementById('pl-type');
+      const sdiPicker = document.getElementById('pl-sdi-picker');
       const map = {
         file: ['/medya/program.mp4', 'program'], rtmp: ['rtmp://127.0.0.1:1935/live/yayin', 'live'],
-        ndi: ['ndi://STUDYO_1', 'live'], youtube: ['https://www.youtube.com/watch?v=...', 'program'],
+        ndi: ['ndi://STUDYO_1', 'live'], sdi: ['sdi://DeckLink Duo (1)?mode=1080i50&audio=2', 'live'],
+        youtube: ['https://www.youtube.com/watch?v=...', 'program'],
         srt: ['srt://ip:9000?mode=caller', 'live'], hls: ['https://alanadi.com/stream.m3u8', 'live'],
       };
       src.placeholder = map[k][0]; tp.value = map[k][1];
+      if (k === 'sdi') {
+        sdiPicker.classList.remove('hidden');
+        loadSDIStatus();
+      } else {
+        sdiPicker.classList.add('hidden');
+      }
     };
+    function applySDIIngestURI() {
+      const dev = (document.getElementById('pl-sdi-device').value || '').trim();
+      const mode = document.getElementById('pl-sdi-mode').value || 'auto';
+      if (!dev) return;
+      const src = document.getElementById('pl-source');
+      if (dev.toLowerCase().startsWith('dshow://')) {
+        src.value = dev;
+      } else {
+        src.value = `sdi://${dev}?mode=${encodeURIComponent(mode)}&audio=2`;
+      }
+      document.getElementById('pl-type').value = 'live';
+    }
+    document.getElementById('pl-sdi-device').onchange = applySDIIngestURI;
+    document.getElementById('pl-sdi-mode').onchange = applySDIIngestURI;
+    document.getElementById('btn-refresh-sdi-in').onclick = () => loadSDIStatus();
     let probeTimer = null;
     let lastProbedURL = '';
     async function probeSourceInput(force = false) {
@@ -2889,10 +2962,11 @@
       else if (val.startsWith('rtmp://') || val.startsWith('rtmps://')) detected = 'rtmp';
       else if (val.startsWith('srt://') || val.startsWith('udp://') || val.startsWith('rtsp://')) detected = 'srt';
       else if (val.startsWith('ndi://')) detected = 'ndi';
+      else if (val.startsWith('sdi://') || val.startsWith('decklink://') || val.startsWith('dshow://')) detected = 'sdi';
       else if (val.includes('youtube.com/') || val.includes('youtu.be/') || val.includes('twitch.tv/') || val.includes('vimeo.com/') || val.includes('dailymotion.com/') || val.includes('kick.com/')) detected = 'youtube';
       if (detected && kindEl.value !== detected) {
         kindEl.value = detected;
-        if (['hls', 'rtmp', 'srt', 'ndi'].includes(detected) && typeEl.value === 'program') {
+        if (['hls', 'rtmp', 'srt', 'ndi', 'sdi'].includes(detected) && typeEl.value === 'program') {
           typeEl.value = 'live';
         }
       }
@@ -3281,6 +3355,7 @@
         youtube: ['YouTube Live', 'rtmp://a.rtmp.youtube.com/live2'],
         twitch: ['Twitch', 'rtmp://live.twitch.tv/app'],
         ndi: ['NDI Çıkışı', 'BIO_PLAYOUT_1'],
+        sdi: ['SDI Çıkışı', 'DeckLink Duo (1)'],
         srt: ['SRT Çıkışı', 'srt://0.0.0.0:9001?mode=listener'],
         udp: ['UDP MPEG-TS', 'udp://239.0.0.1:1234'],
       };
@@ -3291,13 +3366,18 @@
     };
     document.getElementById('form-add-output').onsubmit = (ev) => {
       ev.preventDefault();
+      const typ = document.getElementById('new-out-type').value;
+      const val = document.getElementById('new-out-url').value.trim();
       outputsDraft.push({
         id: 'out-' + Date.now(),
         name: document.getElementById('new-out-name').value.trim(),
-        type: document.getElementById('new-out-type').value,
+        type: typ,
         enabled: true,
-        url: document.getElementById('new-out-url').value.trim(),
+        url: val,
         stream_key: '', bridge_url: '',
+        device_id: typ === 'sdi' ? val : '',
+        video_mode: typ === 'sdi' ? 'auto' : '',
+        audio_channels: typ === 'sdi' ? 2 : 0,
       });
       document.getElementById('new-out-name').value = '';
       document.getElementById('new-out-url').value = '';
@@ -3411,6 +3491,69 @@
         loadNDIStatus();
       }
     };
+
+    function renderAVSyncStatuses(statuses) {
+      const el = document.getElementById('av-sync-body');
+      if (!el) return;
+      const list = Array.isArray(statuses) ? statuses : [];
+      if (list.length === 0) {
+        el.textContent = 'Aktif ham çıkış (NDI/SDI) bekleniyor...';
+        return;
+      }
+      el.innerHTML = list.map((s) => {
+        const drift = Number(s.av_drift_ms || 0);
+        const absDrift = Math.abs(drift);
+        const cls = absDrift <= 40 ? 'text-emerald-400' : (absDrift <= 100 ? 'text-amber-300' : 'text-red-400');
+        return `<div class="flex flex-wrap items-center justify-between gap-2 py-0.5">
+          <span class="text-slate-200">${esc(s.name || s.id)} <span class="text-slate-500">(${esc(s.clock_source || s.type)})</span></span>
+          <span class="${cls}">drift=${drift >= 0 ? '+' : ''}${drift}ms · ${Number(s.actual_fps || 0).toFixed(1)}fps · vDrop=${s.dropped_frames || 0}</span>
+        </div>`;
+      }).join('');
+    }
+
+    async function loadSDIStatus() {
+      try {
+        const st = await apiCall('/api/media/sdi/status');
+        const msgEl = document.getElementById('sdi-runtime-msg');
+        const sumEl = document.getElementById('sdi-devices-summary');
+        const selEl = document.getElementById('pl-sdi-device');
+        if (msgEl) msgEl.textContent = st.message || 'Durum alındı.';
+        const devs = Array.isArray(st.devices) ? st.devices : [];
+        if (sumEl) {
+          if (devs.length > 0) {
+            sumEl.classList.remove('hidden');
+            sumEl.textContent = devs.map((d) => `${d.name} [${d.can_input ? 'IN' : ''}${d.can_input && d.can_output ? '/' : ''}${d.can_output ? 'OUT' : ''}]`).join(' · ');
+          } else {
+            sumEl.classList.add('hidden');
+          }
+        }
+        if (selEl) {
+          const inDevs = devs.filter((d) => d.can_input);
+          if (inDevs.length > 0) {
+            selEl.innerHTML = `<option value="">Capture / SDI cihazı seçin...</option>` +
+              inDevs.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('');
+          } else {
+            selEl.innerHTML = `<option value="">Bağlı SDI/Capture cihazı bulunamadı</option>`;
+          }
+        }
+      } catch {}
+    }
+
+    async function loadAVSyncStatus() {
+      try {
+        const res = await apiCall('/api/media/sync/status');
+        renderAVSyncStatuses(res.statuses || []);
+      } catch {}
+    }
+
+    document.getElementById('btn-refresh-sdi').onclick = () => loadSDIStatus();
+    setInterval(() => {
+      if (latestState && ['PLAYING', 'FAILOVER', 'EMERGENCY'].includes(latestState.state)) {
+        loadAVSyncStatus();
+      }
+    }, 3000);
+    loadSDIStatus();
+    loadAVSyncStatus();
     document.getElementById('form-scte').onsubmit = async (ev) => {
       ev.preventDefault();
       try {

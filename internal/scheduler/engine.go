@@ -1830,6 +1830,33 @@ func (e *Engine) ActiveNDISenders() []string {
 	return nil
 }
 
+// SyncStatuses returns live A/V sync telemetry for RawHub, NDI, and SDI outputs.
+func (e *Engine) SyncStatuses() []domain.AVSyncStatus {
+	if fe, ok := e.media.(*media.FFmpegEngine); ok {
+		return fe.SyncStatuses()
+	}
+	return nil
+}
+
+// SDIStatus returns live hardware SDI driver status, discovered devices, and active I/O signals.
+func (e *Engine) SDIStatus() media.SDIStatusSnapshot {
+	if fe, ok := e.media.(*media.FFmpegEngine); ok {
+		return fe.SDIStatus()
+	}
+	return media.SDIStatusSnapshot{
+		Modes:   media.DefaultSDIModeCodes(),
+		Message: "Medya motoru SDI durumunu raporlamıyor.",
+	}
+}
+
+// ActiveInputDevice returns the currently playing SDI/capture device identifier, if any.
+func (e *Engine) ActiveInputDevice() string {
+	if fe, ok := e.media.(*media.FFmpegEngine); ok {
+		return fe.ActiveInputDevice()
+	}
+	return ""
+}
+
 // AsRunEntries returns all stored As-Run records.
 func (e *Engine) AsRunEntries() []domain.AsRunEntry {
 	e.mu.RLock()
@@ -2064,6 +2091,9 @@ func sourceExistsOrStream(src string) bool {
 		strings.HasPrefix(lower, "rtmps://") ||
 		strings.HasPrefix(lower, "rtmpt://") ||
 		strings.HasPrefix(lower, "ndi://") ||
+		strings.HasPrefix(lower, "sdi://") ||
+		strings.HasPrefix(lower, "decklink://") ||
+		strings.HasPrefix(lower, "dshow://") ||
 		strings.HasPrefix(lower, "srt://") ||
 		strings.HasPrefix(lower, "udp://") ||
 		strings.HasPrefix(lower, "rtp://") ||

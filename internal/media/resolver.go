@@ -26,14 +26,17 @@ type SourceKind string
 const (
 	KindFile    SourceKind = "file"
 	KindRTMP    SourceKind = "rtmp"
-	KindNDI     SourceKind = "ndi"
-	KindYouTube SourceKind = "youtube"
-	KindSRT     SourceKind = "srt"
-	KindUDP     SourceKind = "udp"
-	KindRTSP    SourceKind = "rtsp"
-	KindHLS     SourceKind = "hls"
-	KindHTTP    SourceKind = "http"
-	KindLavfi   SourceKind = "lavfi"
+	KindNDI      SourceKind = "ndi"
+	KindSDI      SourceKind = "sdi"
+	KindDeckLink SourceKind = "decklink"
+	KindDShow    SourceKind = "dshow"
+	KindYouTube  SourceKind = "youtube"
+	KindSRT      SourceKind = "srt"
+	KindUDP      SourceKind = "udp"
+	KindRTSP     SourceKind = "rtsp"
+	KindHLS      SourceKind = "hls"
+	KindHTTP     SourceKind = "http"
+	KindLavfi    SourceKind = "lavfi"
 )
 
 // ResolvedSource describes the concrete input URL and transport flags for FFmpeg.
@@ -83,6 +86,12 @@ func (r *DefaultResolver) Classify(raw string) SourceKind {
 		return KindLavfi
 	case strings.HasPrefix(lower, "ndi://"):
 		return KindNDI
+	case strings.HasPrefix(lower, "sdi://"):
+		return KindSDI
+	case strings.HasPrefix(lower, "decklink://"):
+		return KindDeckLink
+	case strings.HasPrefix(lower, "dshow://"):
+		return KindDShow
 	case strings.HasPrefix(lower, "rtmp://") || strings.HasPrefix(lower, "rtmps://") || strings.HasPrefix(lower, "rtmpt://"):
 		return KindRTMP
 	case strings.HasPrefix(lower, "srt://"):
@@ -219,6 +228,19 @@ func (r *DefaultResolver) Resolve(ctx context.Context, raw string, capsHasNDI bo
 			InputFormat: "libndi_newtek",
 		}, nil
 
+	case KindSDI, KindDeckLink, KindDShow:
+		parsed, err := ParseSDIInputURI(trimmed)
+		if err != nil {
+			return ResolvedSource{}, err
+		}
+		return ResolvedSource{
+			OriginalURL: trimmed,
+			PlayableURL: parsed.RawInput,
+			Kind:        kind,
+			IsLive:      true,
+			InputFormat: parsed.Backend,
+		}, nil
+
 	case KindYouTube:
 		ytBin, err := exec.LookPath(r.YtDlpBinary)
 		if err != nil {
@@ -286,9 +308,17 @@ func (r *DefaultResolver) ProbeSource(ctx context.Context, raw, ffmpegBin string
 	}
 
 	switch kind {
-	case KindRTMP, KindSRT, KindUDP, KindRTSP, KindNDI, KindLavfi:
+	case KindRTMP, KindSRT, KindUDP, KindRTSP, KindNDI, KindSDI, KindDeckLink, KindDShow, KindLavfi:
 		probe.IsLive = true
 		probe.ProbeOK = true
+		if kind == KindSDI || kind == KindDeckLink || kind == KindDShow {
+			if parsed, err := ParseSDIInputURI(trimmed); err == nil {
+				probe.Title = parsed.Device
+			} else {
+				probe.Warning = err.Error()
+				probe.ProbeOK = false
+			}
+		}
 		return probe
 
 	case KindYouTube:
