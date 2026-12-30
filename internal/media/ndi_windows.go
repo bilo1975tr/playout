@@ -86,13 +86,14 @@ type shellExecuteInfoW struct {
 }
 
 type ndiDLL struct {
-	dll             *syscall.LazyDLL
-	procInit        *syscall.LazyProc
-	procDestroy     *syscall.LazyProc
-	procSendCreate  *syscall.LazyProc
-	procSendDestroy *syscall.LazyProc
-	procSendVideoV2 *syscall.LazyProc
-	procSendAudioV2 *syscall.LazyProc
+	dll                  *syscall.LazyDLL
+	procInit             *syscall.LazyProc
+	procDestroy          *syscall.LazyProc
+	procSendCreate       *syscall.LazyProc
+	procSendDestroy      *syscall.LazyProc
+	procSendVideoV2      *syscall.LazyProc
+	procSendVideoAsyncV2 *syscall.LazyProc
+	procSendAudioV2      *syscall.LazyProc
 }
 
 var (
@@ -155,13 +156,14 @@ func loadNDIDLL() (*ndiDLL, error) {
 		return nil, fmt.Errorf("NDI Runtime DLL yüklenemedi (%s): %w", path, err)
 	}
 	inst := &ndiDLL{
-		dll:             dll,
-		procInit:        dll.NewProc("NDIlib_initialize"),
-		procDestroy:     dll.NewProc("NDIlib_destroy"),
-		procSendCreate:  dll.NewProc("NDIlib_send_create"),
-		procSendDestroy: dll.NewProc("NDIlib_send_destroy"),
-		procSendVideoV2: dll.NewProc("NDIlib_send_send_video_v2"),
-		procSendAudioV2: dll.NewProc("NDIlib_send_send_audio_v2"),
+		dll:                  dll,
+		procInit:             dll.NewProc("NDIlib_initialize"),
+		procDestroy:          dll.NewProc("NDIlib_destroy"),
+		procSendCreate:       dll.NewProc("NDIlib_send_create"),
+		procSendDestroy:      dll.NewProc("NDIlib_send_destroy"),
+		procSendVideoV2:      dll.NewProc("NDIlib_send_send_video_v2"),
+		procSendVideoAsyncV2: dll.NewProc("NDIlib_send_send_video_async_v2"),
+		procSendAudioV2:      dll.NewProc("NDIlib_send_send_audio_v2"),
 	}
 	for _, p := range []*syscall.LazyProc{
 		inst.procInit, inst.procSendCreate, inst.procSendDestroy,
@@ -171,6 +173,10 @@ func loadNDIDLL() (*ndiDLL, error) {
 			log.Printf("[NDI] HATA: DLL fonksiyonu eksik (%s): %v", p.Name, err)
 			return nil, fmt.Errorf("NDI Runtime eksik fonksiyon (%s): %w", p.Name, err)
 		}
+	}
+	// Optional high-throughput non-blocking async video sender (present in NDI 4/5/6).
+	if err := inst.procSendVideoAsyncV2.Find(); err != nil {
+		inst.procSendVideoAsyncV2 = nil
 	}
 	r1, _, err := inst.procInit.Call()
 	if r1&0xFF == 0 {
@@ -258,6 +264,11 @@ type ndiSender struct {
 	planarMu  sync.Mutex
 	planarBuf []float32
 
+	asyncMu     sync.Mutex
+	asyncBufs   [2][]byte
+	asyncIdx    int
+	asyncActive bool
+
 	syncMu        sync.Mutex
 	anchored      bool
 	anchorPTSNs   int64
@@ -330,8 +341,8 @@ func startNDISenderRational(id, name string, udpPort, width, height, fpsNum, fps
 	}
 	s.wg.Add(1)
 	go s.heartbeatLoop()
-	log.Printf("[NDI] Dogrudan PTS-senkron gonderici baslatildi (Stage-3 yok): name=%s %dx%d@%d/%d interlaced=%v clockVideo=0 clockAudio=0",
-		name, width, height, fpsNum, fpsDen, interlaced)
+	log.Printf("[NDI] Dogrudan PTS-senkron gonderici baslatildi (Stage-3 yok): name=%s %dx%d@%d/%d interlaced=%v clockVideo=0 clockAudio=0 asyncVideo=%v",
+		name, width, height, fpsNum, fpsDen, interlaced, dll.procSendVideoAsyncV2 != nil)
 	return s, nil
 }
 
@@ -386,21 +397,51 @@ func (s *ndiSender) OnVideoFrame(f RawVideoFrame) {
 		s.mu.RUnlock()
 		return
 	}
-	frame := ndiVideoFrameV2{
-		xres:               int32(f.Width),
-		yres:               int32(f.Height),
-		fourCC:             ndiFourCCUYVY,
-		frameRateN:         int32(fNum),
-		frameRateD:         int32(fDen),
-		pictureAspectRatio: aspect,
-		frameFormatType:    formatType,
-		timecode:           tc,
-		pData:              uintptr(unsafe.Pointer(&f.Data[0])),
-		lineStrideInBytes:  int32(f.Stride),
+	if s.dll.procSendVideoAsyncV2 != nil {
+		// Double-buffer (ping-pong) pattern required by NDI SDK async_v2: submitting
+		// the next frame releases ownership of the previous frame buffer safely.
+		s.asyncMu.Lock()
+		slot := s.asyncIdx
+		if cap(s.asyncBufs[slot]) < len(f.Data) {
+			s.asyncBufs[slot] = make([]byte, len(f.Data))
+		}
+		dst := s.asyncBufs[slot][:len(f.Data)]
+		copy(dst, f.Data)
+		frame := ndiVideoFrameV2{
+			xres:               int32(f.Width),
+			yres:               int32(f.Height),
+			fourCC:             ndiFourCCUYVY,
+			frameRateN:         int32(fNum),
+			frameRateD:         int32(fDen),
+			pictureAspectRatio: aspect,
+			frameFormatType:    formatType,
+			timecode:           tc,
+			pData:              uintptr(unsafe.Pointer(&dst[0])),
+			lineStrideInBytes:  int32(f.Stride),
+		}
+		_, _, _ = s.dll.procSendVideoAsyncV2.Call(s.handle, uintptr(unsafe.Pointer(&frame)))
+		runtime.KeepAlive(dst)
+		s.asyncIdx = slot ^ 1
+		s.asyncActive = true
+		s.asyncMu.Unlock()
+		s.mu.RUnlock()
+	} else {
+		frame := ndiVideoFrameV2{
+			xres:               int32(f.Width),
+			yres:               int32(f.Height),
+			fourCC:             ndiFourCCUYVY,
+			frameRateN:         int32(fNum),
+			frameRateD:         int32(fDen),
+			pictureAspectRatio: aspect,
+			frameFormatType:    formatType,
+			timecode:           tc,
+			pData:              uintptr(unsafe.Pointer(&f.Data[0])),
+			lineStrideInBytes:  int32(f.Stride),
+		}
+		_, _, _ = s.dll.procSendVideoV2.Call(s.handle, uintptr(unsafe.Pointer(&frame)))
+		runtime.KeepAlive(f.Data)
+		s.mu.RUnlock()
 	}
-	_, _, _ = s.dll.procSendVideoV2.Call(s.handle, uintptr(unsafe.Pointer(&frame)))
-	runtime.KeepAlive(f.Data)
-	s.mu.RUnlock()
 
 	now := time.Now()
 	s.syncMu.Lock()
@@ -556,6 +597,18 @@ func (s *ndiSender) Stop() {
 	}
 	s.wg.Wait()
 	if handle != 0 && dll != nil {
+		// Mandatory NULL flush barrier before releasing ping-pong buffers or destroying sender.
+		s.asyncMu.Lock()
+		hadAsync := s.asyncActive
+		s.asyncActive = false
+		s.asyncMu.Unlock()
+		if hadAsync && dll.procSendVideoAsyncV2 != nil {
+			_, _, _ = dll.procSendVideoAsyncV2.Call(handle, 0)
+		}
+		s.asyncMu.Lock()
+		s.asyncBufs[0] = nil
+		s.asyncBufs[1] = nil
+		s.asyncMu.Unlock()
 		_, _, _ = dll.procSendDestroy.Call(handle)
 	}
 	log.Printf("[NDI] Yayin durduruldu: %s", s.name)

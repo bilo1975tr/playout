@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"bioplayout-go/internal/config"
 	"bioplayout-go/internal/domain"
@@ -362,4 +363,117 @@ func TestSizedBufPoolRetainRelease(t *testing.T) {
 		t.Fatalf("expected refcount=0 after final release")
 	}
 }
+
+type mockEncodedConsumer struct {
+	id     string
+	delay  time.Duration
+	mu     sync.Mutex
+	chunks []EncodedChunk
+}
+
+func (m *mockEncodedConsumer) ID() string   { return m.id }
+func (m *mockEncodedConsumer) Name() string { return m.id }
+func (m *mockEncodedConsumer) Type() string { return "rtmp" }
+func (m *mockEncodedConsumer) WriteChunk(ck EncodedChunk) error {
+	if m.delay > 0 {
+		time.Sleep(m.delay)
+	}
+	m.mu.Lock()
+	m.chunks = append(m.chunks, ck)
+	m.mu.Unlock()
+	return nil
+}
+
+func makeTSPacket(keyframe bool) []byte {
+	pkt := make([]byte, 188)
+	pkt[0] = 0x47
+	if keyframe {
+		pkt[3] = 0x30 // adaptation + payload
+		pkt[4] = 0x07 // adaptation length
+		pkt[5] = 0x40 // random_access_indicator
+	} else {
+		pkt[3] = 0x10 // payload only
+	}
+	return pkt
+}
+
+func TestEncodedBusSlowConsumerIsolationAndKeyframeRecovery(t *testing.T) {
+	if !detectMPEGTSKeyframe(makeTSPacket(true)) {
+		t.Fatalf("expected random_access_indicator packet to be detected as keyframe")
+	}
+	if detectMPEGTSKeyframe(makeTSPacket(false)) {
+		t.Fatalf("expected non-keyframe packet to return false")
+	}
+
+	bus := NewEncodedBus(2)
+	defer bus.Stop()
+	fast := &mockEncodedConsumer{id: "fast"}
+	slow := &mockEncodedConsumer{id: "slow", delay: 30 * time.Millisecond}
+	bus.Subscribe(fast)
+	bus.Subscribe(slow)
+
+	for i := 0; i < 10; i++ {
+		bus.Publish(makeTSPacket(false))
+	}
+	bus.Publish(makeTSPacket(true))
+	bus.Stop()
+
+	fast.mu.Lock()
+	fastCount := len(fast.chunks)
+	fast.mu.Unlock()
+	if fastCount != 11 {
+		t.Fatalf("expected fast consumer to receive all 11 chunks unaffected, got %d", fastCount)
+	}
+
+	slow.mu.Lock()
+	slowCount := len(slow.chunks)
+	slow.mu.Unlock()
+	if slowCount >= fastCount {
+		t.Fatalf("expected slow consumer to drop packets rather than stall publisher (slow=%d fast=%d)", slowCount, fastCount)
+	}
+}
+
+type blockingVideoConsumer struct {
+	id         string
+	videoBlock chan struct{}
+	audioGot   chan struct{}
+}
+
+func (b *blockingVideoConsumer) ConsumerID() string   { return b.id }
+func (b *blockingVideoConsumer) ConsumerName() string { return b.id }
+func (b *blockingVideoConsumer) ConsumerType() string { return "ndi" }
+func (b *blockingVideoConsumer) OnVideoFrame(RawVideoFrame) {
+	<-b.videoBlock
+}
+func (b *blockingVideoConsumer) OnAudioChunk(RawAudioChunk) {
+	select {
+	case b.audioGot <- struct{}{}:
+	default:
+	}
+}
+func (b *blockingVideoConsumer) SyncStatus() domain.AVSyncStatus {
+	return domain.AVSyncStatus{ID: b.id, Name: b.id, Type: "ndi", Active: true}
+}
+
+func TestRawConsumerSplitWorkersAudioNotBlockedByVideo(t *testing.T) {
+	c := &blockingVideoConsumer{
+		id:         "split-test",
+		videoBlock: make(chan struct{}),
+		audioGot:   make(chan struct{}, 1),
+	}
+	slot := newRawConsumerSlot(c)
+	slot.enqueueVideo(RawVideoFrame{Width: 4, Height: 2})
+	slot.enqueueAudio(RawAudioChunk{SampleRate: 48000, Channels: 2, Samples: 1024})
+
+	select {
+	case <-c.audioGot:
+	case <-time.After(500 * time.Millisecond):
+		close(c.videoBlock)
+		slot.close()
+		t.Fatalf("expected audioWorker to deliver audio immediately while videoWorker is blocked")
+	}
+	close(c.videoBlock)
+	slot.close()
+}
+
 

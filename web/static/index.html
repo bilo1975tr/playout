@@ -3509,10 +3509,13 @@
       el.innerHTML = list.map((s) => {
         const drift = Number(s.av_drift_ms || 0);
         const absDrift = Math.abs(drift);
+        const qPct = Number(s.queue_pct || 0);
+        const st = s.state || (s.active ? 'AKICI' : 'KOPUK');
+        const stCls = st === 'AKICI' ? 'text-emerald-400' : (st === 'YAVAS' ? 'text-amber-300' : 'text-red-400');
         const cls = absDrift <= 40 ? 'text-emerald-400' : (absDrift <= 100 ? 'text-amber-300' : 'text-red-400');
         return `<div class="flex flex-wrap items-center justify-between gap-2 py-0.5">
-          <span class="text-slate-200">${esc(s.name || s.id)} <span class="text-slate-500">(${esc(s.clock_source || s.type)})</span></span>
-          <span class="${cls}">drift=${drift >= 0 ? '+' : ''}${drift}ms · ${Number(s.actual_fps || 0).toFixed(1)}fps · vDrop=${s.dropped_frames || 0}</span>
+          <span class="text-slate-200">${esc(s.name || s.id)} <span class="text-slate-500">(${esc(s.clock_source || s.type)})</span> <span class="${stCls} font-bold">${esc(st)}</span></span>
+          <span class="${cls}">q=${qPct.toFixed(0)}% · drift=${drift >= 0 ? '+' : ''}${drift}ms · ${Number(s.actual_fps || 0).toFixed(1)}fps · vDrop=${s.dropped_frames || 0}</span>
         </div>`;
       }).join('');
     }

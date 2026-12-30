@@ -257,6 +257,8 @@ type AVSyncStatus struct {
 	LastAudioPTS  int64   `json:"last_audio_pts_ms"`
 	MaxVideoGapMs int64   `json:"max_video_gap_ms"`
 	MaxAudioGapMs int64   `json:"max_audio_gap_ms"`
+	QueuePct      float64 `json:"queue_pct"`
+	State         string  `json:"state,omitempty"` // "AKICI" | "YAVAS" | "KOPUK"
 }
 
 // MediaCapabilities reports host FFmpeg / ingest tool / GPU encoder / NDI / SDI support.

@@ -127,22 +127,21 @@ func newRawConsumerSlot(c RawConsumer) *rawConsumerSlot {
 		audioCh:  make(chan RawAudioChunk, 96),
 		stopCh:   make(chan struct{}),
 	}
-	slot.wg.Add(1)
-	go slot.run()
+	// Run video and audio on independent goroutines so a slow/blocked video frame send
+	// can never stall lightweight audio chunks (both carry exact Stage-2 PTS timestamps).
+	slot.wg.Add(2)
+	go slot.videoWorker()
+	go slot.audioWorker()
 	return slot
 }
 
-func (s *rawConsumerSlot) run() {
+func (s *rawConsumerSlot) videoWorker() {
 	defer s.wg.Done()
 	for {
-		// Prioritize draining audio slightly less than video latency; both carry real PTS so order
-		// between independent video/audio calls never alters A/V sync alignment.
 		select {
 		case <-s.stopCh:
 			for {
 				select {
-				case a := <-s.audioCh:
-					s.consumer.OnAudioChunk(a)
 				case v := <-s.videoCh:
 					s.consumer.OnVideoFrame(v)
 					v.ref.Release()
@@ -150,13 +149,45 @@ func (s *rawConsumerSlot) run() {
 					return
 				}
 			}
-		case a := <-s.audioCh:
-			s.consumer.OnAudioChunk(a)
 		case v := <-s.videoCh:
 			s.consumer.OnVideoFrame(v)
 			v.ref.Release()
 		}
 	}
+}
+
+func (s *rawConsumerSlot) audioWorker() {
+	defer s.wg.Done()
+	for {
+		select {
+		case <-s.stopCh:
+			for {
+				select {
+				case a := <-s.audioCh:
+					s.consumer.OnAudioChunk(a)
+				default:
+					return
+				}
+			}
+		case a := <-s.audioCh:
+			s.consumer.OnAudioChunk(a)
+		}
+	}
+}
+
+func (s *rawConsumerSlot) queuePct() float64 {
+	vPct := 0.0
+	if cap(s.videoCh) > 0 {
+		vPct = float64(len(s.videoCh)) * 100.0 / float64(cap(s.videoCh))
+	}
+	aPct := 0.0
+	if cap(s.audioCh) > 0 {
+		aPct = float64(len(s.audioCh)) * 100.0 / float64(cap(s.audioCh))
+	}
+	if aPct > vPct {
+		return aPct
+	}
+	return vPct
 }
 
 func (s *rawConsumerSlot) enqueueVideo(f RawVideoFrame) {
@@ -392,6 +423,10 @@ func (h *RawBroadcastHub) Statuses() []domain.AVSyncStatus {
 	if h.lastVideoPTS > 0 && h.lastAudioPTS > 0 {
 		drift = (h.lastVideoPTS - h.lastAudioPTS) / 1_000_000
 	}
+	hubState := "KOPUK"
+	if h.active {
+		hubState = "AKICI"
+	}
 	hubSt := domain.AVSyncStatus{
 		ID:            "raw_hub",
 		Name:          "Stage-2 Ham Dağıtıcı",
@@ -407,6 +442,7 @@ func (h *RawBroadcastHub) Statuses() []domain.AVSyncStatus {
 		LastAudioPTS:  h.lastAudioPTS / 1_000_000,
 		MaxVideoGapMs: h.maxVideoGap,
 		MaxAudioGapMs: h.maxAudioGap,
+		State:         hubState,
 	}
 	h.statMu.Unlock()
 
@@ -424,6 +460,15 @@ func (h *RawBroadcastHub) Statuses() []domain.AVSyncStatus {
 		dv, da := s.drops()
 		st.DroppedFrames += dv
 		st.DroppedAudio += da
+		st.QueuePct = math.Round(s.queuePct()*10) / 10
+		switch {
+		case !st.Active:
+			st.State = "KOPUK"
+		case st.QueuePct >= 75 || dv > 0:
+			st.State = "YAVAS"
+		default:
+			st.State = "AKICI"
+		}
 		out = append(out, st)
 	}
 	return out
@@ -688,7 +733,8 @@ type mkvLiveDemuxer struct {
 
 func newMKVLiveDemuxer(r io.Reader) *mkvLiveDemuxer {
 	return &mkvLiveDemuxer{
-		br:             bufio.NewReaderSize(r, 256*1024),
+		// 8 MB buffer holds ~2 full 1080p UYVY422 frames so each frame reads without ~16 syscalls.
+		br:             bufio.NewReaderSize(r, 8*1024*1024),
 		timestampScale: 1_000_000, // Matroska default: 1 ms per tick
 		tracks:         make(map[uint64]mkvTrack),
 	}
