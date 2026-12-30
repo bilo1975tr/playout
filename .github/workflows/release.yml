@@ -156,15 +156,8 @@ jobs:
               New-Item -ItemType Directory -Force -Path $casparDir | Out-Null
               Copy-Item -Path (Join-Path $casparExe.DirectoryName "*") -Destination $casparDir -Recurse -Force
 
-              # Reuse CasparCG's bundled ffmpeg.exe & ffprobe.exe once in tools/ instead of downloading 211 MB duplicates.
-              foreach ($ffTool in @("ffmpeg.exe", "ffprobe.exe")) {
-                $srcTool = Join-Path $casparDir $ffTool
-                if (Test-Path $srcTool) {
-                  Move-Item -Path $srcTool -Destination (Join-Path $outDir $ffTool) -Force
-                }
-              }
-
               # Remove unused SDK, Flash template, scanner, stock GUI config, docs, and extra CEF locales.
+              # Keep ffmpeg.exe & ffprobe.exe inside casparcg/ so they share avcodec-62.dll etc. directly.
               $removeFiles = @(
                 "casparcg.exp", "casparcg.lib", "casparcg.config",
                 "casparcg_auto_restart.bat", "CHANGELOG.md", "README.md"
@@ -178,6 +171,7 @@ jobs:
               if (Test-Path $locDir) {
                 Get-ChildItem -Path $locDir -File | Where-Object { $_.Name -notin @("en-US.pak", "tr.pak") } | Remove-Item -Force -ErrorAction SilentlyContinue
               }
+              & (Join-Path $casparDir "ffmpeg.exe") -version | Select-Object -First 1
               Write-Host "[OK] Bundled & trimmed CasparCG Server ($($rel.tag_name))"
             } else {
               Write-Warning "casparcg.exe not found inside archive; skipping bundled CasparCG."
@@ -189,8 +183,9 @@ jobs:
             Remove-Item $casparZip, $casparTmp -Recurse -Force -ErrorAction SilentlyContinue
           }
 
-          # 2. Fallback standalone FFmpeg + FFprobe ONLY if not already extracted from CasparCG
-          if (-not ((Test-Path (Join-Path $outDir "ffmpeg.exe")) -and (Test-Path (Join-Path $outDir "ffprobe.exe")))) {
+          # 2. Fallback standalone FFmpeg + FFprobe ONLY if CasparCG bundle (with shared ffmpeg.exe) is unavailable
+          $hasSharedFFmpeg = (Test-Path (Join-Path $casparDir "ffmpeg.exe")) -and (Test-Path (Join-Path $casparDir "ffprobe.exe"))
+          if (-not $hasSharedFFmpeg) {
             $ffZip = Join-Path $outDir "ffmpeg.zip"
             $ffTmp = Join-Path $outDir "ffmpeg-extract"
             Invoke-DownloadWithRetry -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $ffZip
@@ -216,13 +211,16 @@ jobs:
           Copy-Item $denoExe.FullName (Join-Path $outDir "deno.exe") -Force
           Remove-Item $denoZip, $denoTmp -Recurse -Force
 
-          foreach ($name in @("ffmpeg.exe", "ffprobe.exe", "yt-dlp.exe", "deno.exe")) {
+          foreach ($name in @("yt-dlp.exe", "deno.exe")) {
             $p = Join-Path $outDir $name
             if (-not (Test-Path $p) -or (Get-Item $p).Length -lt 1MB) {
               throw "Missing or invalid bundled tool: $p"
             }
             $sizeMB = [Math]::Round((Get-Item $p).Length / 1MB, 1)
             Write-Host "[OK] Bundled $name ($sizeMB MB)"
+          }
+          if ($hasSharedFFmpeg) {
+            Write-Host "[OK] Using CasparCG shared ffmpeg.exe + ffprobe.exe (211 MB duplicate eliminated)"
           }
 
       - name: Build Windows Setup Installer (.exe)

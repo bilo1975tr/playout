@@ -345,7 +345,6 @@ func extractCasparCGZip(zipPath, targetDir string) error {
 	}
 
 	cleanTarget := filepath.Clean(targetDir)
-	toolsDir := filepath.Dir(cleanTarget)
 	for _, f := range zr.File {
 		name := strings.ReplaceAll(f.Name, `\`, `/`)
 		if commonPrefix != "" {
@@ -366,14 +365,6 @@ func extractCasparCGZip(zipPath, targetDir string) error {
 		rel, err := filepath.Rel(cleanTarget, dst)
 		if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
 			return fmt.Errorf("arşivde güvenli olmayan dosya yolu: %s", f.Name)
-		}
-		// Keep a single copy of ffmpeg.exe / ffprobe.exe in tools/ rather than duplicating inside tools/casparcg/.
-		if strings.EqualFold(name, "ffmpeg.exe") || strings.EqualFold(name, "ffprobe.exe") {
-			parentTool := filepath.Join(toolsDir, strings.ToLower(name))
-			if st, statErr := os.Stat(parentTool); statErr == nil && !st.IsDir() && st.Size() > 0 {
-				continue
-			}
-			dst = parentTool
 		}
 		if f.FileInfo().IsDir() {
 			if err := os.MkdirAll(dst, 0o755); err != nil {

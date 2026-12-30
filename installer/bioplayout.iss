@@ -36,14 +36,12 @@ Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Types]
-Name: "full"; Description: "Tam kurulum (CasparCG Server dahil)"
-Name: "compact"; Description: "Standart kurulum"
-Name: "custom"; Description: "Ozel kurulum"; Flags: iscustom
+Name: "full"; Description: "Tam kurulum (BIO Playout + CasparCG Server)"
 
 [Components]
-Name: "core"; Description: "BIO Playout ve yardimci araclar (yt-dlp, Deno, FFprobe)"; Types: full compact custom; Flags: fixed
+Name: "core"; Description: "BIO Playout ve yardimci araclar (yt-dlp, Deno)"; Types: full; Flags: fixed
 #if DirExists("..\bundle-tools\casparcg")
-Name: "casparcg"; Description: "CasparCG Server (Basliksiz profesyonel yayin motoru - NDI/SDI/HTML5 dahil)"; Types: full
+Name: "casparcg"; Description: "CasparCG Server + Paylasimli FFmpeg/FFprobe motoru (Basliksiz NDI/SDI/HTML5)"; Types: full; Flags: fixed
 #endif
 
 [Tasks]
@@ -69,8 +67,8 @@ Name: "{app}\data\casparcg\cef_cache"
 Source: "..\dist\BioPlayout.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\configs\config.yaml"; DestDir: "{app}\configs"; Flags: onlyifdoesntexist uninsneveruninstall
 Source: "..\run.bat"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\bundle-tools\ffmpeg.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
-Source: "..\bundle-tools\ffprobe.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
+Source: "..\bundle-tools\ffmpeg.exe"; DestDir: "{app}\tools"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\bundle-tools\ffprobe.exe"; DestDir: "{app}\tools"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\bundle-tools\yt-dlp.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "..\bundle-tools\deno.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
 #if DirExists("..\bundle-tools\casparcg")
@@ -79,8 +77,10 @@ Source: "..\bundle-tools\casparcg\*"; DestDir: "{app}\tools\casparcg"; Flags: ig
 
 [InstallDelete]
 Type: files; Name: "{app}\tools\NDI6Runtime.exe"
-Type: files; Name: "{app}\tools\casparcg\ffmpeg.exe"
-Type: files; Name: "{app}\tools\casparcg\ffprobe.exe"
+#if FileExists("..\bundle-tools\casparcg\ffmpeg.exe")
+Type: files; Name: "{app}\tools\ffmpeg.exe"
+Type: files; Name: "{app}\tools\ffprobe.exe"
+#endif
 Type: files; Name: "{app}\tools\casparcg\casparcg.config"
 Type: files; Name: "{app}\tools\casparcg\casparcg.exp"
 Type: files; Name: "{app}\tools\casparcg\casparcg.lib"
