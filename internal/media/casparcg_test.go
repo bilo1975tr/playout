@@ -90,14 +90,15 @@ func TestBuildCasparCGConfigXMLIsHeadless(t *testing.T) {
 	if strings.Contains(outXML, "rtmp://unused") {
 		t.Fatalf("disabled output should not appear in config:\n%s", outXML)
 	}
-	if err := xml.Unmarshal([]byte(outXML), new(any)); err != nil {
-		t.Fatalf("generated config is not valid XML: %v", err)
+	if !xmlIsValid(outXML) {
+		t.Fatalf("generated config is not valid XML:\n%s", outXML)
 	}
 	if !strings.Contains(outXML, "-filter:v format=yuv420p") || !strings.Contains(outXML, "-g:v 50") {
 		t.Fatalf("expected :v suffixed ffmpeg consumer args:\n%s", outXML)
 	}
-	if len(CasparCGStreamArgs(domain.OutputTarget{Type: "hls", Enabled: true, URL: "data/hls/live.m3u8"}, domain.VideoProfile{FPS: 25}, "data/hls").Args) == 0 {
-		t.Fatalf("expected non-empty HLS consumer args")
+	sc, ok := CasparCGStreamArgs(domain.OutputTarget{Type: "hls", Enabled: true, URL: "data/hls/live.m3u8"}, domain.VideoProfile{FPS: 25}, "data/hls")
+	if !ok || len(sc.Args) == 0 {
+		t.Fatalf("expected valid non-empty HLS consumer args")
 	}
 }
 
