@@ -84,10 +84,14 @@ func DetectCasparCGBinary(configured string) string {
 
 // CasparCGArgs returns command-line arguments to launch CasparCG with an explicit config file.
 func CasparCGArgs(configPath string) []string {
-	if strings.TrimSpace(configPath) == "" {
+	clean := strings.TrimSpace(configPath)
+	if clean == "" {
 		return nil
 	}
-	return []string{filepath.Clean(configPath)}
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+	}
+	return []string{filepath.ToSlash(filepath.Clean(clean))}
 }
 
 // CasparCGVideoMode maps BIO Playout resolution & frame rate to an official CasparCG video-mode token.
@@ -207,7 +211,7 @@ func CasparCGStreamArgs(out domain.OutputTarget, profile domain.VideoProfile, hl
 	}
 
 	common := fmt.Sprintf(
-		"-codec:v %s -preset:v %s -tune:v zerolatency -pix_fmt yuv420p -b:v %s -maxrate:v %s -bufsize:v %s -g %d -keyint_min %d -sc_threshold 0 -codec:a aac -b:a %s -ar 48000 -ac 2",
+		"-codec:v %s -filter:v format=yuv420p -preset:v %s -tune:v zerolatency -b:v %s -maxrate:v %s -bufsize:v %s -g:v %d -keyint_min:v %d -sc_threshold:v 0 -codec:a aac -b:a %s",
 		vCodec, preset, vBit, vBit, doubleBitrate(vBit), gop, gop, aBit,
 	)
 
@@ -464,12 +468,18 @@ func BuildCasparCGConfigXML(opts CasparCGConfigOptions) (string, error) {
 				Threads:         4,
 			},
 		},
-		HTML: xmlCasparHTML{
-			RemoteDebuggingPort: 0,
-			EnableGPU:           opts.EnableGPUHTML,
-			AngleBackend:        "d3d11",
-			CachePath:           cefCacheDir,
-		},
+		HTML: func() xmlCasparHTML {
+			angle := ""
+			if opts.EnableGPUHTML {
+				angle = "d3d11"
+			}
+			return xmlCasparHTML{
+				RemoteDebuggingPort: 0,
+				EnableGPU:           opts.EnableGPUHTML,
+				AngleBackend:        angle,
+				CachePath:           cefCacheDir,
+			}
+		}(),
 		NDI: xmlCasparNDIRoot{
 			AutoLoad: false,
 		},

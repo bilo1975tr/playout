@@ -115,7 +115,7 @@ jobs:
             throw "Inno Setup compiler (ISCC.exe) not found."
           }
 
-      - name: Download bundled Windows tools (FFmpeg, FFprobe, yt-dlp, Deno)
+      - name: Download bundled Windows tools (CasparCG, FFmpeg/FFprobe, yt-dlp, Deno)
         shell: pwsh
         run: |
           $ProgressPreference = 'SilentlyContinue'
@@ -140,22 +140,73 @@ jobs:
             throw "Failed to download $Uri"
           }
 
-          # 1. FFmpeg + FFprobe
-          $ffZip = Join-Path $outDir "ffmpeg.zip"
-          $ffTmp = Join-Path $outDir "ffmpeg-extract"
-          Invoke-DownloadWithRetry -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $ffZip
-          Expand-Archive -Path $ffZip -DestinationPath $ffTmp -Force
-          $ffmpegExe = Get-ChildItem -Path $ffTmp -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
-          $ffprobeExe = Get-ChildItem -Path $ffTmp -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
-          if (-not $ffmpegExe -or -not $ffprobeExe) { throw "ffmpeg.exe or ffprobe.exe not found in archive" }
-          Copy-Item $ffmpegExe.FullName (Join-Path $outDir "ffmpeg.exe") -Force
-          Copy-Item $ffprobeExe.FullName (Join-Path $outDir "ffprobe.exe") -Force
-          Remove-Item $ffZip, $ffTmp -Recurse -Force
+          # 1. CasparCG Server (primary headless broadcast engine; also supplies ffmpeg.exe + ffprobe.exe)
+          $casparZip = Join-Path $outDir "casparcg.zip"
+          $casparTmp = Join-Path $outDir "casparcg-extract"
+          $casparDir = Join-Path $outDir "casparcg"
+          try {
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/CasparCG/server/releases/latest" -Headers @{ "Accept" = "application/vnd.github+json"; "User-Agent" = "BIO-Playout-CI" }
+            $asset = $rel.assets | Where-Object { $_.name -match 'win.*\.zip$' } | Select-Object -First 1
+            $casparUrl = if ($asset) { $asset.browser_download_url } else { "https://github.com/CasparCG/server/releases/download/v2.5.1-stable/casparcg-server-v2.5.1-windows.zip" }
+            Invoke-DownloadWithRetry -Uri $casparUrl -OutFile $casparZip -Attempts 3
+            Remove-Item $casparTmp, $casparDir -Recurse -Force -ErrorAction SilentlyContinue
+            Expand-Archive -Path $casparZip -DestinationPath $casparTmp -Force
+            $casparExe = Get-ChildItem -Path $casparTmp -Recurse -Filter "casparcg.exe" | Select-Object -First 1
+            if ($casparExe) {
+              New-Item -ItemType Directory -Force -Path $casparDir | Out-Null
+              Copy-Item -Path (Join-Path $casparExe.DirectoryName "*") -Destination $casparDir -Recurse -Force
 
-          # 2. yt-dlp
+              # Reuse CasparCG's bundled ffmpeg.exe & ffprobe.exe once in tools/ instead of downloading 211 MB duplicates.
+              foreach ($ffTool in @("ffmpeg.exe", "ffprobe.exe")) {
+                $srcTool = Join-Path $casparDir $ffTool
+                if (Test-Path $srcTool) {
+                  Move-Item -Path $srcTool -Destination (Join-Path $outDir $ffTool) -Force
+                }
+              }
+
+              # Remove unused SDK, Flash template, scanner, stock GUI config, docs, and extra CEF locales.
+              $removeFiles = @(
+                "casparcg.exp", "casparcg.lib", "casparcg.config",
+                "casparcg_auto_restart.bat", "CHANGELOG.md", "README.md"
+              )
+              foreach ($rf in $removeFiles) {
+                Remove-Item -Path (Join-Path $casparDir $rf) -Force -ErrorAction SilentlyContinue
+              }
+              Get-ChildItem -Path $casparDir -Filter "casparcg-scanner*.exe" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+              Get-ChildItem -Path $casparDir -Filter "cg20.fth.*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+              $locDir = Join-Path $casparDir "locales"
+              if (Test-Path $locDir) {
+                Get-ChildItem -Path $locDir -File | Where-Object { $_.Name -notin @("en-US.pak", "tr.pak") } | Remove-Item -Force -ErrorAction SilentlyContinue
+              }
+              Write-Host "[OK] Bundled & trimmed CasparCG Server ($($rel.tag_name))"
+            } else {
+              Write-Warning "casparcg.exe not found inside archive; skipping bundled CasparCG."
+            }
+          } catch {
+            Write-Warning "Could not bundle CasparCG Server during build ($($_.Exception.Message)). In-app installer remains available."
+            Remove-Item $casparDir -Recurse -Force -ErrorAction SilentlyContinue
+          } finally {
+            Remove-Item $casparZip, $casparTmp -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+          # 2. Fallback standalone FFmpeg + FFprobe ONLY if not already extracted from CasparCG
+          if (-not ((Test-Path (Join-Path $outDir "ffmpeg.exe")) -and (Test-Path (Join-Path $outDir "ffprobe.exe")))) {
+            $ffZip = Join-Path $outDir "ffmpeg.zip"
+            $ffTmp = Join-Path $outDir "ffmpeg-extract"
+            Invoke-DownloadWithRetry -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $ffZip
+            Expand-Archive -Path $ffZip -DestinationPath $ffTmp -Force
+            $ffmpegExe = Get-ChildItem -Path $ffTmp -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+            $ffprobeExe = Get-ChildItem -Path $ffTmp -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+            if (-not $ffmpegExe -or -not $ffprobeExe) { throw "ffmpeg.exe or ffprobe.exe not found in archive" }
+            Copy-Item $ffmpegExe.FullName (Join-Path $outDir "ffmpeg.exe") -Force
+            Copy-Item $ffprobeExe.FullName (Join-Path $outDir "ffprobe.exe") -Force
+            Remove-Item $ffZip, $ffTmp -Recurse -Force
+          }
+
+          # 3. yt-dlp
           Invoke-DownloadWithRetry -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile (Join-Path $outDir "yt-dlp.exe")
 
-          # 3. Deno (JS runtime for modern yt-dlp YouTube extraction)
+          # 4. Deno (JS runtime for modern yt-dlp YouTube extraction)
           $denoZip = Join-Path $outDir "deno.zip"
           $denoTmp = Join-Path $outDir "deno-extract"
           Invoke-DownloadWithRetry -Uri "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip" -OutFile $denoZip
@@ -172,32 +223,6 @@ jobs:
             }
             $sizeMB = [Math]::Round((Get-Item $p).Length / 1MB, 1)
             Write-Host "[OK] Bundled $name ($sizeMB MB)"
-          }
-
-          # 4. CasparCG Server (primary headless broadcast engine with native NDI/SDI/HTML5 support)
-          $casparZip = Join-Path $outDir "casparcg.zip"
-          $casparTmp = Join-Path $outDir "casparcg-extract"
-          $casparDir = Join-Path $outDir "casparcg"
-          try {
-            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/CasparCG/server/releases/latest" -Headers @{ "Accept" = "application/vnd.github+json"; "User-Agent" = "BIO-Playout-CI" }
-            $asset = $rel.assets | Where-Object { $_.name -match 'win.*\.zip$' } | Select-Object -First 1
-            $casparUrl = if ($asset) { $asset.browser_download_url } else { "https://github.com/CasparCG/server/releases/download/v2.5.1-stable/casparcg-server-v2.5.1-windows.zip" }
-            Invoke-DownloadWithRetry -Uri $casparUrl -OutFile $casparZip -Attempts 3
-            Remove-Item $casparTmp, $casparDir -Recurse -Force -ErrorAction SilentlyContinue
-            Expand-Archive -Path $casparZip -DestinationPath $casparTmp -Force
-            $casparExe = Get-ChildItem -Path $casparTmp -Recurse -Filter "casparcg.exe" | Select-Object -First 1
-            if ($casparExe) {
-              New-Item -ItemType Directory -Force -Path $casparDir | Out-Null
-              Copy-Item -Path (Join-Path $casparExe.DirectoryName "*") -Destination $casparDir -Recurse -Force
-              Write-Host "[OK] Bundled CasparCG Server ($($rel.tag_name))"
-            } else {
-              Write-Warning "casparcg.exe not found inside archive; skipping bundled CasparCG."
-            }
-          } catch {
-            Write-Warning "Could not bundle CasparCG Server during build ($($_.Exception.Message)). In-app installer remains available."
-            Remove-Item $casparDir -Recurse -Force -ErrorAction SilentlyContinue
-          } finally {
-            Remove-Item $casparZip, $casparTmp -Recurse -Force -ErrorAction SilentlyContinue
           }
 
       - name: Build Windows Setup Installer (.exe)

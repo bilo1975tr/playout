@@ -77,6 +77,19 @@ Source: "..\bundle-tools\deno.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "..\bundle-tools\casparcg\*"; DestDir: "{app}\tools\casparcg"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: casparcg
 #endif
 
+[InstallDelete]
+Type: files; Name: "{app}\tools\NDI6Runtime.exe"
+Type: files; Name: "{app}\tools\casparcg\ffmpeg.exe"
+Type: files; Name: "{app}\tools\casparcg\ffprobe.exe"
+Type: files; Name: "{app}\tools\casparcg\casparcg.config"
+Type: files; Name: "{app}\tools\casparcg\casparcg.exp"
+Type: files; Name: "{app}\tools\casparcg\casparcg.lib"
+Type: files; Name: "{app}\tools\casparcg\casparcg_auto_restart.bat"
+Type: files; Name: "{app}\tools\casparcg\CHANGELOG.md"
+Type: files; Name: "{app}\tools\casparcg\README.md"
+Type: files; Name: "{app}\tools\casparcg\casparcg-scanner*.exe"
+Type: files; Name: "{app}\tools\casparcg\cg20.fth.*"
+
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "-config configs\config.yaml"; WorkingDir: "{app}"
 Name: "{group}\{#MyAppName} (Web Paneli)"; Filename: "http://localhost:3000/"

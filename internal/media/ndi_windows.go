@@ -20,12 +20,9 @@ import (
 )
 
 const (
-	ndiFourCCUYVY        uint32 = 0x59565955 // 'U' | 'Y'<<8 | 'V'<<16 | 'Y'<<24
-	ndiFrameInterleaved  int32  = 0
-	ndiFrameProgressive  int32  = 1
-	seeMaskNoCloseProcess uint32 = 0x00000040
-	swHide               int32  = 0
-	infiniteWait         uint32 = 0xFFFFFFFF
+	ndiFourCCUYVY       uint32 = 0x59565955 // 'U' | 'Y'<<8 | 'V'<<16 | 'Y'<<24
+	ndiFrameInterleaved int32  = 0
+	ndiFrameProgressive int32  = 1
 )
 
 // Exact x64 C ABI structs for Processing.NDI.Lib.x64.dll (NDI 4/5/6).
@@ -63,26 +60,6 @@ type ndiAudioFrameV2 struct {
 	pData                uintptr
 	channelStrideInBytes int32
 	_                    [4]byte
-}
-
-type shellExecuteInfoW struct {
-	cbSize         uint32
-	fMask          uint32
-	hwnd           uintptr
-	lpVerb         *uint16
-	lpFile         *uint16
-	lpParameters   *uint16
-	lpDirectory    *uint16
-	nShow          int32
-	_              [4]byte
-	hInstApp       uintptr
-	lpIDList       uintptr
-	lpClass        *uint16
-	hkeyClass      uintptr
-	dwHotKey       uint32
-	_              [4]byte
-	hIconOrMonitor uintptr
-	hProcess       syscall.Handle
 }
 
 type ndiDLL struct {
@@ -192,54 +169,6 @@ func loadNDIDLL() (*ndiDLL, error) {
 	ndiInited = true
 	log.Printf("[NDI] Runtime DLL yuklendi ve baslatildi: %s", path)
 	return inst, nil
-}
-
-func runSilentNDIInstaller(exePath string) error {
-	args := "/SP- /VERYSILENT /SUPPRESSMSGBOXES /NORESTART"
-	shell32 := syscall.NewLazyDLL("shell32.dll")
-	procShellExecuteExW := shell32.NewProc("ShellExecuteExW")
-	kernel32 := syscall.NewLazyDLL("kernel32.dll")
-	procWaitForSingleObject := kernel32.NewProc("WaitForSingleObject")
-	procGetExitCodeProcess := kernel32.NewProc("GetExitCodeProcess")
-
-	verbPtr, err := syscall.UTF16PtrFromString("runas")
-	if err != nil {
-		return err
-	}
-	filePtr, err := syscall.UTF16PtrFromString(exePath)
-	if err != nil {
-		return err
-	}
-	paramsPtr, err := syscall.UTF16PtrFromString(args)
-	if err != nil {
-		return err
-	}
-	sei := shellExecuteInfoW{
-		cbSize:       uint32(unsafe.Sizeof(shellExecuteInfoW{})),
-		fMask:        seeMaskNoCloseProcess,
-		lpVerb:       verbPtr,
-		lpFile:       filePtr,
-		lpParameters: paramsPtr,
-		nShow:        swHide,
-	}
-	r1, _, callErr := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&sei)))
-	runtime.KeepAlive(verbPtr)
-	runtime.KeepAlive(filePtr)
-	runtime.KeepAlive(paramsPtr)
-	if r1 == 0 {
-		return fmt.Errorf("NDI kurulumu başlatılamadı (yönetici izni reddedilmiş olabilir): %v", callErr)
-	}
-	if sei.hProcess == 0 {
-		return nil
-	}
-	defer syscall.CloseHandle(sei.hProcess)
-	_, _, _ = procWaitForSingleObject.Call(uintptr(sei.hProcess), uintptr(infiniteWait))
-	var exitCode uint32
-	_, _, _ = procGetExitCodeProcess.Call(uintptr(sei.hProcess), uintptr(unsafe.Pointer(&exitCode)))
-	if exitCode != 0 {
-		return fmt.Errorf("NDI kurulumu hata koduyla tamamlandı: %d", exitCode)
-	}
-	return nil
 }
 
 // ndiSender consumes PTS-tagged uncompressed UYVY422 frames and PCM f32le audio directly

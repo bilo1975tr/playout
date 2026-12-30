@@ -12,10 +12,6 @@ func detectNDIRuntimeDLL() string {
 	return ""
 }
 
-func runSilentNDIInstaller(_ string) error {
-	return fmt.Errorf("otomatik NDI bileşeni kurulumu yalnızca Windows üzerinde desteklenir")
-}
-
 type ndiSender struct {
 	id   string
 	name string

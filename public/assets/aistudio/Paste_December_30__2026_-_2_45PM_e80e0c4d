@@ -1,0 +1,557 @@
+Build Windows EXE & Setup Installer
+succeeded 15 seconds ago in 6m 2s
+Search logs
+1s
+Current runner version: '2.338.2'
+Runner Image Provisioner
+Operating System
+Runner Image
+GITHUB_TOKEN Permissions
+Secret source: Actions
+Cache mode: write
+Prepare workflow directory
+Prepare all required actions
+Getting action download info
+Download action repository 'actions/checkout@v4' (SHA:11d5960a326750d5838078e36cf38b85af677262)
+Download action repository 'actions/setup-go@v5' (SHA:40f1582b2485089dde7abd97c1529aa768e1baff)
+Download action repository 'softprops/action-gh-release@v2' (SHA:3bb12739c298aeb8a4eeaf626c5b8d85266b0e65)
+Complete job name: Build Windows EXE & Setup Installer
+8s
+Run actions/checkout@v4
+Syncing repository: bilo1975tr/playout
+Getting Git version info
+Temporarily overriding HOME='D:\a\_temp\9510891b-4da8-48b9-8232-08e2e42329d7' before making global git config changes
+Adding repository directory to the temporary git global config as a safe directory
+"C:\Program Files\Git\bin\git.exe" config --global --add safe.directory D:\a\playout\playout
+Deleting the contents of 'D:\a\playout\playout'
+Initializing the repository
+Disabling automatic garbage collection
+Setting up auth
+Fetching the repository
+Determining the checkout info
+"C:\Program Files\Git\bin\git.exe" sparse-checkout disable
+"C:\Program Files\Git\bin\git.exe" config --local --unset-all extensions.worktreeConfig
+Checking out the ref
+"C:\Program Files\Git\bin\git.exe" log -1 --format=%H
+19416966e39832318b6138ea2720dc7139ff1661
+20s
+Run actions/setup-go@v5
+Setup go version spec 1.23
+Attempting to download 1.23...
+(node:1532) [DEP0040] DeprecationWarning: The `punycode` module is deprecated. Please use a userland alternative instead.
+(Use `node --trace-deprecation ...` to show where the warning was created)
+matching 1.23...
+Acquiring 1.23.12 from https://github.com/actions/go-versions/releases/download/1.23.12-16792118003/go-1.23.12-win32-x64.zip
+Extracting Go...
+"C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Unrestricted -Command "$ErrorActionPreference = 'Stop' ; try { Add-Type -AssemblyName System.IO.Compression.ZipFile } catch { } ; try { [System.IO.Compression.ZipFile]::ExtractToDirectory('D:\a\_temp\go-1.23.12-win32-x64.zip', 'D:\a\_temp\4c4f931f-040a-4c5d-8c88-f9b83e378056', $true) } catch { if (($_.Exception.GetType().FullName -eq 'System.Management.Automation.MethodException') -or ($_.Exception.GetType().FullName -eq 'System.Management.Automation.RuntimeException') ){ Expand-Archive -LiteralPath 'D:\a\_temp\go-1.23.12-win32-x64.zip' -DestinationPath 'D:\a\_temp\4c4f931f-040a-4c5d-8c88-f9b83e378056' -Force } else { throw $_ } } ;"
+Successfully extracted go to D:\a\_temp\4c4f931f-040a-4c5d-8c88-f9b83e378056
+Adding to the cache ...
+Created link C:\hostedtoolcache\windows\go\1.23.12\x64 => D:\hostedtoolcache\windows\go\1.23.12\x64
+Created link C:\hostedtoolcache\windows\go\1.23.12\x64.complete => D:\hostedtoolcache\windows\go\1.23.12\x64.complete
+Successfully cached go to C:\hostedtoolcache\windows\go\1.23.12\x64
+Added go to the path
+Successfully set up Go version 1.23
+C:\hostedtoolcache\windows\go\1.23.12\x64\bin\go.exe env GOMODCACHE
+C:\hostedtoolcache\windows\go\1.23.12\x64\bin\go.exe env GOCACHE
+C:\Users\runneradmin\go\pkg\mod
+C:\Users\runneradmin\AppData\Local\go-build
+Cache hit for: setup-go-Windows-x64-go-1.23.12-6b8fc16ec71e2c7b64e7c44b9583aa72de21dab74f84762f69b2e694055c3ba0
+(node:1532) [DEP0169] DeprecationWarning: `url.parse()` behavior is not standardized and prone to errors that have security implications. Use the WHATWG URL API instead. CVEs are not issued for `url.parse()` vulnerabilities.
+Received 48929638 of 48929638 (100.0%), 57.3 MBs/sec
+Cache Size: ~47 MB (48929638 B)
+"C:\Program Files\Git\usr\bin\tar.exe" -xf D:/a/_temp/06272323-b8ef-4c2c-bce1-fc08cad118f8/cache.tzst -P -C D:/a/playout/playout --force-local --use-compress-program "zstd -d"
+Cache restored successfully
+Cache restored from key: setup-go-Windows-x64-go-1.23.12-6b8fc16ec71e2c7b64e7c44b9583aa72de21dab74f84762f69b2e694055c3ba0
+go version go1.23.12 windows/amd64
+
+go env
+1s
+Run $eventName = "$env:EVENT_NAME"
+  
+Resolved release tag: v0.0.25 (installer version: 0.0.25)
+12s
+Run go test ./...
+  
+?   	bioplayout-go/cmd/playout	[no test files]
+ok  	bioplayout-go/internal/ai	0.032s
+?   	bioplayout-go/internal/config	[no test files]
+?   	bioplayout-go/internal/domain	[no test files]
+ok  	bioplayout-go/internal/api	0.316s
+ok  	bioplayout-go/internal/library	0.203s
+?   	bioplayout-go/internal/overlay	[no test files]
+?   	bioplayout-go/internal/proc	[no test files]
+?   	bioplayout-go/web	[no test files]
+ok  	bioplayout-go/internal/media	0.975s
+ok  	bioplayout-go/internal/psa	0.174s
+ok  	bioplayout-go/internal/scheduler	0.575s
+ok  	bioplayout-go/internal/ticker	(cached)
+ok  	bioplayout-go/internal/updater	0.077s
+ok  	bioplayout-go/internal/weather	(cached)
+6s
+Run New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+  
+go: downloading github.com/akavel/rsrc v0.10.2
+0s
+Run $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+12s
+Run $ProgressPreference = 'SilentlyContinue'
+  
+Downloading (1/3): https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip
+Downloading (1/3): https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe
+Downloading (1/3): https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip
+[OK] Bundled ffmpeg.exe (105.5 MB)
+[OK] Bundled ffprobe.exe (105.3 MB)
+[OK] Bundled yt-dlp.exe (22.6 MB)
+[OK] Bundled deno.exe (96.5 MB)
+Downloading (1/3): https://github.com/CasparCG/server/releases/download/v2.5.1-stable/casparcg-server-v2.5.1-windows.zip
+[OK] Bundled CasparCG Server (v2.5.1-stable)
+4m 30s
+Run $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+  
+Inno Setup 6 Command-Line Compiler
+Copyright (C) 1997-2026 Jordan Russell. All rights reserved.
+Portions Copyright (C) 2000-2026 Martijn Laan. All rights reserved.
+Portions Copyright (C) 2001-2004 Alex Yackimoff. All rights reserved.
+https://www.innosetup.com
+Compiler engine version: Inno Setup 6.7.1
+Non-commercial use only
+Preprocessing
+   Reading file: C:\Program Files (x86)\Inno Setup 6\ISPPBuiltins.iss
+Parsing [Setup] section, line 13
+Parsing [Setup] section, line 14
+Parsing [Setup] section, line 15
+Parsing [Setup] section, line 16
+Parsing [Setup] section, line 17
+Parsing [Setup] section, line 18
+Parsing [Setup] section, line 19
+Parsing [Setup] section, line 20
+Parsing [Setup] section, line 21
+Parsing [Setup] section, line 22
+Parsing [Setup] section, line 23
+Parsing [Setup] section, line 24
+Parsing [Setup] section, line 25
+Parsing [Setup] section, line 26
+Parsing [Setup] section, line 27
+Parsing [Setup] section, line 28
+Parsing [Setup] section, line 29
+Parsing [Setup] section, line 30
+Parsing [Setup] section, line 31
+Parsing [Setup] section, line 32
+Reading file (WizardImageFile)
+Reading file (WizardSmallImageFile)
+Preparing Setup program executable
+   Verification successful
+   Updating icons (Setup.e32)
+   Updating version info (Setup.e32)
+Determining language code pages
+Parsing [Languages] section, line 35
+   Reading file: C:\Program Files (x86)\Inno Setup 6\Languages\Turkish.isl
+Parsing [Languages] section, line 36
+   Reading file: C:\Program Files (x86)\Inno Setup 6\Default.isl
+   Messages in script file
+Reading default messages from Default.isl
+Parsing [Languages] section, line 35
+   Reading file: C:\Program Files (x86)\Inno Setup 6\Languages\Turkish.isl
+Parsing [Languages] section, line 36
+   Reading file: C:\Program Files (x86)\Inno Setup 6\Default.isl
+Parsing [LangOptions], [Messages], and [CustomMessages] sections
+   Messages in script file
+Reading [Code] section
+Parsing [Types] section, line 39
+Parsing [Types] section, line 40
+Parsing [Types] section, line 41
+Parsing [Components] section, line 44
+Parsing [Components] section, line 46
+Parsing [Tasks] section, line 50
+Parsing [Dirs] section, line 53
+Parsing [Dirs] section, line 54
+Parsing [Dirs] section, line 55
+Parsing [Dirs] section, line 56
+Parsing [Dirs] section, line 57
+Parsing [Dirs] section, line 58
+Parsing [Dirs] section, line 59
+Parsing [Dirs] section, line 60
+Parsing [Dirs] section, line 61
+Parsing [Dirs] section, line 62
+Parsing [Dirs] section, line 63
+Parsing [Dirs] section, line 64
+Parsing [Dirs] section, line 65
+Parsing [Dirs] section, line 66
+Parsing [Icons] section, line 81
+Parsing [Icons] section, line 82
+Parsing [Icons] section, line 83
+Parsing [Icons] section, line 84
+Parsing [Run] section, line 87
+Parsing [Files] section, line 69
+Parsing [Files] section, line 70
+   Reading version info: D:\a\playout\playout\installer\..\configs\config.yaml
+Parsing [Files] section, line 71
+Parsing [Files] section, line 72
+Parsing [Files] section, line 73
+Parsing [Files] section, line 74
+Parsing [Files] section, line 75
+Parsing [Files] section, line 77
+Creating setup files
+   Verification successful
+   Updating icons (Setup.exe)
+   Compressing: D:\a\playout\playout\installer\..\dist\BioPlayout.exe
+   Compressing: D:\a\playout\playout\installer\..\configs\config.yaml
+   Compressing: D:\a\playout\playout\installer\..\run.bat
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\ffmpeg.exe
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\ffprobe.exe
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\yt-dlp.exe
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\deno.exe
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\avcodec-62.dll
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\avdevice-62.dll
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\avfilter-11.dll
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\avformat-62.dll
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\avutil-60.dll
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\casparcg-scanner-v1.4.0-win32-x64.exe
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\casparcg.config
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\casparcg.exe
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\casparcg.exp
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\casparcg.lib
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\casparcg_auto_restart.bat
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.1080i5000
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.1080i5994
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.1080i6000
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.1080p2398
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.1080p2400
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.1080p2500
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.1080p2997
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.1080p3000
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.1080p5000
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.1080p5994
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.1080p6000
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.1556p2398
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.1556p2400
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.1556p2500
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.2160p2398
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.2160p2400
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.2160p2500
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.2160p2997
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.2160p3000
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.2160p5000
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.2160p5994
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.2160p6000
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.576p2500
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.720p2398
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.720p2400
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.720p2500
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.720p2997
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.720p3000
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.720p5000
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.720p5994
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.720p6000
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.dci1080p2398
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.dci1080p2400
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.dci1080p2500
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.dci2160p2398
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.dci2160p2400
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.dci2160p2500
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.ntsc
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.ntsc.169
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.pal
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\cg20.fth.pal.43
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\CHANGELOG.md
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\chrome_100_percent.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\chrome_200_percent.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\chrome_elf.dll
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\d3dcompiler_47.dll
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\dxcompiler.dll
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\dxil.dll
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\ffmpeg.exe
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\ffprobe.exe
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\glew32.dll
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\icudtl.dat
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\libcef.dll
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\libEGL.dll
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\LiberationMono-Regular.ttf
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\libGLESv2.dll
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\LICENSE
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\OpenAL32.dll
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\README.md
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\resources.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\sfml-graphics-2.dll
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\sfml-system-2.dll
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\sfml-window-2.dll
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\swresample-6.dll
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\swscale-9.dll
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\tbb12.dll
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\tbbmalloc.dll
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\tbbmalloc_proxy.dll
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\v8_context_snapshot.bin
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\vk_swiftshader.dll
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\vk_swiftshader_icd.json
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\vulkan-1.dll
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\af.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\af_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\af_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\af_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\am.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\am_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\am_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\am_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ar.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ar_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ar_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ar_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\bg.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\bg_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\bg_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\bg_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\bn.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\bn_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\bn_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\bn_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ca.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ca_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ca_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ca_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\cs.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\cs_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\cs_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\cs_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\da.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\da_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\da_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\da_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\de.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\de_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\de_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\de_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\el.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\el_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\el_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\el_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\en-GB.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\en-GB_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\en-GB_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\en-GB_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\en-US.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\en-US_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\en-US_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\en-US_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\es-419.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\es-419_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\es-419_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\es-419_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\es.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\es_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\es_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\es_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\et.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\et_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\et_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\et_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\fa.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\fa_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\fa_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\fa_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\fi.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\fil.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\fil_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\fil_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\fil_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\fi_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\fi_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\fi_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\fr.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\fr_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\fr_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\fr_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\gu.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\gu_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\gu_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\gu_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\he.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\he_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\he_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\he_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\hi.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\hi_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\hi_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\hi_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\hr.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\hr_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\hr_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\hr_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\hu.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\hu_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\hu_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\hu_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\id.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\id_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\id_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\id_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\it.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\it_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\it_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\it_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ja.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ja_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ja_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ja_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\kn.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\kn_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\kn_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\kn_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ko.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ko_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ko_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ko_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\lt.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\lt_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\lt_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\lt_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\lv.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\lv_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\lv_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\lv_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ml.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ml_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ml_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ml_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\mr.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\mr_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\mr_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\mr_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ms.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ms_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ms_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ms_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\nb.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\nb_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\nb_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\nb_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\nl.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\nl_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\nl_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\nl_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\pl.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\pl_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\pl_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\pl_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\pt-BR.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\pt-BR_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\pt-BR_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\pt-BR_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\pt-PT.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\pt-PT_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\pt-PT_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\pt-PT_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ro.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ro_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ro_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ro_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ru.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ru_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ru_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ru_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\sk.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\sk_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\sk_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\sk_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\sl.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\sl_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\sl_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\sl_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\sr.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\sr_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\sr_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\sr_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\sv.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\sv_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\sv_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\sv_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\sw.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\sw_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\sw_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\sw_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ta.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ta_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ta_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ta_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\te.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\te_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\te_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\te_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\th.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\th_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\th_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\th_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\tr.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\tr_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\tr_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\tr_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\uk.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\uk_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\uk_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\uk_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ur.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ur_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ur_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\ur_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\vi.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\vi_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\vi_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\vi_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\zh-CN.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\zh-CN_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\zh-CN_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\zh-CN_NEUTER.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\zh-TW.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\zh-TW_FEMININE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\zh-TW_MASCULINE.pak
+   Compressing: D:\a\playout\playout\installer\..\bundle-tools\casparcg\locales\zh-TW_NEUTER.pak
+   Compressing Setup program executable
+   Updating version info (Setup.exe)
+   Updating manifest (Setup.exe)
+Successful compile (269.031 sec). Resulting Setup program filename is:
+D:\a\playout\playout\dist\BioPlayout-Setup-v0.0.25.exe
+1s
+Run $files = @(
+  
+0b815b24a9fbf7fbb72e1a7d798392953ad6746d9b0364920f042f7562eeb152  BioPlayout-windows-amd64.exe
+2b4a7f392313262e32d432447841854560d5e607da2bfc44b4ec76bbe6278141  BioPlayout-Setup-v0.0.25.exe
+25s
+Run softprops/action-gh-release@v2
+  
+👩‍🏭 Creating new GitHub release for tag v0.0.25...
+Release 503848256 is not yet discoverable by tag v0.0.25, retrying... (2 retries remaining)
+⬆️ Uploading BioPlayout-windows-amd64.exe...
+⬆️ Uploading BioPlayout-Setup-v0.0.25.exe...
+⬆️ Uploading SHA256SUMS.txt...
+✅ Uploaded SHA256SUMS.txt
+✅ Uploaded BioPlayout-windows-amd64.exe
+✅ Uploaded BioPlayout-Setup-v0.0.25.exe
+Finalizing release...
+Getting assets list...
+🎉 Release ready at https://github.com/bilo1975tr/playout/releases/tag/v0.0.25
+0s
+Post job cleanup.
+(node:8748) [DEP0040] DeprecationWarning: The `punycode` module is deprecated. Please use a userland alternative instead.
+(Use `node --trace-deprecation ...` to show where the warning was created)
+C:\hostedtoolcache\windows\go\1.23.12\x64\bin\go.exe env GOCACHE
+C:\hostedtoolcache\windows\go\1.23.12\x64\bin\go.exe env GOMODCACHE
+C:\Users\runneradmin\AppData\Local\go-build
+C:\Users\runneradmin\go\pkg\mod
+Cache hit occurred on the primary key setup-go-Windows-x64-go-1.23.12-6b8fc16ec71e2c7b64e7c44b9583aa72de21dab74f84762f69b2e694055c3ba0, not saving cache.
+3s
+Post job cleanup.
+"C:\Program Files\Git\bin\git.exe" version
+git version 2.56.1.windows.2
+Temporarily overriding HOME='D:\a\_temp\db240dcd-5b37-4458-8dfb-5dbd21afb770' before making global git config changes
+Adding repository directory to the temporary git global config as a safe directory
+"C:\Program Files\Git\bin\git.exe" config --global --add safe.directory D:\a\playout\playout
+"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp core\.sshCommand
+"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "sh -c \"git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :\""
+"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+http.https://github.com/.extraheader
+"C:\Program Files\Git\bin\git.exe" config --local --unset-all http.https://github.com/.extraheader
+"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "sh -c \"git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :\""
+"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp ^includeIf\.gitdir:
+"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "git config --local --show-origin --name-only --get-regexp remote.origin.url"
+0s
+Cleaning up orphan processes
+Warning: Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, actions/setup-go@v5, softprops/action-gh-release@v2. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/

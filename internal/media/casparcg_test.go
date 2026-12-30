@@ -90,14 +90,85 @@ func TestBuildCasparCGConfigXMLIsHeadless(t *testing.T) {
 	if strings.Contains(outXML, "rtmp://unused") {
 		t.Fatalf("disabled output should not appear in config:\n%s", outXML)
 	}
-	if !xmlIsValid(outXML) {
-		t.Fatalf("generated config is not valid XML:\n%s", outXML)
+	if err := xml.Unmarshal([]byte(outXML), new(any)); err != nil {
+		t.Fatalf("generated config is not valid XML: %v", err)
+	}
+	if !strings.Contains(outXML, "-filter:v format=yuv420p") || !strings.Contains(outXML, "-g:v 50") {
+		t.Fatalf("expected :v suffixed ffmpeg consumer args:\n%s", outXML)
+	}
+	if len(CasparCGStreamArgs(domain.OutputTarget{Type: "hls", Enabled: true, URL: "data/hls/live.m3u8"}, domain.VideoProfile{FPS: 25}, "data/hls").Args) == 0 {
+		t.Fatalf("expected non-empty HLS consumer args")
 	}
 }
 
 func xmlIsValid(s string) bool {
 	var v any
 	return xml.Unmarshal([]byte(s), &v) == nil
+}
+
+func TestCasparCGArgsIsAbsoluteAndForwardSlashed(t *testing.T) {
+	args := CasparCGArgs("data/casparcg/casparcg.config")
+	if len(args) != 1 {
+		t.Fatalf("expected 1 arg, got %v", args)
+	}
+	if !strings.HasPrefix(args[0], "/") && (len(args[0]) < 2 || args[0][1] != ':') {
+		t.Fatalf("expected absolute path arg, got %q", args[0])
+	}
+	if strings.Contains(args[0], `\`) {
+		t.Fatalf("expected forward slashes, got %q", args[0])
+	}
+}
+
+func TestShouldSkipCasparArchiveEntry(t *testing.T) {
+	skips := []string{
+		"casparcg.exp",
+		"casparcg.lib",
+		"casparcg.config",
+		"casparcg_auto_restart.bat",
+		"casparcg-scanner-v1.4.0-win32-x64.exe",
+		"cg20.fth.1080p2500",
+		"locales/af.pak",
+		"locales/fr.pak",
+		"CHANGELOG.md",
+	}
+	for _, s := range skips {
+		if !shouldSkipCasparArchiveEntry(s) {
+			t.Errorf("expected archive entry %q to be skipped as bloat", s)
+		}
+	}
+	keeps := []string{
+		"casparcg.exe",
+		"libcef.dll",
+		"locales/en-US.pak",
+		"locales/tr.pak",
+		"ffmpeg.exe",
+	}
+	for _, k := range keeps {
+		if shouldSkipCasparArchiveEntry(k) {
+			t.Errorf("expected required entry %q NOT to be skipped", k)
+		}
+	}
+}
+
+func TestDiagnoseCasparExitAndWaitReadyOrExit(t *testing.T) {
+	msg := diagnoseCasparExit(context.DeadlineExceeded, []string{"[CASPAR] fatal error: config missing"})
+	if !strings.Contains(msg, "config missing") {
+		t.Fatalf("expected stderr context in diagnoseCasparExit, got %q", msg)
+	}
+
+	procDone := make(chan struct{})
+	close(procDone)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	_, err := waitReadyOrExit(ctx, NewAMCPClient("127.0.0.1:59999"), procDone)
+	if err == nil {
+		t.Fatalf("expected error when process already exited")
+	}
+	if time.Since(start) > 1*time.Second {
+		t.Fatalf("expected fast abort when procDone closes, took %v", time.Since(start))
+	}
 }
 
 func TestAMCPClientAndCasparEngineLifecycle(t *testing.T) {

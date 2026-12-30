@@ -50,9 +50,12 @@ type CasparCGEngine struct {
 	overlayURL      string
 	overlayLoaded   bool
 	cmd             *exec.Cmd
+	stdinPipe       io.WriteCloser
+	procDone        chan struct{}
 	procCancel      context.CancelFunc
 	monitorCancel   context.CancelFunc
 	stopping        bool
+	booting         bool
 	runSeq          uint64
 	restartCount    int
 	failoverCount   int
@@ -66,6 +69,7 @@ type CasparCGEngine struct {
 	activeIsLive    bool
 	lastReq         *PlayRequest
 	lastError       string
+	lastExitErr     error
 	lastCommand     string
 	lastStartedAt   time.Time
 	stderrLines     []string
@@ -112,6 +116,10 @@ func NewCasparCGEngine(cfg config.MediaConfig) *CasparCGEngine {
 	caps.ActiveEngine = "casparcg"
 
 	baseDir := casparBaseDir(cfg.HLSDir)
+	cfgPath := filepath.Join(baseDir, "casparcg.config")
+	if absCfg, err := filepath.Abs(cfgPath); err == nil {
+		cfgPath = absCfg
+	}
 	return &CasparCGEngine{
 		cfg:        cfg,
 		profile:    profile,
@@ -121,7 +129,7 @@ func NewCasparCGEngine(cfg config.MediaConfig) *CasparCGEngine {
 		ytCache:    newYTCache(cfg.HLSDir),
 		amcp:       NewAMCPClient(amcpAddr),
 		binaryPath: binPath,
-		configPath: filepath.Join(baseDir, "casparcg.config"),
+		configPath: cfgPath,
 	}
 }
 
@@ -617,8 +625,14 @@ func (e *CasparCGEngine) ensureServerLocked(ctx context.Context, forceRestart bo
 	if skipSpawn {
 		return nil
 	}
+	if absBin, absErr := filepath.Abs(binPath); absErr == nil {
+		binPath = absBin
+	}
+	if absCfg, absErr := filepath.Abs(cfgPath); absErr == nil {
+		cfgPath = absCfg
+	}
 	if binPath == "" {
-		return fmt.Errorf("CasparCG Server kurulu değil. Çıkışlar sekmesinden \"CasparCG Bileşenini Kur\" düğmesine basın veya FFmpeg motoruna geçin")
+		return fmt.Errorf("CasparCG Server kurulu değil")
 	}
 
 	_, port := ParseAMCPHostPort(amcpAddr)
@@ -635,6 +649,12 @@ func (e *CasparCGEngine) ensureServerLocked(ctx context.Context, forceRestart bo
 		_ = os.MkdirAll(filepath.Clean(hlsDir), 0o755)
 	}
 
+	// Ensure CasparCG's bundled sample casparcg.config (which contains <screen />) cannot interfere.
+	stockCfg := filepath.Join(filepath.Dir(binPath), "casparcg.config")
+	if !strings.EqualFold(filepath.Clean(stockCfg), filepath.Clean(cfgPath)) {
+		_ = os.Remove(stockCfg)
+	}
+
 	xmlStr, err := BuildCasparCGConfigXML(CasparCGConfigOptions{
 		AMCPPort:      port,
 		Profile:       profile,
@@ -645,7 +665,7 @@ func (e *CasparCGEngine) ensureServerLocked(ctx context.Context, forceRestart bo
 		DataDir:       dataDir,
 		TemplateDir:   tmplDir,
 		AutoDeint:     true,
-		EnableGPUHTML: true,
+		EnableGPUHTML: false,
 	})
 	if err != nil {
 		return err
@@ -666,50 +686,153 @@ func (e *CasparCGEngine) ensureServerLocked(ctx context.Context, forceRestart bo
 	}
 
 	procCtx, procCancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(procCtx, binPath, CasparCGArgs(cfgPath)...)
+	args := CasparCGArgs(cfgPath)
+	cmd := exec.CommandContext(procCtx, binPath, args...)
 	cmd.Dir = filepath.Dir(binPath)
 	proc.HideWindow(cmd)
 
+	// Keep stdin open so CasparCG's std::wcin loop on Windows blocks silently instead of spinning on EOF.
+	stdinR, stdinW := io.Pipe()
+	cmd.Stdin = stdinR
 	stdout, _ := cmd.StdoutPipe()
 	stderr, _ := cmd.StderrPipe()
 
+	log.Printf("[CASPAR] Baslatiliyor: bin=%s cfg=%s amcp=%s", binPath, strings.Join(args, " "), amcpAddr)
 	if err := cmd.Start(); err != nil {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
 		procCancel()
 		return fmt.Errorf("CasparCG Server başlatılamadı: %w", err)
 	}
+	_ = stdinR.Close() // child owns read end; keep stdinW open until shutdown
 
+	procDone := make(chan struct{})
 	e.mu.Lock()
 	e.cmd = cmd
+	e.configPath = cfgPath
+	e.stdinPipe = stdinW
+	e.procDone = procDone
 	e.procCancel = procCancel
 	e.configSig = newSig
 	e.overlayLoaded = false
 	e.stderrLines = nil
+	e.lastExitErr = nil
+	e.booting = true
 	if prevSig != "" {
 		e.restartCount++
 	}
 	e.mu.Unlock()
 
+	var ioWG sync.WaitGroup
 	if stdout != nil {
-		go e.captureOutput(stdout, "CASPAR")
+		ioWG.Add(1)
+		go func() {
+			defer ioWG.Done()
+			e.captureOutput(stdout, "CASPAR")
+		}()
 	}
 	if stderr != nil {
-		go e.captureOutput(stderr, "CASPAR-ERR")
+		ioWG.Add(1)
+		go func() {
+			defer ioWG.Done()
+			e.captureOutput(stderr, "CASPAR-ERR")
+		}()
 	}
-	go e.waitProcess(cmd)
+	go e.waitProcess(cmd, stdinW, procDone, &ioWG)
 
 	readyCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	ver, err := e.amcp.WaitReady(readyCtx)
+	ver, err := waitReadyOrExit(readyCtx, e.amcp, procDone)
 	if err != nil {
+		e.mu.Lock()
+		exitErr := e.lastExitErr
+		recent := append([]string(nil), e.stderrLines...)
+		e.booting = false
+		e.mu.Unlock()
+
 		e.stopProcessLocked()
+		diag := diagnoseCasparExit(exitErr, recent)
+		if diag != "" {
+			return fmt.Errorf("%s (%v)", diag, err)
+		}
 		return err
 	}
 	e.mu.Lock()
+	e.booting = false
 	e.caps.HasCasparCG = true
 	e.caps.CasparCGVersion = ver
 	e.mu.Unlock()
 	log.Printf("[CASPAR] Baslatildi (headless, pid=%d, version=%s, amcp=%s)", cmd.Process.Pid, ver, amcpAddr)
 	return nil
+}
+
+func waitReadyOrExit(ctx context.Context, amcp *AMCPClient, procDone <-chan struct{}) (string, error) {
+	ticker := time.NewTicker(150 * time.Millisecond)
+	defer ticker.Stop()
+
+	var lastErr error
+	for {
+		select {
+		case <-procDone:
+			return "", fmt.Errorf("CasparCG Server başlatılırken erken kapandı")
+		default:
+		}
+		if ver, err := amcp.Version(ctx); err == nil {
+			return ver, nil
+		} else {
+			lastErr = err
+		}
+		select {
+		case <-procDone:
+			return "", fmt.Errorf("CasparCG Server başlatılırken erken kapandı")
+		case <-ctx.Done():
+			if lastErr != nil {
+				return "", fmt.Errorf("casparcg AMCP hazır olmadı (%s): %w", amcp.Addr(), lastErr)
+			}
+			return "", ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func diagnoseCasparExit(exitErr error, stderrLines []string) string {
+	var exitDetail string
+	if exitErr != nil {
+		s := exitErr.Error()
+		// 0xC0000135 == 3221225781 == -1073741515 (STATUS_DLL_NOT_FOUND on Windows, typically VC++ 2015-2022 Redist)
+		if strings.Contains(s, "3221225781") || strings.Contains(strings.ToLower(s), "c0000135") || strings.Contains(s, "-1073741515") {
+			return "CasparCG başlatılamadı (eksik sistem DLL / 0xC0000135): Microsoft Visual C++ 2015-2022 Redistributable (x64) kurulu değil"
+		}
+		exitDetail = s
+	}
+
+	var tail string
+	for i := len(stderrLines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(stderrLines[i])
+		if line == "" {
+			continue
+		}
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, "error") || strings.Contains(lower, "fatal") || strings.Contains(lower, "exception") ||
+			strings.Contains(lower, "failed") || strings.Contains(lower, "opengl") || strings.Contains(lower, "not found") ||
+			strings.Contains(lower, "bulunamad") {
+			tail = line
+			break
+		}
+		if tail == "" {
+			tail = line
+		}
+	}
+	if tail != "" && exitDetail != "" {
+		return fmt.Sprintf("CasparCG kapandı (%s): %s", exitDetail, tail)
+	}
+	if tail != "" {
+		return fmt.Sprintf("CasparCG kapandı: %s", tail)
+	}
+	if exitDetail != "" {
+		return fmt.Sprintf("CasparCG süreci beklenmedik şekilde sonlandı (%s)", exitDetail)
+	}
+	return "CasparCG süreci beklenmedik şekilde sonlandı"
 }
 
 func (e *CasparCGEngine) captureOutput(r io.Reader, tag string) {
@@ -720,6 +843,7 @@ func (e *CasparCGEngine) captureOutput(r io.Reader, tag string) {
 		if line == "" {
 			continue
 		}
+		log.Printf("[%s] %s", tag, line)
 		e.mu.Lock()
 		e.stderrLines = append(e.stderrLines, fmt.Sprintf("[%s] %s", tag, line))
 		if len(e.stderrLines) > casparMaxStderrLines {
@@ -729,29 +853,43 @@ func (e *CasparCGEngine) captureOutput(r io.Reader, tag string) {
 	}
 }
 
-func (e *CasparCGEngine) waitProcess(cmd *exec.Cmd) {
+func (e *CasparCGEngine) waitProcess(cmd *exec.Cmd, stdinW io.WriteCloser, procDone chan struct{}, ioWG *sync.WaitGroup) {
 	err := cmd.Wait()
+	if stdinW != nil {
+		_ = stdinW.Close()
+	}
+	if ioWG != nil {
+		ioWG.Wait()
+	}
+
 	e.mu.Lock()
 	isCurrent := e.cmd == cmd
 	stopping := e.stopping
+	booting := e.booting
+	recent := append([]string(nil), e.stderrLines...)
 	if isCurrent {
+		e.lastExitErr = err
 		e.cmd = nil
+		if e.stdinPipe == stdinW {
+			e.stdinPipe = nil
+		}
 		e.overlayLoaded = false
 	}
 	onFailover := e.onFailover
+	diag := diagnoseCasparExit(err, recent)
 	if isCurrent && !stopping {
 		e.failoverCount++
-		if err != nil {
-			e.lastError = fmt.Sprintf("CasparCG kapandı: %v", err)
-		} else {
-			e.lastError = "CasparCG beklenmedik şekilde kapandı"
-		}
+		e.lastError = diag
 	}
 	e.mu.Unlock()
 
-	if isCurrent && !stopping && onFailover != nil {
-		log.Printf("[CASPAR] Beklenmedik kapanma, failover tetikleniyor: %v", err)
-		go onFailover("CasparCG süreci beklenmedik şekilde sonlandı")
+	close(procDone)
+
+	if isCurrent && !stopping && !booting && onFailover != nil {
+		log.Printf("[CASPAR] Beklenmedik kapanma, failover tetikleniyor: %s", diag)
+		go onFailover(diag)
+	} else if isCurrent && !stopping && err != nil {
+		log.Printf("[CASPAR] Baslatma sirasinda surec sonlandi: %s", diag)
 	}
 }
 
@@ -859,9 +997,13 @@ func (e *CasparCGEngine) isProcessAliveLocked() bool {
 func (e *CasparCGEngine) stopProcessLocked() {
 	e.mu.Lock()
 	cmd := e.cmd
+	stdinW := e.stdinPipe
+	procDone := e.procDone
 	procCancel := e.procCancel
 	monCancel := e.monitorCancel
 	e.cmd = nil
+	e.stdinPipe = nil
+	e.procDone = nil
 	e.procCancel = nil
 	e.monitorCancel = nil
 	e.overlayLoaded = false
@@ -875,6 +1017,17 @@ func (e *CasparCGEngine) stopProcessLocked() {
 	_ = e.amcp.Clear(ctx, casparVideoChannel, casparOverlayLayer)
 	cancel()
 	_ = e.amcp.Close()
+
+	if stdinW != nil {
+		_, _ = io.WriteString(stdinW, "EXIT\r\n")
+		_ = stdinW.Close()
+		if procDone != nil {
+			select {
+			case <-procDone:
+			case <-time.After(1500 * time.Millisecond):
+			}
+		}
+	}
 
 	if procCancel != nil {
 		procCancel()

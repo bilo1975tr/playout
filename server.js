@@ -40,6 +40,8 @@ function collectToolDirs() {
   const dirs = [];
   if (fs.existsSync(TOOLS_DIR)) {
     dirs.push(TOOLS_DIR);
+    const casparDir = path.join(TOOLS_DIR, 'casparcg');
+    if (fs.existsSync(casparDir)) dirs.push(casparDir);
     const ffRoot = path.join(TOOLS_DIR, 'ffmpeg');
     if (fs.existsSync(ffRoot)) {
       const directBin = path.join(ffRoot, 'bin');
