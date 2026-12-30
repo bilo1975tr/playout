@@ -915,6 +915,7 @@
         if (stRes.ok) applyState(await stRes.json());
       } catch {}
     }
+    window.bioOverlayRefresh = () => bootstrap();
 
     function connectWS() {
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';

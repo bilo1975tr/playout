@@ -1512,6 +1512,11 @@ func (e *Engine) RefreshLiveOverlays() {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if lo, ok := e.media.(interface{ RefreshLiveOverlays() bool }); ok && lo.RefreshLiveOverlays() {
+		log.Printf("[SCHED] RefreshLiveOverlays: HTML5 overlay katmanı güncellendi (CasparCG)")
+		e.notify()
+		return
+	}
 	log.Printf("[SCHED] RefreshLiveOverlays: state=%s idx=%d endFiller=%v", st, idx, endFiller)
 
 	var curWeather *domain.WeatherData
@@ -1802,23 +1807,23 @@ func (e *Engine) UpdateOutputs(outputs []domain.OutputTarget) domain.PlayoutSnap
 	return e.Snapshot()
 }
 
-// RefreshMediaCapabilities re-detects host media capabilities (e.g. after NDI Runtime install) and re-applies active NDI output.
+// RefreshMediaCapabilities re-detects host media capabilities (e.g. after NDI/CasparCG install) and re-applies active NDI output.
 func (e *Engine) RefreshMediaCapabilities() domain.MediaCapabilities {
-	if fe, ok := e.media.(*media.FFmpegEngine); ok {
-		caps := fe.RefreshCapabilities()
+	if rc, ok := e.media.(interface{ RefreshCapabilities() domain.MediaCapabilities }); ok {
+		caps := rc.RefreshCapabilities()
 		e.mu.RLock()
 		active := e.state == domain.StatePlaying || e.state == domain.StateFailover
 		idx := e.currentIndex
 		e.mu.RUnlock()
 		hasNDI := false
-		for _, o := range fe.Outputs() {
+		for _, o := range e.media.Outputs() {
 			if o.Enabled && strings.ToLower(o.Type) == "ndi" {
 				hasNDI = true
 				break
 			}
 		}
-		log.Printf("[SCHED] Medya yetenekleri yenilendi: active=%v hasNDI=%v nativeNDI=%v ndiRuntime=%v",
-			active, hasNDI, caps.HasNDI, caps.HasNDIRuntime)
+		log.Printf("[SCHED] Medya yetenekleri yenilendi: active=%v engine=%s hasNDI=%v nativeNDI=%v ndiRuntime=%v casparCG=%v",
+			active, caps.ActiveEngine, hasNDI, caps.HasNDI, caps.HasNDIRuntime, caps.HasCasparCG)
 		if active && hasNDI {
 			_ = e.startMediaForIndex(idx, true)
 		} else {
@@ -1829,26 +1834,66 @@ func (e *Engine) RefreshMediaCapabilities() domain.MediaCapabilities {
 	return e.media.Capabilities()
 }
 
-// ActiveNDISenders returns active native NDI Runtime sender source names.
+// EngineStatus returns selected and active media engine backend information.
+func (e *Engine) EngineStatus() media.EngineStatus {
+	if es, ok := e.media.(interface{ EngineStatus() media.EngineStatus }); ok {
+		return es.EngineStatus()
+	}
+	caps := e.media.Capabilities()
+	return media.EngineStatus{
+		SelectedMode:    fallbackEngineStr(caps.EngineBackend, "ffmpeg"),
+		ActiveBackend:   fallbackEngineStr(caps.ActiveEngine, "ffmpeg"),
+		HasCasparCG:     caps.HasCasparCG,
+		CasparCGPath:    caps.CasparCGPath,
+		CasparCGVersion: caps.CasparCGVersion,
+	}
+}
+
+// SetEngineBackend switches the active broadcast engine ("auto" | "casparcg" | "ffmpeg") and resumes active playout.
+func (e *Engine) SetEngineBackend(mode string) media.EngineStatus {
+	setter, ok := e.media.(interface{ SetBackend(string) media.EngineStatus })
+	if !ok {
+		return e.EngineStatus()
+	}
+	st := setter.SetBackend(mode)
+	e.mu.RLock()
+	active := e.state == domain.StatePlaying || e.state == domain.StateFailover
+	idx := e.currentIndex
+	e.mu.RUnlock()
+	if active {
+		_ = e.startMediaForIndex(idx, true)
+	}
+	e.notify()
+	return st
+}
+
+func fallbackEngineStr(s, def string) string {
+	if strings.TrimSpace(s) == "" {
+		return def
+	}
+	return s
+}
+
+// ActiveNDISenders returns active native NDI sender source names.
 func (e *Engine) ActiveNDISenders() []string {
-	if fe, ok := e.media.(*media.FFmpegEngine); ok {
-		return fe.ActiveNDISenders()
+	if ns, ok := e.media.(interface{ ActiveNDISenders() []string }); ok {
+		return ns.ActiveNDISenders()
 	}
 	return nil
 }
 
 // SyncStatuses returns live A/V sync telemetry for RawHub, NDI, and SDI outputs.
 func (e *Engine) SyncStatuses() []domain.AVSyncStatus {
-	if fe, ok := e.media.(*media.FFmpegEngine); ok {
-		return fe.SyncStatuses()
+	if ss, ok := e.media.(interface{ SyncStatuses() []domain.AVSyncStatus }); ok {
+		return ss.SyncStatuses()
 	}
 	return nil
 }
 
 // SDIStatus returns live hardware SDI driver status, discovered devices, and active I/O signals.
 func (e *Engine) SDIStatus() media.SDIStatusSnapshot {
-	if fe, ok := e.media.(*media.FFmpegEngine); ok {
-		return fe.SDIStatus()
+	if sd, ok := e.media.(interface{ SDIStatus() media.SDIStatusSnapshot }); ok {
+		return sd.SDIStatus()
 	}
 	return media.SDIStatusSnapshot{
 		Modes:   media.DefaultSDIModeCodes(),
@@ -1858,8 +1903,8 @@ func (e *Engine) SDIStatus() media.SDIStatusSnapshot {
 
 // ActiveInputDevice returns the currently playing SDI/capture device identifier, if any.
 func (e *Engine) ActiveInputDevice() string {
-	if fe, ok := e.media.(*media.FFmpegEngine); ok {
-		return fe.ActiveInputDevice()
+	if ai, ok := e.media.(interface{ ActiveInputDevice() string }); ok {
+		return ai.ActiveInputDevice()
 	}
 	return ""
 }

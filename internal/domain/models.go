@@ -281,6 +281,11 @@ type MediaCapabilities struct {
 	PreferredH265      string          `json:"preferred_h265,omitempty"`
 	HardwareDecode     bool            `json:"hardware_decode,omitempty"`
 	HasReadrateCatchup bool            `json:"has_readrate_catchup,omitempty"`
+	EngineBackend      string          `json:"engine_backend,omitempty"`
+	ActiveEngine       string          `json:"active_engine,omitempty"`
+	HasCasparCG        bool            `json:"has_casparcg"`
+	CasparCGPath       string          `json:"casparcg_path,omitempty"`
+	CasparCGVersion    string          `json:"casparcg_version,omitempty"`
 }
 
 // PSAMediaType distinguishes between full video/audio spots and lower-third PSAs per RTÜK rules.
@@ -360,6 +365,7 @@ type AsRunEntry struct {
 type MediaEngineHealth struct {
 	Running          bool              `json:"running"`
 	PID              int               `json:"pid"`
+	EngineBackend    string            `json:"engine_backend,omitempty"`
 	PipelineMode     string            `json:"pipeline_mode,omitempty"`
 	MasterPID        int               `json:"master_pid,omitempty"`
 	FeederPID        int               `json:"feeder_pid,omitempty"`

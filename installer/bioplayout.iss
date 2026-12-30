@@ -36,12 +36,15 @@ Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Types]
-Name: "full"; Description: "Tam kurulum (NDI dahil)"
-Name: "compact"; Description: "Standart kurulum (NDI olmadan)"
+Name: "full"; Description: "Tam kurulum (CasparCG ve NDI dahil)"
+Name: "compact"; Description: "Standart kurulum (yalnizca FFmpeg)"
 Name: "custom"; Description: "Ozel kurulum"; Flags: iscustom
 
 [Components]
 Name: "core"; Description: "BIO Playout ve temel yayin araclari (FFmpeg, FFprobe, yt-dlp, Deno)"; Types: full compact custom; Flags: fixed
+#if DirExists("..\bundle-tools\casparcg")
+Name: "casparcg"; Description: "CasparCG Server (Basliksiz profesyonel yayin motoru - ek pencere acilmaz)"; Types: full
+#endif
 #if FileExists("..\bundle-tools\NDI6Runtime.exe")
 Name: "ndi"; Description: "NDI icin gerekli bilesen (NDI 6 Runtime - dogrudan ag yayini)"; Types: full
 #endif
@@ -58,6 +61,11 @@ Name: "{app}\data\media\uploads"
 Name: "{app}\data\rtuk_quarantine"
 Name: "{app}\data\rtuk_spots"
 Name: "{app}\tools"
+Name: "{app}\tools\casparcg"
+Name: "{app}\data\casparcg"
+Name: "{app}\data\casparcg\logs"
+Name: "{app}\data\casparcg\data"
+Name: "{app}\data\casparcg\templates"
 
 [Files]
 Source: "..\dist\BioPlayout.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -67,6 +75,9 @@ Source: "..\bundle-tools\ffmpeg.exe"; DestDir: "{app}\tools"; Flags: ignoreversi
 Source: "..\bundle-tools\ffprobe.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "..\bundle-tools\yt-dlp.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "..\bundle-tools\deno.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
+#if DirExists("..\bundle-tools\casparcg")
+Source: "..\bundle-tools\casparcg\*"; DestDir: "{app}\tools\casparcg"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: casparcg
+#endif
 #if FileExists("..\bundle-tools\NDI6Runtime.exe")
 Source: "..\bundle-tools\NDI6Runtime.exe"; DestDir: "{app}\tools"; Flags: ignoreversion; Components: ndi
 #endif

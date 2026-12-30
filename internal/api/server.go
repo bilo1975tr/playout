@@ -286,8 +286,9 @@ type Server struct {
 	wsMu     sync.Mutex
 	clients      map[*wsClient]struct{}
 	hlsCache     *hlsCache
-	ndiInstaller *media.NDIRuntimeInstaller
-	studio       *studioStore
+	ndiInstaller    *media.NDIRuntimeInstaller
+	casparInstaller *media.CasparCGRuntimeInstaller
+	studio          *studioStore
 }
 
 // AttachLibraryAndAI connects the media catalog and Gemini AI service to the HTTP API server.
@@ -336,6 +337,13 @@ func NewServer(
 	s.studio = newStudioStore(dataDir, cfg.Storage.LibraryUploadsDir)
 	s.ndiInstaller = media.NewNDIRuntimeInstaller(func() {
 		sched.RefreshMediaCapabilities()
+		s.Broadcast(sched.Snapshot())
+	})
+	s.casparInstaller = media.NewCasparCGRuntimeInstaller(cfg.Media.CasparCGBinary, func() {
+		sched.RefreshMediaCapabilities()
+		if cfg.Media.EngineBackend == "" || strings.EqualFold(cfg.Media.EngineBackend, "auto") || strings.EqualFold(cfg.Media.EngineBackend, "casparcg") {
+			sched.SetEngineBackend(cfg.Media.EngineBackend)
+		}
 		s.Broadcast(sched.Snapshot())
 	})
 
@@ -480,6 +488,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/media/outputs/watch.m3u", s.handleWatchM3U)
 	mux.HandleFunc("GET /api/media/ndi/status", s.handleNDIStatus)
 	mux.HandleFunc("POST /api/media/ndi/install", s.handleNDIInstall)
+	mux.HandleFunc("GET /api/media/casparcg/status", s.handleCasparCGStatus)
+	mux.HandleFunc("POST /api/media/casparcg/install", s.handleCasparCGInstall)
+	mux.HandleFunc("GET /api/media/engine/status", s.handleEngineStatus)
+	mux.HandleFunc("PUT /api/media/engine/backend", s.handleUpdateEngineBackend)
 	mux.HandleFunc("GET /api/media/sdi/devices", s.handleSDIDevices)
 	mux.HandleFunc("GET /api/media/sdi/status", s.handleSDIStatus)
 	mux.HandleFunc("GET /api/media/sync/status", s.handleAVSyncStatus)
@@ -904,6 +916,72 @@ func (s *Server) handleNDIInstall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, st)
+}
+
+func (s *Server) handleCasparCGStatus(w http.ResponseWriter, _ *http.Request) {
+	st := s.casparInstaller.Status()
+	eng := s.scheduler.EngineStatus()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"supported":         st.Supported,
+		"available":         st.Available,
+		"binary_path":       st.BinaryPath,
+		"bundled_zip_found": st.BundledZipFound,
+		"installing":        st.Installing,
+		"progress_pct":      st.ProgressPct,
+		"downloaded_bytes":  st.DownloadedBytes,
+		"total_bytes":       st.TotalBytes,
+		"message":           st.Message,
+		"error":             st.Error,
+		"download_url":      st.DownloadURL,
+		"version":           firstNonEmpty(eng.CasparCGVersion, st.Version),
+		"engine":            eng,
+	})
+}
+
+func (s *Server) handleCasparCGInstall(w http.ResponseWriter, r *http.Request) {
+	if !media.IsLocalClientRequest(r) {
+		writeError(w, http.StatusForbidden, "CasparCG kurulumu yalnızca yerel makineden başlatılabilir")
+		return
+	}
+	st, err := s.casparInstaller.StartInstall()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, st)
+}
+
+func (s *Server) handleEngineStatus(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.scheduler.EngineStatus())
+}
+
+func (s *Server) handleUpdateEngineBackend(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Mode string `json:"mode"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	mode := strings.ToLower(strings.TrimSpace(body.Mode))
+	switch mode {
+	case "auto", "casparcg", "ffmpeg":
+	default:
+		writeError(w, http.StatusBadRequest, "Geçersiz motor modu (auto, casparcg veya ffmpeg olmalı)")
+		return
+	}
+	s.cfg.Media.EngineBackend = mode
+	st := s.scheduler.SetEngineBackend(mode)
+	writeJSON(w, http.StatusOK, st)
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func (s *Server) handleWatchOutput(w http.ResponseWriter, r *http.Request) {

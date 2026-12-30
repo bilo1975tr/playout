@@ -191,6 +191,32 @@ jobs:
             Remove-Item $ndiExe -Force -ErrorAction SilentlyContinue
           }
 
+          # 5. CasparCG Server (optional headless broadcast engine component)
+          $casparZip = Join-Path $outDir "casparcg.zip"
+          $casparTmp = Join-Path $outDir "casparcg-extract"
+          $casparDir = Join-Path $outDir "casparcg"
+          try {
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/CasparCG/server/releases/latest" -Headers @{ "Accept" = "application/vnd.github+json"; "User-Agent" = "BIO-Playout-CI" }
+            $asset = $rel.assets | Where-Object { $_.name -match 'win.*\.zip$' } | Select-Object -First 1
+            $casparUrl = if ($asset) { $asset.browser_download_url } else { "https://github.com/CasparCG/server/releases/download/v2.5.1-stable/casparcg-server-v2.5.1-windows.zip" }
+            Invoke-DownloadWithRetry -Uri $casparUrl -OutFile $casparZip -Attempts 3
+            Remove-Item $casparTmp, $casparDir -Recurse -Force -ErrorAction SilentlyContinue
+            Expand-Archive -Path $casparZip -DestinationPath $casparTmp -Force
+            $casparExe = Get-ChildItem -Path $casparTmp -Recurse -Filter "casparcg.exe" | Select-Object -First 1
+            if ($casparExe) {
+              New-Item -ItemType Directory -Force -Path $casparDir | Out-Null
+              Copy-Item -Path (Join-Path $casparExe.DirectoryName "*") -Destination $casparDir -Recurse -Force
+              Write-Host "[OK] Bundled CasparCG Server ($($rel.tag_name))"
+            } else {
+              Write-Warning "casparcg.exe not found inside archive; skipping bundled CasparCG."
+            }
+          } catch {
+            Write-Warning "Could not bundle CasparCG Server during build ($($_.Exception.Message)). In-app installer remains available."
+            Remove-Item $casparDir -Recurse -Force -ErrorAction SilentlyContinue
+          } finally {
+            Remove-Item $casparZip, $casparTmp -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
       - name: Build Windows Setup Installer (.exe)
         shell: pwsh
         run: |

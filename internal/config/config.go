@@ -50,6 +50,9 @@ type MediaConfig struct {
 	OverlayMode      string                `yaml:"overlay_mode"`   // html5 | burnin
 	FailoverSource   string                `yaml:"failover_source"`
 	MaxRestarts      int                   `yaml:"max_restarts"`
+	EngineBackend    string                `yaml:"engine_backend"`     // auto | casparcg | ffmpeg
+	CasparCGBinary   string                `yaml:"casparcg_binary"`
+	CasparCGAMCPAddr string                `yaml:"casparcg_amcp_addr"`
 	BootstrapSamples bool                  `yaml:"bootstrap_samples"`
 	DryRunFFmpeg     bool                  `yaml:"dry_run_ffmpeg"`
 }
@@ -145,7 +148,9 @@ func Default() *Config {
 			YtDlpBinary:  "yt-dlp",
 			OutputMode:   "hls",
 			OutputTarget: "data/hls/live.m3u8",
-			OverlayMode:  "burnin",
+			OverlayMode:      "burnin",
+			EngineBackend:    "auto",
+			CasparCGAMCPAddr: "127.0.0.1:5250",
 			Outputs: []domain.OutputTarget{
 				{
 					ID:      "out-hls",
@@ -319,6 +324,12 @@ func (c *Config) Validate() error {
 	}
 	if c.Media.AspectMode == "" {
 		c.Media.AspectMode = "fit"
+	}
+	if c.Media.EngineBackend == "" {
+		c.Media.EngineBackend = "auto"
+	}
+	if c.Media.CasparCGAMCPAddr == "" {
+		c.Media.CasparCGAMCPAddr = "127.0.0.1:5250"
 	}
 	if len(c.Media.Outputs) == 0 && c.Media.OutputMode != "" {
 		c.Media.Outputs = []domain.OutputTarget{

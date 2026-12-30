@@ -1,0 +1,207 @@
+package media
+
+import (
+	"bufio"
+	"context"
+	"encoding/xml"
+	"net"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"bioplayout-go/internal/config"
+	"bioplayout-go/internal/domain"
+)
+
+func TestCasparCGVideoMode(t *testing.T) {
+	cases := []struct {
+		res  string
+		fps  int
+		want string
+	}{
+		{"1920x1080", 25, "1080p2500"},
+		{"1920x1080", 50, "1080p5000"},
+		{"1920x1080", 60, "1080p6000"},
+		{"1280x720", 50, "720p5000"},
+		{"1280x720", 25, "720p2500"},
+		{"3840x2160", 25, "2160p2500"},
+		{"3840x2160", 50, "2160p5000"},
+		{"720x576", 25, "PAL"},
+		{"720x480", 30, "NTSC"},
+	}
+	for _, tc := range cases {
+		if got := CasparCGVideoMode(tc.res, tc.fps); got != tc.want {
+			t.Errorf("CasparCGVideoMode(%q, %d) = %q, want %q", tc.res, tc.fps, got, tc.want)
+		}
+	}
+}
+
+func TestBuildCasparCGConfigXMLIsHeadless(t *testing.T) {
+	outXML, err := BuildCasparCGConfigXML(CasparCGConfigOptions{
+		AMCPPort: 5250,
+		Profile: domain.VideoProfile{
+			Resolution:   "1920x1080",
+			FPS:          25,
+			VideoBitrate: "4500k",
+			AudioBitrate: "192k",
+			Preset:       "veryfast",
+			VideoCodec:   "h264",
+		},
+		Outputs: []domain.OutputTarget{
+			{ID: "out-hls", Type: "hls", Enabled: true, URL: "data/hls/live.m3u8"},
+			{ID: "out-ndi", Type: "ndi", Enabled: true, URL: "BIO_PLAYOUT_1"},
+			{ID: "out-sdi", Type: "sdi", Enabled: true, URL: "decklink://2"},
+			{ID: "out-srt", Type: "srt", Enabled: true, URL: "srt://127.0.0.1:9000?mode=listener"},
+			{ID: "out-off", Type: "rtmp", Enabled: false, URL: "rtmp://unused"},
+		},
+		HLSDir:        "data/hls",
+		AutoDeint:     true,
+		EnableGPUHTML: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildCasparCGConfigXML error: %v", err)
+	}
+	// Must never open a CasparCG GUI screen window.
+	if strings.Contains(strings.ToLower(outXML), "<screen") {
+		t.Fatalf("headless config must not contain <screen> consumer:\n%s", outXML)
+	}
+	if !strings.Contains(outXML, "<video-mode>1080p2500</video-mode>") {
+		t.Fatalf("expected 1080p2500 video mode:\n%s", outXML)
+	}
+	if !strings.Contains(outXML, "<name>BIO_PLAYOUT_1</name>") {
+		t.Fatalf("expected NDI consumer:\n%s", outXML)
+	}
+	if !strings.Contains(outXML, "<device>2</device>") {
+		t.Fatalf("expected DeckLink device 2:\n%s", outXML)
+	}
+	if !strings.Contains(outXML, "srt://127.0.0.1:9000?mode=listener") {
+		t.Fatalf("expected SRT stream consumer:\n%s", outXML)
+	}
+	if strings.Contains(outXML, "rtmp://unused") {
+		t.Fatalf("disabled output should not appear in config:\n%s", outXML)
+	}
+	if !xmlIsValid(outXML) {
+		t.Fatalf("generated config is not valid XML:\n%s", outXML)
+	}
+}
+
+func xmlIsValid(s string) bool {
+	var v any
+	return xml.Unmarshal([]byte(s), &v) == nil
+}
+
+func TestAMCPClientAndCasparEngineLifecycle(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	var mu sync.Mutex
+	var cmds []string
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				r := bufio.NewReader(c)
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					cmd := strings.TrimSpace(line)
+					mu.Lock()
+					cmds = append(cmds, cmd)
+					mu.Unlock()
+
+					switch {
+					case strings.HasPrefix(cmd, "VERSION"):
+						_, _ = c.Write([]byte("201 VERSION OK\r\n2.5.1 Stable\r\n"))
+					case strings.HasPrefix(cmd, "INFO"):
+						_, _ = c.Write([]byte("200 INFO OK\r\n<layer><frame>10</frame><total>250</total></layer>\r\n\r\n"))
+					case strings.HasPrefix(cmd, "BAD"):
+						_, _ = c.Write([]byte("404 ERROR\r\n"))
+					default:
+						_, _ = c.Write([]byte("202 " + strings.Fields(cmd)[0] + " OK\r\n"))
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	cfg := config.Default().Media
+	cfg.CasparCGAMCPAddr = ln.Addr().String()
+	eng := NewCasparCGEngine(cfg)
+	eng.skipSpawn = true
+	eng.SetOverlayURL("http://127.0.0.1:3000/overlay")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ver, err := eng.amcp.Version(ctx)
+	if err != nil || ver != "2.5.1 Stable" {
+		t.Fatalf("Version() = (%q, %v), want (2.5.1 Stable, nil)", ver, err)
+	}
+
+	err = eng.Start(ctx, PlayRequest{
+		Item: domain.PlaylistItem{ID: "clip1", Source: "https://example.com/live.m3u8"},
+	})
+	if err != nil {
+		t.Fatalf("Start() error: %v", err)
+	}
+
+	eng.PrepareNext("https://example.com/next.m3u8")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		found := false
+		for _, c := range cmds {
+			if strings.HasPrefix(c, "LOADBG 1-10") && strings.Contains(c, "AUTO") {
+				found = true
+				break
+			}
+		}
+		mu.Unlock()
+		if found {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	eng.RefreshLiveOverlays()
+	_ = eng.Stop()
+
+	mu.Lock()
+	joined := strings.Join(cmds, "\n")
+	mu.Unlock()
+
+	if !strings.Contains(joined, `PLAY 1-20 [HTML] "http://127.0.0.1:3000/overlay"`) {
+		t.Fatalf("expected HTML5 overlay PLAY command, got:\n%s", joined)
+	}
+	if !strings.Contains(joined, `PLAY 1-10 "https://example.com/live.m3u8"`) {
+		t.Fatalf("expected media PLAY command, got:\n%s", joined)
+	}
+	if !strings.Contains(joined, `LOADBG 1-10 "https://example.com/next.m3u8" AUTO`) {
+		t.Fatalf("expected LOADBG AUTO pre-load command, got:\n%s", joined)
+	}
+}
+
+func TestManagedEngineFallbackWhenCasparMissing(t *testing.T) {
+	cfg := config.Default().Media
+	cfg.EngineBackend = "casparcg"
+	cfg.CasparCGBinary = "/nonexistent/path/casparcg.exe"
+	mgr := NewManagedEngine(cfg)
+
+	st := mgr.EngineStatus()
+	if st.ActiveBackend != "ffmpeg" {
+		t.Fatalf("expected transparent ffmpeg fallback when CasparCG is missing, got %q", st.ActiveBackend)
+	}
+	if st.FallbackReason == "" {
+		t.Fatalf("expected fallback reason message when CasparCG requested but missing")
+	}
+}

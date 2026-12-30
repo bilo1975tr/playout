@@ -1139,6 +1139,28 @@
             <button type="button" id="btn-save-outputs" class="btn btn-primary btn-sm">Çıkışları Uygula</button>
           </div>
           <div id="outputs-warnings" class="hidden p-2.5 rounded bg-amber-950/60 border border-amber-600/40 text-xs text-amber-200"></div>
+          <div id="engine-runtime-panel" class="p-3 rounded bg-[#0E131D] border border-white/10 flex flex-col gap-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="min-w-0">
+                <div class="text-xs font-semibold text-white">Yayın Motoru (CasparCG / FFmpeg)</div>
+                <div id="casparcg-runtime-msg" class="text-[11px] text-slate-400">Motor durumu kontrol ediliyor...</div>
+              </div>
+              <div class="flex items-center gap-2 shrink-0">
+                <select id="engine-backend-select" class="field text-xs py-1">
+                  <option value="auto">Otomatik (Önerilen)</option>
+                  <option value="casparcg">CasparCG (Başsız)</option>
+                  <option value="ffmpeg">FFmpeg</option>
+                </select>
+                <button type="button" id="btn-install-casparcg" class="hidden btn btn-primary btn-sm shrink-0">CasparCG Kur</button>
+              </div>
+            </div>
+            <div id="casparcg-progress-wrap" class="hidden flex flex-col gap-1">
+              <div class="w-full h-1.5 bg-[#090D16] rounded overflow-hidden">
+                <div id="casparcg-progress-bar" class="h-full bg-emerald-500 transition-[width] duration-150" style="width: 0%"></div>
+              </div>
+              <div id="casparcg-progress-text" class="text-[11px] mono text-slate-400">0%</div>
+            </div>
+          </div>
           <div id="ndi-runtime-panel" class="p-3 rounded bg-[#0E131D] border border-white/10 flex flex-col gap-2">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="min-w-0">
@@ -3498,6 +3520,114 @@
       }
     };
 
+    let casparPollTimer = null;
+    function renderCasparCGStatus(st) {
+      const msgEl = document.getElementById('casparcg-runtime-msg');
+      const sel = document.getElementById('engine-backend-select');
+      const btn = document.getElementById('btn-install-casparcg');
+      const wrap = document.getElementById('casparcg-progress-wrap');
+      const bar = document.getElementById('casparcg-progress-bar');
+      const pctText = document.getElementById('casparcg-progress-text');
+      if (!msgEl || !btn || !wrap) return;
+
+      const eng = st.engine || {};
+      if (sel && eng.selected_mode) sel.value = eng.selected_mode;
+      const activeLabel = eng.active_backend === 'casparcg' ? 'CasparCG (Başsız)' : 'FFmpeg';
+
+      if (st.installing) {
+        msgEl.textContent = st.message || 'CasparCG Server indiriliyor / kuruluyor...';
+        msgEl.className = 'text-[11px] text-amber-300';
+        btn.classList.remove('hidden');
+        btn.disabled = true;
+        btn.textContent = 'Kuruluyor...';
+        wrap.classList.remove('hidden');
+        const pct = Math.max(2, Math.min(100, Number(st.progress_pct) || 0));
+        bar.style.width = `${pct}%`;
+        pctText.textContent = `${pct}%`;
+        return;
+      }
+      wrap.classList.add('hidden');
+      if (st.available) {
+        const ver = st.version ? ` (${st.version})` : '';
+        msgEl.textContent = `Aktif motor: ${activeLabel} · CasparCG hazır${ver} (penceresiz arka plan modu).`;
+        msgEl.className = 'text-[11px] text-emerald-400';
+        btn.classList.add('hidden');
+        return;
+      }
+      if (!st.supported) {
+        msgEl.textContent = `Aktif motor: ${activeLabel} · Otomatik CasparCG kurulumu yalnızca Windows için desteklenir.`;
+        msgEl.className = 'text-[11px] text-slate-400';
+        btn.classList.add('hidden');
+        return;
+      }
+      msgEl.textContent = st.error
+        ? `Hata: ${st.error}`
+        : `Aktif motor: ${activeLabel} · CasparCG kurulu değil (tek tıkla penceresiz arka plan motorunu kurabilirsiniz).`;
+      msgEl.className = st.error ? 'text-[11px] text-red-400' : 'text-[11px] text-amber-300';
+      btn.classList.remove('hidden');
+      btn.disabled = false;
+      btn.textContent = st.error ? 'Tekrar Dene' : 'CasparCG Kur';
+    }
+
+    async function loadCasparCGStatus() {
+      try {
+        const st = await apiCall('/api/media/casparcg/status');
+        renderCasparCGStatus(st);
+        if (st.installing && !casparPollTimer) {
+          casparPollTimer = setInterval(async () => {
+            try {
+              const cur = await apiCall('/api/media/casparcg/status');
+              renderCasparCGStatus(cur);
+              if (!cur.installing) {
+                clearInterval(casparPollTimer);
+                casparPollTimer = null;
+                if (cur.available) {
+                  showToast('CasparCG Server kuruldu ve arka plan modunda hazır.');
+                  apiCall('/api/state').then((s) => { renderState(s); renderOutputsList(); }).catch(() => {});
+                } else if (cur.error) {
+                  showToast(cur.error, true);
+                }
+              }
+            } catch {
+              clearInterval(casparPollTimer);
+              casparPollTimer = null;
+            }
+          }, 1500);
+        }
+      } catch {}
+    }
+
+    const btnInstallCaspar = document.getElementById('btn-install-casparcg');
+    if (btnInstallCaspar) {
+      btnInstallCaspar.onclick = async () => {
+        try {
+          const st = await apiCall('/api/media/casparcg/install', 'POST', {});
+          renderCasparCGStatus(st);
+          showToast('CasparCG kurulumu başlatıldı.');
+          loadCasparCGStatus();
+        } catch (err) {
+          showToast(err.message, true);
+          loadCasparCGStatus();
+        }
+      };
+    }
+
+    const engineSel = document.getElementById('engine-backend-select');
+    if (engineSel) {
+      engineSel.onchange = async () => {
+        try {
+          const st = await apiCall('/api/media/engine/backend', 'PUT', { mode: engineSel.value });
+          const label = st.active_backend === 'casparcg' ? 'CasparCG (Başsız)' : 'FFmpeg';
+          showToast(st.fallback_reason || `Aktif yayın motoru: ${label}`);
+          loadCasparCGStatus();
+          apiCall('/api/state').then(renderState).catch(() => {});
+        } catch (err) {
+          showToast(err.message, true);
+          loadCasparCGStatus();
+        }
+      };
+    }
+
     function renderAVSyncStatuses(statuses) {
       const el = document.getElementById('av-sync-body');
       if (!el) return;
@@ -3874,6 +4004,7 @@
     loadStudioSettings();
     loadTurkeyCatalog();
     loadNDIStatus();
+    loadCasparCGStatus();
     loadUpdateStatus();
     setInterval(loadUpdateStatus, 15 * 1000);
     document.addEventListener('visibilitychange', () => {

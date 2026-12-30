@@ -112,8 +112,9 @@ func main() {
 	tickerSvc := ticker.NewService(cfg.Overlay.NewsFeeds, cfg.Overlay.NewsRefreshMin, cfg.Overlay.NewsCacheFile)
 	tickerSvc.Start(ctx)
 
-	// FFmpeg media subprocess engine
-	mediaEng := media.NewFFmpegEngine(cfg.Media)
+	// Managed broadcast engine (headless CasparCG when available, FFmpeg fallback)
+	mediaEng := media.NewManagedEngine(cfg.Media)
+	mediaEng.SetOverlayURL(panelURL + "overlay")
 
 	// Playout scheduler & As-Run logger
 	sched, err := scheduler.NewEngine(cfg, mediaEng, overlayMgr, psaSvc, weatherSvc)
@@ -174,7 +175,8 @@ func main() {
 	log.Printf("============================================================")
 	log.Printf("[BOOT] pid=%d os=%s/%s cpu=%d go=%s cwd=%s config=%s",
 		os.Getpid(), runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), runtime.Version(), cwd, *configPath)
-	log.Printf("[BOOT] caps: ffmpeg=%v(bin=%s) yt-dlp=%v tee=%v nativeNDI=%v ndiRuntime=%v(path=%s) hwDecode=%v gpuEncoders=%v h264=%s h265=%s protocols=%v",
+	log.Printf("[BOOT] caps: engine=%s(mode=%s) casparcg=%v(path=%s) ffmpeg=%v(bin=%s) yt-dlp=%v tee=%v nativeNDI=%v ndiRuntime=%v(path=%s) hwDecode=%v gpuEncoders=%v h264=%s h265=%s protocols=%v",
+		caps.ActiveEngine, caps.EngineBackend, caps.HasCasparCG, caps.CasparCGPath,
 		caps.FFmpegAvailable, cfg.Media.FFmpegBinary, caps.HasYtDlp, caps.HasTeeMuxer,
 		caps.HasNDI, caps.HasNDIRuntime, caps.NDIRuntimePath, caps.HardwareDecode,
 		caps.VideoEncoders, caps.PreferredH264, caps.PreferredH265, caps.Protocols)
@@ -258,6 +260,7 @@ func prependLocalToolsToPath() {
 	baseDir := filepath.Dir(exePath)
 	candidates := []string{
 		filepath.Join(baseDir, "tools"),
+		filepath.Join(baseDir, "tools", "casparcg"),
 	}
 	// Also detect tools\ffmpeg\*\bin (created by run.bat)
 	ffMatches, _ := filepath.Glob(filepath.Join(baseDir, "tools", "ffmpeg", "*", "bin"))
