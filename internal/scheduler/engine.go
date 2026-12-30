@@ -333,8 +333,15 @@ func (e *Engine) tick(now time.Time) {
 	}
 	e.mu.Unlock()
 
+	remainingSec := dur - elapsed
 	if prewarmSource != "" {
-		if pw, ok := e.media.(interface{ Prewarm(string) }); ok {
+		if remainingSec <= 5.0 {
+			if pn, ok := e.media.(interface{ PrepareNext(string) }); ok {
+				pn.PrepareNext(prewarmSource)
+			} else if pw, ok := e.media.(interface{ Prewarm(string) }); ok {
+				pw.Prewarm(prewarmSource)
+			}
+		} else if pw, ok := e.media.(interface{ Prewarm(string) }); ok {
 			pw.Prewarm(prewarmSource)
 		}
 	}

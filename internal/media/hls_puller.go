@@ -23,8 +23,11 @@ const (
 	hlsPullPrebufferSegs    = 2
 	hlsPullMaxQueuedSegs    = 5
 	hlsPullWorkers          = 3
-	hlsPullInitialBurstSec  = 1.5
-	hlsPullResetLagSec      = 2.5
+	hlsPullInitialBurstSec  = 2.5
+	hlsPullMinSleep         = 60 * time.Millisecond
+	hlsPullMaxSleep         = 100 * time.Millisecond
+	hlsPullResetLagSec      = 2.0
+	hlsPullPipeBufferBytes  = 4 * 1024 * 1024
 	hlsPullWriteChunkBytes  = 188 * 128 // ~24 KB aligned to 188-byte MPEG-TS packets
 	pts33Mask               = int64((1 << 33) - 1)
 	pts33Half               = int64(1 << 32)
@@ -426,6 +429,9 @@ type tsPTSRewriter struct {
 	offsetPTS     int64
 	hasMaxOut     bool
 	maxOutPTS     int64
+	hasPaceDTS    bool
+	paceDTS       int64
+	sawVideoDTS   bool
 	discontinuity bool
 }
 
@@ -442,6 +448,15 @@ func (r *tsPTSRewriter) MarkDiscontinuity() {
 }
 
 func (r *tsPTSRewriter) LastOutPTS() (int64, bool) {
+	return r.maxOutPTS, r.hasMaxOut
+}
+
+// LastPaceDTS returns the monotonic decode-order clock (DTS on B-frame video streams,
+// falling back to PTS when DTS is absent) so pacing never stalls on P-frame PTS jumps.
+func (r *tsPTSRewriter) LastPaceDTS() (int64, bool) {
+	if r.hasPaceDTS {
+		return r.paceDTS, true
+	}
 	return r.maxOutPTS, r.hasMaxOut
 }
 
@@ -653,9 +668,22 @@ func (r *tsPTSRewriter) Process(aligned []byte) {
 			prefixPTS = 0x30
 		}
 		encodePTS33(payload[9:14], newPTS, prefixPTS)
+		isVideoPES := (sid >= 0xE0 && sid <= 0xEF)
 		if hasDTS {
 			newDTS := r.shiftTS(dts)
 			encodePTS33(payload[14:19], newDTS, 0x10)
+			if isVideoPES {
+				r.sawVideoDTS = true
+				if !r.hasPaceDTS || wrapPTSDiff(newDTS, r.paceDTS) > 0 {
+					r.paceDTS = newDTS
+					r.hasPaceDTS = true
+				}
+			}
+		} else if !r.sawVideoDTS {
+			if !r.hasPaceDTS || wrapPTSDiff(newPTS, r.paceDTS) > 0 {
+				r.paceDTS = newPTS
+				r.hasPaceDTS = true
+			}
 		}
 		if !r.hasMaxOut || wrapPTSDiff(newPTS, r.maxOutPTS) > 0 {
 			r.maxOutPTS = newPTS
@@ -686,6 +714,12 @@ type hlsLivePuller struct {
 	nextEmit int64
 	fatalErr error
 	closed   bool
+
+	prepared   bool
+	attached   bool
+	bgCtx      context.Context
+	bgCancel   context.CancelFunc
+	bgWG       sync.WaitGroup
 }
 
 func newHLSLivePuller(probe *hlsProbeResult, client *http.Client) *hlsLivePuller {
@@ -702,12 +736,25 @@ func newHLSLivePuller(probe *hlsProbeResult, client *http.Client) *hlsLivePuller
 	return p
 }
 
-func (p *hlsLivePuller) Start(parentCtx context.Context) (io.ReadCloser, error) {
+// Prepare starts playlist polling and parallel segment prefetching in the background
+// without attaching a pipe yet, allowing seamless pre-roll before the previous item ends.
+func (p *hlsLivePuller) Prepare(parentCtx context.Context) error {
 	if p.probe == nil || p.probe.VariantURL == "" || p.probe.InitialMedia == nil {
-		return nil, errors.New("hlsLivePuller: invalid probe result")
+		return errors.New("hlsLivePuller: invalid probe result")
+	}
+	p.mu.Lock()
+	if p.prepared {
+		p.mu.Unlock()
+		return nil
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
 	}
 	ctx, cancel := context.WithCancel(parentCtx)
-	pr, pw := io.Pipe()
+	p.bgCtx = ctx
+	p.bgCancel = cancel
+	p.prepared = true
+	p.mu.Unlock()
 
 	p.enqueueMedia(p.probe.InitialMedia, true)
 
@@ -719,37 +766,100 @@ func (p *hlsLivePuller) Start(parentCtx context.Context) (io.ReadCloser, error) 
 		pollInterval = 3 * time.Second
 	}
 
-	var wg sync.WaitGroup
 	for i := 0; i < hlsPullWorkers; i++ {
-		wg.Add(1)
+		p.bgWG.Add(1)
 		go func() {
-			defer wg.Done()
+			defer p.bgWG.Done()
 			p.downloadWorker(ctx)
 		}()
 	}
-	wg.Add(1)
+	p.bgWG.Add(1)
 	go func() {
-		defer wg.Done()
+		defer p.bgWG.Done()
 		p.pollLoop(ctx, pollInterval)
 	}()
+
+	log.Printf("[HLS-PULL] On-hazirlik baslatildi: variant=%s targetDur=%.1fs poll=%v prebuffer=%d",
+		redactLogURL(p.probe.VariantURL), p.probe.TargetDurSec, pollInterval, hlsPullPrebufferSegs)
+	return nil
+}
+
+// Cancel stops background polling/downloads if a prepared puller is discarded before Attach.
+func (p *hlsLivePuller) Cancel() {
+	p.mu.Lock()
+	cancel := p.bgCancel
+	p.closed = true
+	p.cond.Broadcast()
+	p.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// ReadyCount returns how many segments are already downloaded and waiting in memory.
+func (p *hlsLivePuller) ReadyCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.ready)
+}
+
+// Attach connects a prepared (or newly prepared) puller to a 4 MB buffered pipe reader
+// and begins DTS-paced streaming immediately with zero extra probe delay.
+func (p *hlsLivePuller) Attach(parentCtx context.Context) (io.ReadCloser, error) {
+	if err := p.Prepare(parentCtx); err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	if p.attached {
+		p.mu.Unlock()
+		return nil, errors.New("hlsLivePuller: already attached")
+	}
+	p.attached = true
+	bgCtx := p.bgCtx
+	bgCancel := p.bgCancel
+	p.mu.Unlock()
+
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	emitCtx, emitCancel := context.WithCancel(parentCtx)
+	if bgCtx != nil {
+		go func() {
+			select {
+			case <-emitCtx.Done():
+				if bgCancel != nil {
+					bgCancel()
+				}
+			case <-bgCtx.Done():
+			}
+		}()
+	}
+
+	pr, pw := io.Pipe()
+	bw := newBufferedPipeWriter(pw, hlsPullPipeBufferBytes)
+
 	go func() {
-		defer cancel()
-		err := p.emitLoop(ctx, pw)
+		defer emitCancel()
+		if bgCancel != nil {
+			defer bgCancel()
+		}
+		err := p.emitLoop(emitCtx, bw)
 		p.mu.Lock()
 		p.closed = true
 		p.cond.Broadcast()
 		p.mu.Unlock()
+		_ = bw.Close()
 		if err != nil && !errors.Is(err, context.Canceled) {
-			_ = pw.CloseWithError(err)
-		} else {
-			_ = pw.Close()
+			log.Printf("[HLS-PULL] Yayin akisi sonlandi: %v", redactLogText(err.Error()))
 		}
-		wg.Wait()
+		p.bgWG.Wait()
 	}()
 
-	log.Printf("[HLS-PULL] Baslatildi: variant=%s targetDur=%.1fs poll=%v prebuffer=%d",
-		redactLogURL(p.probe.VariantURL), p.probe.TargetDurSec, pollInterval, hlsPullPrebufferSegs)
 	return pr, nil
+}
+
+func (p *hlsLivePuller) Start(parentCtx context.Context) (io.ReadCloser, error) {
+	return p.Attach(parentCtx)
 }
 
 func (p *hlsLivePuller) enqueueMedia(media *hlsPlaylistInfo, isInitial bool) {
@@ -935,11 +1045,11 @@ func (p *hlsLivePuller) fail(err error) {
 	p.mu.Unlock()
 }
 
-func (p *hlsLivePuller) emitLoop(ctx context.Context, pw *io.PipeWriter) error {
+func (p *hlsLivePuller) emitLoop(ctx context.Context, out io.Writer) error {
 	rewriter := newTSPTSRewriter()
 	var carry []byte
 	var paceStart time.Time
-	var paceBasePTS int64
+	var paceBaseDTS int64
 	pacerActive := false
 
 	// Wait briefly until initial prebuffer is ready (up to 10s) so Stage-1/2 start with a cushion.
@@ -973,6 +1083,8 @@ func (p *hlsLivePuller) emitLoop(ctx context.Context, pw *io.PipeWriter) error {
 	close(prebufDone)
 	prebufDeadline.Stop()
 	log.Printf("[HLS-PULL] On-tampon hazir: %d parca (%v)", readyNow, time.Since(waitStart).Round(time.Millisecond))
+
+	resetLag := time.Duration(hlsPullResetLagSec * float64(time.Second))
 
 	for {
 		p.mu.Lock()
@@ -1028,9 +1140,9 @@ func (p *hlsLivePuller) emitLoop(ctx context.Context, pw *io.PipeWriter) error {
 		if len(aligned) == 0 {
 			continue
 		}
-		// Process and write in 188-byte-aligned chunks paced smoothly to each chunk's own
-		// 1.000x PTS clock after a brief 1.5s initial burst for instant Stage-2 probe startup.
-		resetLag := time.Duration(hlsPullResetLagSec * float64(time.Second))
+		// Process and write in 188-byte-aligned chunks paced smoothly to monotonic decode-order
+		// DTS (NOT B-frame-reordered PTS) with a 2.5s initial burst and ±60ms deadband so Windows
+		// timer granularity and P-frame jumps never trigger micro-freezes.
 		for off := 0; off < len(aligned); off += hlsPullWriteChunkBytes {
 			end := off + hlsPullWriteChunkBytes
 			if end > len(aligned) {
@@ -1038,21 +1150,24 @@ func (p *hlsLivePuller) emitLoop(ctx context.Context, pw *io.PipeWriter) error {
 			}
 			chunk := aligned[off:end]
 			rewriter.Process(chunk)
-			if _, err := pw.Write(chunk); err != nil {
+			if _, err := out.Write(chunk); err != nil {
 				return err
 			}
-			if curPTS, ok := rewriter.LastOutPTS(); ok {
+			if curDTS, ok := rewriter.LastPaceDTS(); ok {
 				if !pacerActive {
-					paceBasePTS = curPTS
+					paceBaseDTS = curDTS
 					paceStart = time.Now()
 					pacerActive = true
 				} else {
-					mediaSec := float64(wrapPTSDiff(curPTS, paceBasePTS)) / 90000.0
+					mediaSec := float64(wrapPTSDiff(curDTS, paceBaseDTS)) / 90000.0
 					if mediaSec > hlsPullInitialBurstSec {
 						targetWall := time.Duration((mediaSec - hlsPullInitialBurstSec) * float64(time.Second))
 						elapsedWall := time.Since(paceStart)
 						sleep := targetWall - elapsedWall
-						if sleep > 5*time.Millisecond && sleep < 10*time.Second {
+						if sleep > hlsPullMinSleep {
+							if sleep > hlsPullMaxSleep {
+								sleep = hlsPullMaxSleep
+							}
 							t := time.NewTimer(sleep)
 							select {
 							case <-ctx.Done():
@@ -1061,8 +1176,8 @@ func (p *hlsLivePuller) emitLoop(ctx context.Context, pw *io.PipeWriter) error {
 							case <-t.C:
 							}
 						} else if sleep < -resetLag {
-							// Reset anchor if downstream stalled >2.5s so we never burst at >1x to catch up
-							paceBasePTS = curPTS
+							// Reset anchor if downstream stalled >2.0s so we never burst at >1x to catch up
+							paceBaseDTS = curDTS
 							paceStart = time.Now()
 						}
 					}

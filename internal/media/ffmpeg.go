@@ -95,6 +95,7 @@ type FFmpegEngine struct {
 	lastFeederCmd   string
 	hlsProxy        *hlsProxy
 	ytCache         *ytCache
+	standbyHLS      *standbyHLSPuller
 	ndiSenders      map[string]*ndiSender
 	ndiPorts        map[string]int
 	sdiSenders      map[string]*sdiSender
@@ -103,6 +104,14 @@ type FFmpegEngine struct {
 	hlsStartSeq     int
 	stderrLines     []string
 	warnings        []string
+}
+
+type standbyHLSPuller struct {
+	url       string
+	probe     *hlsProbeResult
+	puller    *hlsLivePuller
+	preparing bool
+	cancel    context.CancelFunc
 }
 
 func NewFFmpegEngine(cfg config.MediaConfig) *FFmpegEngine {
@@ -1053,6 +1062,7 @@ func (e *FFmpegEngine) BuildFeederArgs(req PlayRequest, tsOffsetSec float64) ([]
 
 	if !useLavfi && req.HLSDirectPipe {
 		args = append(args,
+			"-analyzeduration", "400000", "-probesize", "500000",
 			"-fflags", "+genpts+discardcorrupt",
 			"-f", "mpegts", "-i", "pipe:0",
 		)
@@ -1061,7 +1071,7 @@ func (e *FFmpegEngine) BuildFeederArgs(req PlayRequest, tsOffsetSec float64) ([]
 				"-map", "0:v:0", "-map", "0:a:0?",
 				"-c:v", "copy",
 				"-c:a", "aac", "-ac", "2", "-b:a", "256k", "-ar", "48000",
-				"-muxpreload", "0", "-muxdelay", "0",
+				"-muxpreload", "0", "-muxdelay", "0.7",
 				"-output_ts_offset", fmt.Sprintf("%.3f", math.Max(0, tsOffsetSec)),
 				"-f", "mpegts", "pipe:1",
 			)
@@ -1073,7 +1083,7 @@ func (e *FFmpegEngine) BuildFeederArgs(req PlayRequest, tsOffsetSec float64) ([]
 		args = append(args, stage1EncodeArgs...)
 		args = append(args,
 			"-c:a", "aac", "-ac", "2", "-b:a", "256k", "-ar", "48000",
-			"-muxpreload", "0", "-muxdelay", "0",
+			"-muxpreload", "0", "-muxdelay", "0.7",
 			"-output_ts_offset", fmt.Sprintf("%.3f", math.Max(0, tsOffsetSec)),
 			"-f", "mpegts", "pipe:1",
 		)
@@ -1487,6 +1497,7 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 	profileFPS := fallbackInt(prof.FPS, 25)
 	var ytExecBin, ytSourceURL string
 	var hlsPullProbe *hlsProbeResult
+	var hlsReadyPuller *hlsLivePuller
 	var hlsDirectURL string
 	if !req.UseTestSrc && req.Item.Source != "" {
 		if !e.cfg.DryRunFFmpeg && e.resolver.Classify(req.Item.Source) == KindYouTube {
@@ -1523,38 +1534,50 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 			if !e.cfg.DryRunFFmpeg && e.resolver.Classify(req.Item.Source) == KindHLS {
 				lowerSrc := strings.ToLower(req.Item.Source)
 				if strings.HasPrefix(lowerSrc, "http://") || strings.HasPrefix(lowerSrc, "https://") {
-					orig := req.Item.Source
-					probeCtx, probeCancel := context.WithTimeout(ctx, 5*time.Second)
-					probe, probeErr := probeHLSStream(probeCtx, nil, orig, profileW, profileH)
-					probeCancel()
-					if probeErr == nil && probe != nil {
-						req.HLSLive = probe.IsLive
-						if probe.CanDirectPull {
-							hlsPullProbe = probe
-							hlsDirectURL = orig
-							req.HLSDirectPipe = true
-							req.HLSCanVideoCopy = canSmartRemuxLiveHLS(probe, profileW, profileH, profileFPS, prof.VideoCodec)
-							req.Item.Source = "pipe:0"
-							log.Printf("[MEDIA] Canli HLS dogrudan TS besleyici secildi (videoCopy=%v, %dx%d@%.2f): %s",
-								req.HLSCanVideoCopy, probe.Width, probe.Height, probe.FPS, redactLogURL(orig))
+					orig := strings.TrimSpace(req.Item.Source)
+					if stProbe, stPuller := e.takeStandbyHLS(orig); stProbe != nil && stPuller != nil {
+						req.HLSLive = stProbe.IsLive
+						hlsPullProbe = stProbe
+						hlsReadyPuller = stPuller
+						hlsDirectURL = orig
+						req.HLSDirectPipe = true
+						req.HLSCanVideoCopy = canSmartRemuxLiveHLS(stProbe, profileW, profileH, profileFPS, prof.VideoCodec)
+						req.Item.Source = "pipe:0"
+						log.Printf("[MEDIA] On-hazirlanmis (standby) canli HLS devralindi (ready=%d videoCopy=%v): %s",
+							stPuller.ReadyCount(), req.HLSCanVideoCopy, redactLogURL(orig))
+					} else {
+						probeCtx, probeCancel := context.WithTimeout(ctx, 5*time.Second)
+						probe, probeErr := probeHLSStream(probeCtx, nil, orig, profileW, profileH)
+						probeCancel()
+						if probeErr == nil && probe != nil {
+							req.HLSLive = probe.IsLive
+							if probe.CanDirectPull {
+								hlsPullProbe = probe
+								hlsDirectURL = orig
+								req.HLSDirectPipe = true
+								req.HLSCanVideoCopy = canSmartRemuxLiveHLS(probe, profileW, profileH, profileFPS, prof.VideoCodec)
+								req.Item.Source = "pipe:0"
+								log.Printf("[MEDIA] Canli HLS dogrudan TS besleyici secildi (videoCopy=%v, %dx%d@%.2f): %s",
+									req.HLSCanVideoCopy, probe.Width, probe.Height, probe.FPS, redactLogURL(orig))
+							} else {
+								log.Printf("[MEDIA] HLS proxy yedek yolu (live=%v sebep=%s): %s", probe.IsLive, probe.FallbackWhy, redactLogURL(orig))
+								if px := e.ensureHLSProxy(); px != nil {
+									req.Item.Source = px.RegisterForProfile(orig, profileW, profileH)
+									log.Printf("[MEDIA] HLS proxy atandi (%dx%d): %s -> %s", profileW, profileH, redactLogURL(orig), req.Item.Source)
+								} else {
+									log.Printf("[MEDIA] UYARI: HLS proxy baslatilamadi, dogrudan baglanilacak: %s", redactLogURL(orig))
+								}
+							}
 						} else {
-							log.Printf("[MEDIA] HLS proxy yedek yolu (live=%v sebep=%s): %s", probe.IsLive, probe.FallbackWhy, redactLogURL(orig))
+							if probeErr != nil {
+								log.Printf("[MEDIA] HLS probe basarisiz (proxy yedegine dusuluyor): %s err=%v", redactLogURL(orig), redactLogText(probeErr.Error()))
+							}
 							if px := e.ensureHLSProxy(); px != nil {
 								req.Item.Source = px.RegisterForProfile(orig, profileW, profileH)
 								log.Printf("[MEDIA] HLS proxy atandi (%dx%d): %s -> %s", profileW, profileH, redactLogURL(orig), req.Item.Source)
 							} else {
 								log.Printf("[MEDIA] UYARI: HLS proxy baslatilamadi, dogrudan baglanilacak: %s", redactLogURL(orig))
 							}
-						}
-					} else {
-						if probeErr != nil {
-							log.Printf("[MEDIA] HLS probe basarisiz (proxy yedegine dusuluyor): %s err=%v", redactLogURL(orig), redactLogText(probeErr.Error()))
-						}
-						if px := e.ensureHLSProxy(); px != nil {
-							req.Item.Source = px.RegisterForProfile(orig, profileW, profileH)
-							log.Printf("[MEDIA] HLS proxy atandi (%dx%d): %s -> %s", profileW, profileH, redactLogURL(orig), req.Item.Source)
-						} else {
-							log.Printf("[MEDIA] UYARI: HLS proxy baslatilamadi, dogrudan baglanilacak: %s", redactLogURL(orig))
 						}
 					}
 				}
@@ -1773,9 +1796,15 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 		if stallSec < 20 {
 			stallSec = 20
 		}
-		puller := newHLSLivePuller(hlsPullProbe, nil)
-		pr, err := puller.Start(fCtx)
+		var puller *hlsLivePuller
+		if hlsReadyPuller != nil {
+			puller = hlsReadyPuller
+		} else {
+			puller = newHLSLivePuller(hlsPullProbe, nil)
+		}
+		pr, err := puller.Attach(fCtx)
 		if err != nil {
+			puller.Cancel()
 			fCancel()
 			e.mu.Lock()
 			e.health.LastError = err.Error()
@@ -1969,6 +1998,110 @@ func (e *FFmpegEngine) Prewarm(sourceURL string) {
 	}
 	_, profileH := parseResolution(e.Profile().Resolution)
 	e.ensureYTCache().Prewarm(ytBin, sourceURL, profileH)
+}
+
+// PrepareNext warms up the upcoming playlist item in the background (YouTube download cache
+// or a single standby live HLS MPEG-TS ring buffer) so switching happens with zero wait.
+func (e *FFmpegEngine) PrepareNext(sourceURL string) {
+	src := strings.TrimSpace(sourceURL)
+	if e.cfg.DryRunFFmpeg || src == "" {
+		return
+	}
+	kind := e.resolver.Classify(src)
+	if kind == KindYouTube {
+		e.Prewarm(src)
+		return
+	}
+	if kind != KindHLS {
+		return
+	}
+	lowerSrc := strings.ToLower(src)
+	if !strings.HasPrefix(lowerSrc, "http://") && !strings.HasPrefix(lowerSrc, "https://") {
+		return
+	}
+
+	e.mu.Lock()
+	if e.standbyHLS != nil && e.standbyHLS.url == src {
+		e.mu.Unlock()
+		return
+	}
+	old := e.standbyHLS
+	sCtx, sCancel := context.WithCancel(context.Background())
+	entry := &standbyHLSPuller{url: src, preparing: true, cancel: sCancel}
+	e.standbyHLS = entry
+	profileW, profileH := parseResolution(e.profile.Resolution)
+	e.mu.Unlock()
+
+	if old != nil {
+		if old.puller != nil {
+			old.puller.Cancel()
+		}
+		if old.cancel != nil {
+			old.cancel()
+		}
+	}
+
+	go func() {
+		pCtx, pCancel := context.WithTimeout(sCtx, 5*time.Second)
+		probe, err := probeHLSStream(pCtx, nil, src, profileW, profileH)
+		pCancel()
+		if err != nil || probe == nil || !probe.CanDirectPull {
+			e.mu.Lock()
+			if e.standbyHLS == entry {
+				entry.preparing = false
+			}
+			e.mu.Unlock()
+			return
+		}
+		puller := newHLSLivePuller(probe, nil)
+		if pErr := puller.Prepare(sCtx); pErr != nil {
+			e.mu.Lock()
+			if e.standbyHLS == entry {
+				entry.preparing = false
+			}
+			e.mu.Unlock()
+			return
+		}
+		e.mu.Lock()
+		if e.standbyHLS != entry {
+			e.mu.Unlock()
+			puller.Cancel()
+			return
+		}
+		entry.probe = probe
+		entry.puller = puller
+		entry.preparing = false
+		e.mu.Unlock()
+		log.Printf("[MEDIA] Standby HLS on-hazirlik aktif (%dx%d): %s", profileW, profileH, redactLogURL(src))
+	}()
+}
+
+func (e *FFmpegEngine) takeStandbyHLS(normURL string) (*hlsProbeResult, *hlsLivePuller) {
+	e.mu.Lock()
+	st := e.standbyHLS
+	if st == nil {
+		e.mu.Unlock()
+		return nil, nil
+	}
+	if st.url == normURL && st.puller != nil {
+		e.standbyHLS = nil
+		probe, puller := st.probe, st.puller
+		e.mu.Unlock()
+		return probe, puller
+	}
+	if st.url != normURL {
+		e.standbyHLS = nil
+		e.mu.Unlock()
+		if st.puller != nil {
+			st.puller.Cancel()
+		}
+		if st.cancel != nil {
+			st.cancel()
+		}
+		return nil, nil
+	}
+	e.mu.Unlock()
+	return nil, nil
 }
 
 func (e *FFmpegEngine) readStderr(r io.ReadCloser, tag string) {
@@ -2406,6 +2539,8 @@ func (e *FFmpegEngine) Stop() error {
 	mCancel := e.masterCancel
 	mCmd := e.masterCmd
 	mIn := e.masterIn
+	stHLS := e.standbyHLS
+	e.standbyHLS = nil
 
 	fPID, mPID := 0, 0
 	if fCmd != nil && fCmd.Process != nil {
@@ -2431,6 +2566,14 @@ func (e *FFmpegEngine) Stop() error {
 	e.cleanStaleHLSOutputsLocked()
 	e.mu.Unlock()
 
+	if stHLS != nil {
+		if stHLS.puller != nil {
+			stHLS.puller.Cancel()
+		}
+		if stHLS.cancel != nil {
+			stHLS.cancel()
+		}
+	}
 	if fCancel != nil {
 		fCancel()
 	}

@@ -479,12 +479,12 @@ func TestExternalHLSM3U8RealtimePacingAndPTSReset(t *testing.T) {
 		t.Fatalf("BuildFeederArgs (direct live HLS) failed: %v", err)
 	}
 	dJoined := strings.Join(directArgs, " ")
-	for _, want := range []string{"-f mpegts -i pipe:0", "-c:v copy", "-output_ts_offset 42.500"} {
+	for _, want := range []string{"-analyzeduration 400000 -probesize 500000", "-f mpegts -i pipe:0", "-c:v copy", "-muxdelay 0.7", "-output_ts_offset 42.500"} {
 		if !strings.Contains(dJoined, want) {
 			t.Errorf("expected direct live HLS args to contain %q, got: %s", want, dJoined)
 		}
 	}
-	for _, forbid := range []string{"-re ", "-f hls", "setpts=PTS-STARTPTS", "asetpts=PTS-STARTPTS"} {
+	for _, forbid := range []string{"-re ", "-f hls", "-muxdelay 0 ", "setpts=PTS-STARTPTS", "asetpts=PTS-STARTPTS"} {
 		if strings.Contains(dJoined, forbid) {
 			t.Errorf("did not expect direct live HLS args to contain %q, got: %s", forbid, dJoined)
 		}

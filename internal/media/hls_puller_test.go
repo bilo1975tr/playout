@@ -279,3 +279,99 @@ func TestHLSLivePullerStreamsAlignedRebasedTS(t *testing.T) {
 		t.Fatalf("expected rebased PTS v1=0 a1=840 v2=3600, got v1=%d a1=%d v2=%d", v1, a1, v2)
 	}
 }
+
+func TestTSPTSRewriterTracksMonotonicDTSAcrossBFrames(t *testing.T) {
+	const pmtPID, vPID, aPID = 0x100, 0x101, 0x102
+	// Exact TRT Turk 1080p25 B-frame sequence: I, P (+120ms PTS jump), B, B, P (+120ms PTS jump)
+	base := int64(7133806528)
+	frames := []struct {
+		ptsOff int64
+		dtsOff int64
+	}{
+		{3600, 0},       // I-frame
+		{14400, 3600},   // P-frame (+120ms PTS ahead of I, DTS +40ms)
+		{7200, 7200},    // B-frame (DTS +40ms)
+		{10800, 10800},  // B-frame (DTS +40ms)
+		{25200, 14400},  // P-frame (+120ms PTS ahead, DTS +40ms)
+	}
+
+	rw := newTSPTSRewriter()
+	hdr := append(buildTestPAT(pmtPID), buildTestPMT(pmtPID, vPID, aPID)...)
+	rw.Process(hdr)
+
+	var prevDTS int64 = -1
+	for i, fr := range frames {
+		pkt := buildTestPESPacket(vPID, 0xE0, base+fr.ptsOff, true, base+fr.dtsOff)
+		rw.Process(pkt)
+		gotDTS, ok := rw.LastPaceDTS()
+		if !ok {
+			t.Fatalf("frame %d: expected pace DTS recorded", i)
+		}
+		if prevDTS >= 0 {
+			if delta := gotDTS - prevDTS; delta != 3600 {
+				t.Fatalf("frame %d: expected smooth +3600 tick (40ms) DTS step, got %d", i, delta)
+			}
+		}
+		prevDTS = gotDTS
+	}
+}
+
+func TestHLSLivePullerPrepareAndAttachZeroWait(t *testing.T) {
+	seg1 := append(buildTestPAT(0x100), buildTestPMT(0x100, 0x101, 0x102)...)
+	seg1 = append(seg1, buildTestPESPacket(0x101, 0xE0, 900000, true, 896400)...)
+	seg2 := append(buildTestPAT(0x100), buildTestPMT(0x100, 0x101, 0x102)...)
+	seg2 = append(seg2, buildTestPESPacket(0x101, 0xE0, 903600, true, 900000)...)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/live.m3u8":
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:1.0,\nseg1.ts\n#EXTINF:1.0,\nseg2.ts\n")
+		case "/seg1.ts":
+			w.Header().Set("Content-Type", "video/mp2t")
+			_, _ = w.Write(seg1)
+		case "/seg2.ts":
+			w.Header().Set("Content-Type", "video/mp2t")
+			_, _ = w.Write(seg2)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	probe, err := probeHLSStream(context.Background(), srv.Client(), srv.URL+"/live.m3u8", 1920, 1080)
+	if err != nil || !probe.CanDirectPull {
+		t.Fatalf("probe failed: %v", err)
+	}
+
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
+	puller := newHLSLivePuller(probe, srv.Client())
+	if err := puller.Prepare(bgCtx); err != nil {
+		t.Fatalf("Prepare failed: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for puller.ReadyCount() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if puller.ReadyCount() < 2 {
+		t.Fatalf("expected 2 pre-rolled segments in standby, got %d", puller.ReadyCount())
+	}
+
+	attachCtx, attachCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer attachCancel()
+	rc, err := puller.Attach(attachCtx)
+	if err != nil {
+		t.Fatalf("Attach failed: %v", err)
+	}
+	defer rc.Close()
+
+	got := make([]byte, len(seg1)+len(seg2))
+	if _, err := io.ReadFull(rc, got); err != nil {
+		t.Fatalf("ReadFull after Attach failed: %v", err)
+	}
+	if len(got)%188 != 0 || got[0] != 0x47 {
+		t.Fatalf("expected valid aligned MPEG-TS after standby Attach")
+	}
+}
+
