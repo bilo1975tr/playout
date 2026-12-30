@@ -382,7 +382,7 @@ func TestYTCacheAbsolutePathAndHeaderValidation(t *testing.T) {
 
 	// Invalid header (e.g. HTML error page) must be rejected and cleaned up.
 	bad := append([]byte("<html>403</html>"), make([]byte, minYTCacheBytes)...)
-	if err := os.WriteFile(finalPath, bad); err != nil {
+	if err := os.WriteFile(finalPath, bad, 0o644); err != nil {
 		t.Fatalf("write bad cache file: %v", err)
 	}
 	if _, ok := cache.Lookup(rawURL, 1080); ok {
@@ -391,7 +391,7 @@ func TestYTCacheAbsolutePathAndHeaderValidation(t *testing.T) {
 
 	// Valid EBML/MKV magic must succeed and return an absolute path.
 	good := append([]byte{0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0x01}, make([]byte, minYTCacheBytes)...)
-	if err := os.WriteFile(finalPath, good); err != nil {
+	if err := os.WriteFile(finalPath, good, 0o644); err != nil {
 		t.Fatalf("write good cache file: %v", err)
 	}
 	got, ok := cache.Lookup(rawURL, 1080)
