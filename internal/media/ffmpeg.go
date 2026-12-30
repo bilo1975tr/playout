@@ -3707,8 +3707,12 @@ func (b *bufferedPipeWriter) Close() error {
 	b.closed = true
 	b.cond.Broadcast()
 	b.mu.Unlock()
-	_ = b.pw.Close()
-	<-b.done
+	select {
+	case <-b.done:
+	case <-time.After(250 * time.Millisecond):
+		_ = b.pw.Close()
+		<-b.done
+	}
 	return nil
 }
 

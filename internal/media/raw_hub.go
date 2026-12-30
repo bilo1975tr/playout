@@ -139,7 +139,17 @@ func (s *rawConsumerSlot) run() {
 		// between independent video/audio calls never alters A/V sync alignment.
 		select {
 		case <-s.stopCh:
-			return
+			for {
+				select {
+				case a := <-s.audioCh:
+					s.consumer.OnAudioChunk(a)
+				case v := <-s.videoCh:
+					s.consumer.OnVideoFrame(v)
+					v.ref.Release()
+				default:
+					return
+				}
+			}
 		case a := <-s.audioCh:
 			s.consumer.OnAudioChunk(a)
 		case v := <-s.videoCh:
