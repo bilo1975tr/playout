@@ -276,8 +276,9 @@ type MediaCapabilities struct {
 	Protocols         []string        `json:"protocols"`
 	VideoEncoders     []string        `json:"video_encoders,omitempty"`
 	PreferredH264     string          `json:"preferred_h264,omitempty"`
-	PreferredH265     string          `json:"preferred_h265,omitempty"`
-	HardwareDecode    bool            `json:"hardware_decode,omitempty"`
+	PreferredH265      string          `json:"preferred_h265,omitempty"`
+	HardwareDecode     bool            `json:"hardware_decode,omitempty"`
+	HasReadrateCatchup bool            `json:"has_readrate_catchup,omitempty"`
 }
 
 // PSAMediaType distinguishes between full video/audio spots and lower-third PSAs per RTÜK rules.

@@ -3,11 +3,13 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -57,8 +59,8 @@ type hlsCache struct {
 func newHLSCache(dir string) *hlsCache {
 	return &hlsCache{
 		dir:      filepath.Clean(dir),
-		entries:  make(map[string]hlsCacheEntry, 16),
-		segOrder: make([]string, 0, 16),
+		entries:  make(map[string]hlsCacheEntry, 24),
+		segOrder: make([]string, 0, 24),
 	}
 }
 
@@ -93,15 +95,19 @@ func (c *hlsCache) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	const playlistCC = "no-cache, no-store, must-revalidate"
+	const segmentCC = "public, max-age=60, immutable"
+
 	now := time.Now()
 	c.mu.RLock()
 	cached, hasCached := c.entries[rel]
 	c.mu.RUnlock()
 
 	if isPlaylist {
-		// Brief TTL shares one disk read across multiple tabs; fallback serves last valid playlist during Windows rename races.
-		if hasCached && now.Sub(cached.fetchedAt) < 350*time.Millisecond {
-			c.writeResponse(w, r, cached, "no-cache, no-store, must-revalidate")
+		// Brief 150ms TTL shares one disk read across multiple tabs without delaying new segments;
+		// brief fallback shields against transient Windows rename locks.
+		if hasCached && now.Sub(cached.fetchedAt) < 150*time.Millisecond {
+			c.writeResponse(w, r, cached, playlistCC, false)
 			return
 		}
 		raw, err := os.ReadFile(fullPath)
@@ -113,15 +119,15 @@ func (c *hlsCache) serve(w http.ResponseWriter, r *http.Request) {
 				http.NotFound(w, r)
 				return
 			}
-			if hasCached && now.Sub(cached.fetchedAt) < 2*time.Second {
-				c.writeResponse(w, r, cached, "no-cache, no-store, must-revalidate")
+			if hasCached && now.Sub(cached.fetchedAt) < 1200*time.Millisecond {
+				c.writeResponse(w, r, cached, playlistCC, false)
 				return
 			}
 			http.NotFound(w, r)
 			return
 		}
 		if len(raw) == 0 && hasCached {
-			c.writeResponse(w, r, cached, "no-cache, no-store, must-revalidate")
+			c.writeResponse(w, r, cached, playlistCC, false)
 			return
 		}
 		entry := hlsCacheEntry{
@@ -133,14 +139,14 @@ func (c *hlsCache) serve(w http.ResponseWriter, r *http.Request) {
 		c.mu.Lock()
 		c.entries[rel] = entry
 		c.mu.Unlock()
-		c.writeResponse(w, r, entry, "no-cache, no-store, must-revalidate")
+		c.writeResponse(w, r, entry, playlistCC, false)
 		return
 	}
 
 	info, err := os.Stat(fullPath)
 	if err != nil {
 		if hasCached && !os.IsNotExist(err) {
-			c.writeResponse(w, r, cached, "no-cache, no-store, must-revalidate")
+			c.writeResponse(w, r, cached, segmentCC, true)
 			return
 		}
 		if os.IsNotExist(err) && hasCached {
@@ -152,13 +158,13 @@ func (c *hlsCache) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if hasCached && cached.size == info.Size() && cached.modTime.Equal(info.ModTime()) {
-		c.writeResponse(w, r, cached, "no-cache, no-store, must-revalidate")
+		c.writeResponse(w, r, cached, segmentCC, true)
 		return
 	}
-	const maxCachedSegBytes = 6 * 1024 * 1024
+	const maxCachedSegBytes = 16 * 1024 * 1024
 	if info.Size() > maxCachedSegBytes {
 		w.Header().Set("Content-Type", contentType)
-		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+		w.Header().Set("Cache-Control", segmentCC)
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		http.ServeFile(w, r, fullPath)
 		return
@@ -166,7 +172,7 @@ func (c *hlsCache) serve(w http.ResponseWriter, r *http.Request) {
 	raw, err := os.ReadFile(fullPath)
 	if err != nil {
 		if hasCached && !os.IsNotExist(err) {
-			c.writeResponse(w, r, cached, "no-cache, no-store, must-revalidate")
+			c.writeResponse(w, r, cached, segmentCC, true)
 			return
 		}
 		http.NotFound(w, r)
@@ -182,7 +188,8 @@ func (c *hlsCache) serve(w http.ResponseWriter, r *http.Request) {
 	c.mu.Lock()
 	if _, exists := c.entries[rel]; !exists {
 		c.segOrder = append(c.segOrder, rel)
-		for len(c.segOrder) > 12 {
+		// Keep 20 segments (> hls_list_size=15) so live window reads never miss cache and hit disk.
+		for len(c.segOrder) > 20 {
 			oldest := c.segOrder[0]
 			c.segOrder = c.segOrder[1:]
 			delete(c.entries, oldest)
@@ -190,18 +197,76 @@ func (c *hlsCache) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	c.entries[rel] = entry
 	c.mu.Unlock()
-	c.writeResponse(w, r, entry, "no-cache, no-store, must-revalidate")
+	c.writeResponse(w, r, entry, segmentCC, true)
 }
 
-func (c *hlsCache) writeResponse(w http.ResponseWriter, r *http.Request, entry hlsCacheEntry, cacheControl string) {
+func (c *hlsCache) writeResponse(w http.ResponseWriter, r *http.Request, entry hlsCacheEntry, cacheControl string, allowRanges bool) {
 	w.Header().Set("Content-Type", entry.contentType)
 	w.Header().Set("Cache-Control", cacheControl)
 	w.Header().Set("Access-Control-Allow-Origin", "*")
+	if allowRanges {
+		w.Header().Set("Accept-Ranges", "bytes")
+		if rangeHdr := strings.TrimSpace(r.Header.Get("Range")); rangeHdr != "" {
+			if start, end, ok := parseSingleByteRange(rangeHdr, len(entry.data)); ok {
+				slice := entry.data[start : end+1]
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(entry.data)))
+				w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
+				w.WriteHeader(http.StatusPartialContent)
+				if r.Method != http.MethodHead {
+					_, _ = w.Write(slice)
+				}
+				return
+			}
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", len(entry.data)))
+			http.Error(w, "invalid range", http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(entry.data)))
 	if r.Method == http.MethodHead {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
 	_, _ = w.Write(entry.data)
+}
+
+func parseSingleByteRange(header string, size int) (start, end int, ok bool) {
+	if size <= 0 || !strings.HasPrefix(strings.ToLower(header), "bytes=") {
+		return 0, 0, false
+	}
+	spec := strings.TrimSpace(header[len("bytes="):])
+	if spec == "" || strings.Contains(spec, ",") {
+		return 0, 0, false
+	}
+	parts := strings.SplitN(spec, "-", 2)
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	if parts[0] == "" {
+		suffix, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+		if err != nil || suffix <= 0 {
+			return 0, 0, false
+		}
+		if suffix >= size {
+			return 0, size - 1, true
+		}
+		return size - suffix, size - 1, true
+	}
+	s, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+	if err != nil || s < 0 || s >= size {
+		return 0, 0, false
+	}
+	if parts[1] == "" {
+		return s, size - 1, true
+	}
+	e, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if err != nil || e < s {
+		return 0, 0, false
+	}
+	if e >= size {
+		e = size - 1
+	}
+	return s, e, true
 }
 
 // Server exposes REST endpoints, WebSocket state updates, HLS output, and the Web UI / HTML5 overlay.

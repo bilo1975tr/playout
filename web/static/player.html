@@ -136,9 +136,40 @@
       scheduleReload(1000, true);
     });
 
+    let vuRafId = 0;
+    function startAudioMeterLoop() {
+      if (vuRafId || !analyser || !audioCtx || audioCtx.state !== 'running' || video.muted || document.visibilityState !== 'visible') return;
+      const data = new Uint8Array(analyser.frequencyBinCount);
+      const tick = () => {
+        if (!audioCtx || audioCtx.state !== 'running' || video.muted || document.visibilityState !== 'visible') {
+          vuRafId = 0;
+          return;
+        }
+        analyser.getByteTimeDomainData(data);
+        let sum = 0;
+        for (let i = 0; i < data.length; i++) {
+          const v = (data[i] - 128) / 128;
+          sum += v * v;
+        }
+        const rms = Math.sqrt(sum / data.length);
+        const db = rms > 0.0001 ? 20 * Math.log10(rms) : -60;
+        const pct = Math.max(0, Math.min(100, ((db + 60) / 60) * 100));
+        const bar = document.getElementById('vu-bar');
+        bar.style.width = `${pct.toFixed(1)}%`;
+        bar.className = `h-full transition-[width] duration-75 ${db > -3 ? 'bg-red-500' : db > -12 ? 'bg-amber-500' : 'bg-emerald-500'}`;
+        document.getElementById('vu-db').textContent = db <= -59 ? '-∞ dB' : `${db.toFixed(1)} dB`;
+        vuRafId = requestAnimationFrame(tick);
+      };
+      vuRafId = requestAnimationFrame(tick);
+    }
+
     function initAudioMeter() {
       if (audioCtx) {
-        if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+        if (audioCtx.state === 'suspended') {
+          audioCtx.resume().then(() => startAudioMeterLoop()).catch(() => {});
+        } else {
+          startAudioMeterLoop();
+        }
         return;
       }
       try {
@@ -149,27 +180,11 @@
         analyser.fftSize = 256;
         source.connect(analyser);
         analyser.connect(audioCtx.destination);
-        if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
-        const data = new Uint8Array(analyser.frequencyBinCount);
-        const tick = () => {
-          if (audioCtx && audioCtx.state === 'running' && !video.muted) {
-            analyser.getByteTimeDomainData(data);
-            let sum = 0;
-            for (let i = 0; i < data.length; i++) {
-              const v = (data[i] - 128) / 128;
-              sum += v * v;
-            }
-            const rms = Math.sqrt(sum / data.length);
-            const db = rms > 0.0001 ? 20 * Math.log10(rms) : -60;
-            const pct = Math.max(0, Math.min(100, ((db + 60) / 60) * 100));
-            const bar = document.getElementById('vu-bar');
-            bar.style.width = `${pct.toFixed(1)}%`;
-            bar.className = `h-full transition-[width] duration-75 ${db > -3 ? 'bg-red-500' : db > -12 ? 'bg-amber-500' : 'bg-emerald-500'}`;
-            document.getElementById('vu-db').textContent = db <= -59 ? '-∞ dB' : `${db.toFixed(1)} dB`;
-          }
-          requestAnimationFrame(tick);
-        };
-        tick();
+        if (audioCtx.state === 'suspended') {
+          audioCtx.resume().then(() => startAudioMeterLoop()).catch(() => {});
+        } else {
+          startAudioMeterLoop();
+        }
       } catch {}
     }
 
@@ -221,15 +236,16 @@
           enableWorker: true,
           liveDurationInfinity: true,
           lowLatencyMode: false,
-          liveSyncDurationCount: 3,
-          liveMaxLatencyDurationCount: 10,
-          maxBufferLength: 16,
-          maxMaxBufferLength: 30,
+          maxLiveSyncPlaybackRate: 1.0,
+          liveSyncDurationCount: 5,
+          liveMaxLatencyDurationCount: 14,
+          maxBufferLength: 24,
+          maxMaxBufferLength: 40,
           backBufferLength: 15,
-          maxBufferHole: 0.8,
+          maxBufferHole: 0.3,
           highBufferWatchdogPeriod: 3,
-          nudgeOffset: 0.15,
-          nudgeMaxRetry: 10,
+          nudgeOffset: 0.1,
+          nudgeMaxRetry: 6,
           manifestLoadingTimeOut: 10000,
           manifestLoadingMaxRetry: 20,
           manifestLoadingRetryDelay: 500,
@@ -247,6 +263,7 @@
         inst.on(Hls.Events.MANIFEST_PARSED, () => {
           networkFailCount = 0;
           lastLevelAdvanceAt = Date.now();
+          video.playbackRate = 1.0;
           video.play().catch(() => {});
         });
         inst.on(Hls.Events.LEVEL_UPDATED, (_, data) => {
@@ -376,15 +393,19 @@
     }
 
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible' && hls && !userPaused) {
-        if (Number.isFinite(hls.liveSyncPosition) && hls.liveSyncPosition - video.currentTime > 12) {
-          seekToSafeEdge();
+      if (document.visibilityState === 'visible') {
+        startAudioMeterLoop();
+        if (hls && !userPaused) {
+          if (Number.isFinite(hls.liveSyncPosition) && hls.liveSyncPosition - video.currentTime > 18) {
+            seekToSafeEdge();
+          }
+          video.play().catch(() => {});
         }
-        video.play().catch(() => {});
       }
     });
 
     window.addEventListener('beforeunload', () => {
+      if (vuRafId) { cancelAnimationFrame(vuRafId); vuRafId = 0; }
       if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
       if (stateWS) { try { stateWS.close(); } catch {} stateWS = null; }
       if (watchdogTimer) clearInterval(watchdogTimer);

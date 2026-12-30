@@ -75,7 +75,7 @@ type FFmpegEngine struct {
 	cancel          context.CancelFunc
 	masterCmd       *exec.Cmd
 	masterCancel    context.CancelFunc
-	masterIn        *io.PipeWriter
+	masterIn        io.WriteCloser
 	masterSig       string
 	masterStartedAt time.Time
 	lastFeederPTS   float64
@@ -684,7 +684,7 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 		isNetworkPull := kind == KindHLS || kind == KindHTTP
 		isPipe := strings.HasPrefix(strings.ToLower(resolvedSource), "pipe:")
 		if !isPushLive {
-			args = append(args, "-re")
+			args = appendReadrateArgs(args, caps)
 		}
 		if isPushLive || isNetworkPull || isPipe {
 			args = append(args, "-fflags", "+genpts+discardcorrupt")
@@ -748,8 +748,8 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 			smpteSrc = fmt.Sprintf("%s:duration=%.2f", smpteSrc, dur)
 			sineSrc = fmt.Sprintf("%s:duration=%.2f", sineSrc, dur)
 		}
+		args = appendReadrateArgs(args, caps)
 		args = append(args,
-			"-re",
 			"-f", "lavfi", "-i", smpteSrc,
 			"-f", "lavfi", "-i", sineSrc,
 		)
@@ -866,6 +866,7 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 	}
 	args = append(args, encodeArgs...)
 	args = append(args,
+		"-force_key_frames", "expr:gte(t,n_forced*2)",
 		"-c:a", "aac", "-ac", "2", "-b:a", aBitrate, "-ar", "48000",
 		"-max_muxing_queue_size", "2048",
 	)
@@ -893,7 +894,7 @@ func (e *FFmpegEngine) BuildArgs(req PlayRequest) ([]string, error) {
 	args = append(args,
 		"-f", "tee",
 		"-use_fifo", "1",
-		"-fifo_options", "queue_size=1024:drop_pkts_on_overflow=1:restart_with_keyframe=1:attempt_recovery=1:recovery_wait_time=1:recover_any_error=1",
+		"-fifo_options", "queue_size=4096:drop_pkts_on_overflow=1:restart_with_keyframe=1:attempt_recovery=1:recovery_wait_time=1:recover_any_error=1",
 		strings.Join(teeBranches, "|"),
 	)
 	return args, nil
@@ -1055,9 +1056,10 @@ func (e *FFmpegEngine) BuildFeederArgs(req PlayRequest, tsOffsetSec float64) ([]
 		isPushLive := kind == KindRTMP || kind == KindSRT || kind == KindUDP || kind == KindRTSP || kind == KindNDI || isSDI
 		isNetworkPull := kind == KindHLS || kind == KindHTTP
 		isPipe := strings.HasPrefix(strings.ToLower(resolvedSource), "pipe:")
-		// Enforce real-time pacing (-re) on pipe:0 (yt-dlp VOD streams) so downloads cannot burst 5x-170x into Stage-1/Stage-2.
+		// Enforce real-time pacing (-re) on non-push sources (and pipe:0 yt-dlp VOD streams)
+		// while disabling FFmpeg 7.1+/8.x's 1.050x catch-up burst that causes speed oscillation.
 		if !isPushLive {
-			args = append(args, "-re")
+			args = appendReadrateArgs(args, caps)
 		}
 		if isPushLive || isNetworkPull || isPipe {
 			args = append(args, "-fflags", "+genpts+discardcorrupt")
@@ -1121,8 +1123,8 @@ func (e *FFmpegEngine) BuildFeederArgs(req PlayRequest, tsOffsetSec float64) ([]
 			smpteSrc = fmt.Sprintf("%s:duration=%.2f", smpteSrc, dur)
 			sineSrc = fmt.Sprintf("%s:duration=%.2f", sineSrc, dur)
 		}
+		args = appendReadrateArgs(args, caps)
 		args = append(args,
-			"-re",
 			"-f", "lavfi", "-i", smpteSrc,
 			"-f", "lavfi", "-i", sineSrc,
 		)
@@ -1356,6 +1358,7 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 				encName, width, height, fpsExpr, vBitrate, useGlobalHeader, rawTapCount)
 			args = append(args, encodeArgs...)
 			args = append(args,
+				"-force_key_frames", "expr:gte(t,n_forced*2)",
 				"-c:a", "aac", "-ac", "2", "-b:a", aBitrate, "-ar", "48000",
 				"-max_muxing_queue_size", "2048",
 			)
@@ -1379,7 +1382,7 @@ func (e *FFmpegEngine) BuildMasterArgs(req PlayRequest) ([]string, error) {
 				args = append(args,
 					"-f", "tee",
 					"-use_fifo", "1",
-					"-fifo_options", "queue_size=1024:drop_pkts_on_overflow=1:restart_with_keyframe=1:attempt_recovery=1:recovery_wait_time=1:recover_any_error=1",
+					"-fifo_options", "queue_size=4096:drop_pkts_on_overflow=1:restart_with_keyframe=1:attempt_recovery=1:recovery_wait_time=1:recover_any_error=1",
 					strings.Join(teeBranches, "|"),
 				)
 			}
@@ -1542,7 +1545,7 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 
 	var oldMasterCancel context.CancelFunc
 	var oldMasterCmd *exec.Cmd
-	var oldMasterIn *io.PipeWriter
+	var oldMasterIn io.WriteCloser
 	var newMasterSeq uint64
 	if needNewMaster {
 		oldMasterCancel = e.masterCancel
@@ -1627,19 +1630,20 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 			}
 		}
 		pr, pw := io.Pipe()
+		bw := newBufferedPipeWriter(pw, 4*1024*1024)
 		mCmd.Stdin = pr
 		mStderr, err := mCmd.StderrPipe()
 		if err != nil {
 			mCancel()
 			_ = pr.Close()
-			_ = pw.Close()
+			_ = bw.Close()
 			e.mu.Unlock()
 			return err
 		}
 		if err := mCmd.Start(); err != nil {
 			mCancel()
 			_ = pr.Close()
-			_ = pw.Close()
+			_ = bw.Close()
 			e.health.Running = false
 			e.health.LastError = err.Error()
 			e.mu.Unlock()
@@ -1648,7 +1652,7 @@ func (e *FFmpegEngine) Start(ctx context.Context, req PlayRequest) error {
 		mSeq := newMasterSeq
 		e.masterCmd = mCmd
 		e.masterCancel = mCancel
-		e.masterIn = pw
+		e.masterIn = bw
 		e.masterSig = sig
 		e.masterStartedAt = time.Now().UTC()
 		e.lastFeederPTS = 0
@@ -1901,7 +1905,7 @@ func (e *FFmpegEngine) pumpFeederAndWatch(
 	fCancel context.CancelFunc,
 	fStdout io.ReadCloser,
 	feederStderrCh <-chan string,
-	masterWriter *io.PipeWriter,
+	masterWriter io.WriteCloser,
 	fSeq uint64,
 	req PlayRequest,
 	stallSec int,
@@ -2160,8 +2164,11 @@ func (e *FFmpegEngine) pumpFeederAndWatch(
 	failCb := e.onFailover
 	if waitErr != nil {
 		errText := waitErr.Error()
+		if strings.Contains(strings.ToLower(errText), "0xc000013a") {
+			errText = "Windows konsol/süreç kesmesi (0xc000013a) algılandı"
+		}
 		if stderrTail != "" {
-			errText = fmt.Sprintf("%v | %s", waitErr, stderrTail)
+			errText = fmt.Sprintf("%s | %s", errText, stderrTail)
 		}
 		e.health.LastError = errText
 		e.health.FailoverCount++
@@ -2383,6 +2390,14 @@ func DetectCapabilities(ffmpegBin, ytDlpBin string) domain.MediaCapabilities {
 			text := string(out)
 			caps.HasNDI = strings.Contains(text, "libndi_newtek")
 			caps.HasTeeMuxer = strings.Contains(text, " tee ")
+		}
+
+		helpCmd := exec.Command(ff, "-hide_banner", "-h", "full")
+		proc.HideWindow(helpCmd)
+		if hOut, err := helpCmd.CombinedOutput(); err == nil {
+			if strings.Contains(string(hOut), "readrate_catchup") {
+				caps.HasReadrateCatchup = true
+			}
 		}
 
 		hwCmd := exec.Command(ff, "-hide_banner", "-hwaccels")
@@ -3562,4 +3577,139 @@ func aspectScaleFilter(aspectMode string, width, height, fps int, prefix, outLab
 		return fmt.Sprintf("[0:v]%s%s,scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps=%d,format=yuv420p[%s]", prefix, sarFix, width, height, width, height, fps, outLabel)
 	}
 }
+
+// appendReadrateArgs enables real-time pacing (-re) and, on FFmpeg 7.1+/8.x builds that
+// support -readrate_catchup, caps catch-up speed at 1.0x so transient stalls never trigger
+// the jarring default 1.050x speed-up/slow-down oscillation (~26.8fps on a 25fps profile).
+func appendReadrateArgs(args []string, caps domain.MediaCapabilities) []string {
+	args = append(args, "-re")
+	if caps.HasReadrateCatchup {
+		args = append(args, "-readrate_catchup", "1.0")
+	}
+	return args
+}
+
+// bufferedPipeWriter decouples Stage-1 feeder writes from Stage-2's stdin io.Pipe using a
+// bounded byte queue so brief GC/disk/mux pauses in Stage-2 do not stall Stage-1 reading.
+type bufferedPipeWriter struct {
+	pw     *io.PipeWriter
+	mu     sync.Mutex
+	cond   *sync.Cond
+	buf    []byte
+	head   int
+	tail   int
+	count  int
+	closed bool
+	err    error
+	done   chan struct{}
+}
+
+func newBufferedPipeWriter(pw *io.PipeWriter, capacity int) *bufferedPipeWriter {
+	if capacity <= 0 {
+		capacity = 4 * 1024 * 1024
+	}
+	b := &bufferedPipeWriter{
+		pw:   pw,
+		buf:  make([]byte, capacity),
+		done: make(chan struct{}),
+	}
+	b.cond = sync.NewCond(&b.mu)
+	go b.drainLoop()
+	return b
+}
+
+func (b *bufferedPipeWriter) Write(p []byte) (int, error) {
+	total := 0
+	for len(p) > 0 {
+		b.mu.Lock()
+		for b.count == len(b.buf) && !b.closed && b.err == nil {
+			b.cond.Wait()
+		}
+		if b.err != nil {
+			err := b.err
+			b.mu.Unlock()
+			return total, err
+		}
+		if b.closed {
+			b.mu.Unlock()
+			return total, io.ErrClosedPipe
+		}
+		free := len(b.buf) - b.count
+		n := len(p)
+		if n > free {
+			n = free
+		}
+		first := len(b.buf) - b.tail
+		if first > n {
+			first = n
+		}
+		copy(b.buf[b.tail:b.tail+first], p[:first])
+		if n > first {
+			copy(b.buf[0:n-first], p[first:n])
+		}
+		b.tail = (b.tail + n) % len(b.buf)
+		b.count += n
+		b.cond.Signal()
+		b.mu.Unlock()
+		total += n
+		p = p[n:]
+	}
+	return total, nil
+}
+
+func (b *bufferedPipeWriter) drainLoop() {
+	defer close(b.done)
+	defer b.pw.Close()
+	chunk := make([]byte, 64*1024)
+	for {
+		b.mu.Lock()
+		for b.count == 0 && !b.closed {
+			b.cond.Wait()
+		}
+		if b.count == 0 && b.closed {
+			b.mu.Unlock()
+			return
+		}
+		n := b.count
+		if n > len(chunk) {
+			n = len(chunk)
+		}
+		first := len(b.buf) - b.head
+		if first > n {
+			first = n
+		}
+		copy(chunk[:first], b.buf[b.head:b.head+first])
+		if n > first {
+			copy(chunk[first:n], b.buf[0:n-first])
+		}
+		b.head = (b.head + n) % len(b.buf)
+		b.count -= n
+		b.cond.Broadcast()
+		b.mu.Unlock()
+
+		if _, err := b.pw.Write(chunk[:n]); err != nil {
+			b.mu.Lock()
+			b.err = err
+			b.closed = true
+			b.cond.Broadcast()
+			b.mu.Unlock()
+			return
+		}
+	}
+}
+
+func (b *bufferedPipeWriter) Close() error {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return nil
+	}
+	b.closed = true
+	b.cond.Broadcast()
+	b.mu.Unlock()
+	_ = b.pw.Close()
+	<-b.done
+	return nil
+}
+
 

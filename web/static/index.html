@@ -1644,8 +1644,10 @@
         let lastLevelAdvanceAt = Date.now();
         let lastManifestBody = '';
         let reloadPending = false;
+        let lastRecoveryAt = 0;
         const safeReloadWhenManifestAdvances = (delayMs = 1000) => {
           if (reloadPending || hlsWarmupActive) return;
+          if (Date.now() - lastRecoveryAt < 6000) return;
           reloadPending = true;
           const check = async () => {
             if (!hlsInstance || hlsWarmupActive) { reloadPending = false; return; }
@@ -1656,13 +1658,15 @@
                 if (body && body.includes('.ts') && body !== lastManifestBody) {
                   lastManifestBody = body;
                   lastLevelAdvanceAt = Date.now();
+                  lastRecoveryAt = Date.now();
+                  lastHLSNudgeAt = Date.now();
                   reloadPending = false;
                   hlsInstance.loadSource('/hls/live.m3u8?v=' + Date.now());
                   return;
                 }
               }
             } catch {}
-            setTimeout(check, 1200);
+            setTimeout(check, 1500);
           };
           setTimeout(check, delayMs);
         };
@@ -1670,15 +1674,16 @@
           enableWorker: true,
           liveDurationInfinity: true,
           lowLatencyMode: false,
-          liveSyncDurationCount: 3,
-          liveMaxLatencyDurationCount: 10,
-          maxBufferLength: 16,
-          maxMaxBufferLength: 30,
+          maxLiveSyncPlaybackRate: 1.0,
+          liveSyncDurationCount: 5,
+          liveMaxLatencyDurationCount: 14,
+          maxBufferLength: 24,
+          maxMaxBufferLength: 40,
           backBufferLength: 15,
-          maxBufferHole: 0.8,
+          maxBufferHole: 0.3,
           highBufferWatchdogPeriod: 3,
-          nudgeOffset: 0.15,
-          nudgeMaxRetry: 10,
+          nudgeOffset: 0.1,
+          nudgeMaxRetry: 6,
           manifestLoadingTimeOut: 10000,
           manifestLoadingMaxRetry: 20,
           manifestLoadingRetryDelay: 500,
@@ -1693,6 +1698,7 @@
         hlsInstance.on(Hls.Events.MANIFEST_PARSED, () => {
           netFails = 0;
           lastLevelAdvanceAt = Date.now();
+          video.playbackRate = 1.0;
           video.play().catch(() => {});
         });
         hlsInstance.on(Hls.Events.LEVEL_UPDATED, (_, data) => {
@@ -1717,10 +1723,10 @@
             // jumping on every transient stall causes visible freezing/skipping loops.
             if (data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR ||
                 data.details === Hls.ErrorDetails.BUFFER_NUDGE_ON_STALL) {
-              if (Date.now() - lastLevelAdvanceAt > 12000) {
+              if (Date.now() - lastLevelAdvanceAt > 14000) {
                 fallback.classList.remove('hidden');
                 syncHtmlOverlayVisibility();
-                safeReloadWhenManifestAdvances(1200);
+                safeReloadWhenManifestAdvances(1500);
                 return;
               }
               const b = video.buffered;
@@ -1743,13 +1749,13 @@
             netFails = 0; mediaFails = 0;
             fallback.classList.remove('hidden');
             syncHtmlOverlayVisibility();
-            safeReloadWhenManifestAdvances(1000);
+            safeReloadWhenManifestAdvances(1200);
           }
         });
         document.addEventListener('visibilitychange', () => {
           if (document.visibilityState === 'visible' && hlsInstance && !video.paused && !hlsWarmupActive) {
             const syncPos = hlsInstance.liveSyncPosition;
-            if (Number.isFinite(syncPos) && syncPos - video.currentTime > 12) {
+            if (Number.isFinite(syncPos) && syncPos - video.currentTime > 18) {
               try { video.currentTime = syncPos; video.play().catch(() => {}); } catch {}
             }
           }
@@ -1762,7 +1768,7 @@
     function nudgeHLS(force) {
       if (hlsWarmupActive && !force) return;
       const now = Date.now();
-      if (!force && now - lastHLSNudgeAt < 10000) return;
+      if (!force && now - lastHLSNudgeAt < 15000) return;
       if (!force && hlsInstance && Array.isArray(hlsInstance.levels) && hlsInstance.levels.length > 0) return;
       lastHLSNudgeAt = now;
       if (hlsInstance) {

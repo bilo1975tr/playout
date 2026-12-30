@@ -3,6 +3,7 @@ package media
 import (
 	"bytes"
 	"encoding/binary"
+	"io"
 	"math"
 	"path/filepath"
 	"strings"
@@ -301,4 +302,64 @@ func TestBuildMasterArgsUncompressedNDITapAndDirectSDI(t *testing.T) {
 	if !strings.Contains(joined, "-f decklink -format_code Hi50 DeckLink Duo (1)") {
 		t.Fatalf("expected direct DeckLink Hi50 SDI output, got: %s", joined)
 	}
+	if !strings.Contains(joined, "-force_key_frames expr:gte(t,n_forced*2)") {
+		t.Fatalf("expected 2s forced keyframes for aligned HLS segments, got: %s", joined)
+	}
 }
+
+func TestAppendReadrateArgsAndCatchupCap(t *testing.T) {
+	without := strings.Join(appendReadrateArgs([]string{"-y"}, domain.MediaCapabilities{HasReadrateCatchup: false}), " ")
+	if without != "-y -re" {
+		t.Fatalf("expected '-y -re' without readrate_catchup support, got: %q", without)
+	}
+	with := strings.Join(appendReadrateArgs([]string{"-y"}, domain.MediaCapabilities{HasReadrateCatchup: true}), " ")
+	if with != "-y -re -readrate_catchup 1.0" {
+		t.Fatalf("expected '-y -re -readrate_catchup 1.0', got: %q", with)
+	}
+}
+
+func TestBufferedPipeWriterWrapAroundAndClose(t *testing.T) {
+	pr, pw := io.Pipe()
+	bw := newBufferedPipeWriter(pw, 32)
+
+	input := bytes.Repeat([]byte("ABCDEFGH"), 10) // 80 bytes wraps 32-byte ring >2x
+	var out bytes.Buffer
+	var readErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, readErr = io.Copy(&out, pr)
+	}()
+
+	if _, err := bw.Write(input); err != nil {
+		t.Fatalf("bw.Write failed: %v", err)
+	}
+	if err := bw.Close(); err != nil {
+		t.Fatalf("bw.Close failed: %v", err)
+	}
+	<-done
+	if readErr != nil {
+		t.Fatalf("read failed: %v", readErr)
+	}
+	if !bytes.Equal(out.Bytes(), input) {
+		t.Fatalf("expected %d identical bytes through ring buffer, got %d", len(input), out.Len())
+	}
+}
+
+func TestSizedBufPoolRetainRelease(t *testing.T) {
+	var pool sizedBufPool
+	ref := pool.acquire(1024)
+	if ref == nil || len(ref.data) != 1024 {
+		t.Fatalf("expected 1024-byte pooled buffer")
+	}
+	ref.Retain()
+	ref.Release()
+	if ref.refs.Load() != 1 || ref.data == nil {
+		t.Fatalf("expected refcount=1 and data retained before final release")
+	}
+	ref.Release()
+	if ref.refs.Load() != 0 {
+		t.Fatalf("expected refcount=0 after final release")
+	}
+}
+

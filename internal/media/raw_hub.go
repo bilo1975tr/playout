@@ -10,10 +10,68 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"bioplayout-go/internal/domain"
 )
+
+// rawBufRef wraps a pooled byte slice with an atomic reference counter so one
+// ~4.15 MB UYVY422 frame can fan out to multiple NDI/SDI consumers with zero extra copies.
+type rawBufRef struct {
+	data []byte
+	refs atomic.Int32
+	pool *sync.Pool
+}
+
+func (r *rawBufRef) Retain() {
+	if r != nil {
+		r.refs.Add(1)
+	}
+}
+
+func (r *rawBufRef) Release() {
+	if r == nil {
+		return
+	}
+	if r.refs.Add(-1) == 0 && r.pool != nil {
+		b := r.data
+		r.data = nil
+		r.pool.Put(&b)
+	}
+}
+
+type sizedBufPool struct {
+	mu    sync.Mutex
+	size  int
+	pool  sync.Pool
+}
+
+func (p *sizedBufPool) acquire(size int) *rawBufRef {
+	if size <= 0 {
+		return nil
+	}
+	p.mu.Lock()
+	if p.size != size {
+		p.size = size
+		p.pool = sync.Pool{}
+	}
+	poolPtr := &p.pool
+	p.mu.Unlock()
+
+	var buf []byte
+	if v := poolPtr.Get(); v != nil {
+		if bp, ok := v.(*[]byte); ok && bp != nil && cap(*bp) >= size {
+			buf = (*bp)[:size]
+		}
+	}
+	if buf == nil {
+		buf = make([]byte, size)
+	}
+	ref := &rawBufRef{data: buf, pool: poolPtr}
+	ref.refs.Store(1)
+	return ref
+}
 
 // RawVideoFrame carries a single uncompressed UYVY422 video frame tagged with Stage-2's true PTS.
 type RawVideoFrame struct {
@@ -25,6 +83,7 @@ type RawVideoFrame struct {
 	FrameRateD int
 	Interlaced bool
 	PTSNs      int64 // Exact presentation timestamp in nanoseconds from Matroska container
+	ref        *rawBufRef
 }
 
 // RawAudioChunk carries interleaved 48kHz float32 PCM audio samples tagged with Stage-2's true PTS.
@@ -85,11 +144,13 @@ func (s *rawConsumerSlot) run() {
 			s.consumer.OnAudioChunk(a)
 		case v := <-s.videoCh:
 			s.consumer.OnVideoFrame(v)
+			v.ref.Release()
 		}
 	}
 }
 
 func (s *rawConsumerSlot) enqueueVideo(f RawVideoFrame) {
+	f.ref.Retain()
 	select {
 	case s.videoCh <- f:
 	default:
@@ -99,6 +160,7 @@ func (s *rawConsumerSlot) enqueueVideo(f RawVideoFrame) {
 		select {
 		case old := <-s.videoCh:
 			droppedPTS = old.PTSNs
+			old.ref.Release()
 			s.recordDropVideo(droppedPTS)
 		default:
 		}
@@ -108,6 +170,7 @@ func (s *rawConsumerSlot) enqueueVideo(f RawVideoFrame) {
 		select {
 		case s.videoCh <- f:
 		default:
+			f.ref.Release()
 			s.recordDropVideo(f.PTSNs)
 		}
 	}
@@ -175,6 +238,14 @@ func (s *rawConsumerSlot) drops() (video, audio int64) {
 func (s *rawConsumerSlot) close() {
 	close(s.stopCh)
 	s.wg.Wait()
+	for {
+		select {
+		case old := <-s.videoCh:
+			old.ref.Release()
+		default:
+			return
+		}
+	}
 }
 
 // RawBroadcastHub receives a single PTS-tagged uncompressed Matroska stream (UYVY422 + PCM f32le)
@@ -194,6 +265,7 @@ type RawBroadcastHub struct {
 	interlaced bool
 	doneCh     chan struct{}
 	wg         sync.WaitGroup
+	videoPool  sizedBufPool
 
 	statMu       sync.Mutex
 	active       bool
@@ -440,7 +512,8 @@ func (h *RawBroadcastHub) acceptLoop() {
 // and audio chunk with its exact container PTS to all registered consumers.
 func (h *RawBroadcastHub) ConsumeStream(r io.Reader) error {
 	d := newMKVLiveDemuxer(r)
-	return d.Run(func(track mkvTrack, ptsNs int64, payload []byte) {
+	d.videoPool = &h.videoPool
+	return d.Run(func(track mkvTrack, ptsNs int64, payload []byte, ref *rawBufRef) {
 		h.mu.RLock()
 		w, ht := h.width, h.height
 		fNum, fDen := h.fpsNum, h.fpsDen
@@ -459,10 +532,16 @@ func (h *RawBroadcastHub) ConsumeStream(r io.Reader) error {
 			}
 			expectedSize := w * ht * 2
 			if expectedSize <= 0 || len(payload) < expectedSize {
+				ref.Release()
 				return
 			}
-			frameBytes := make([]byte, expectedSize)
-			copy(frameBytes, payload[:expectedSize])
+			frameBytes := payload[:expectedSize]
+			if ref == nil {
+				// Fallback when caller invoked demuxer with an unpooled slice.
+				ref = h.videoPool.acquire(expectedSize)
+				copy(ref.data, payload[:expectedSize])
+				frameBytes = ref.data
+			}
 
 			h.statMu.Lock()
 			h.videoFrames++
@@ -489,10 +568,13 @@ func (h *RawBroadcastHub) ConsumeStream(r io.Reader) error {
 				FrameRateD: fDen,
 				Interlaced: interlaced,
 				PTSNs:      ptsNs,
+				ref:        ref,
 			}
 			for _, slot := range slots {
 				slot.enqueueVideo(frame)
 			}
+			// Release hub's initial ownership ref; pooled buffer returns once all slots finish.
+			ref.Release()
 
 		case 2: // Audio (PCM f32le interleaved)
 			sr := track.SampleRate
@@ -591,6 +673,7 @@ type mkvLiveDemuxer struct {
 	clusterTS      uint64
 	pendingID      uint32
 	hasPendingID   bool
+	videoPool      *sizedBufPool
 }
 
 func newMKVLiveDemuxer(r io.Reader) *mkvLiveDemuxer {
@@ -601,7 +684,7 @@ func newMKVLiveDemuxer(r io.Reader) *mkvLiveDemuxer {
 	}
 }
 
-func (d *mkvLiveDemuxer) Run(onPacket func(track mkvTrack, ptsNs int64, payload []byte)) error {
+func (d *mkvLiveDemuxer) Run(onPacket func(track mkvTrack, ptsNs int64, payload []byte, ref *rawBufRef)) error {
 	for {
 		id, err := d.readID()
 		if err != nil {
@@ -641,7 +724,7 @@ func (d *mkvLiveDemuxer) Run(onPacket func(track mkvTrack, ptsNs int64, payload 
 	}
 }
 
-func (d *mkvLiveDemuxer) parseSegment(segSize int64, onPacket func(track mkvTrack, ptsNs int64, payload []byte)) error {
+func (d *mkvLiveDemuxer) parseSegment(segSize int64, onPacket func(track mkvTrack, ptsNs int64, payload []byte, ref *rawBufRef)) error {
 	var consumed int64
 	for segSize < 0 || consumed < segSize {
 		id, idLen, err := d.readIDWithLen()
@@ -903,7 +986,7 @@ func (d *mkvLiveDemuxer) parseAudioMeta(sz int64, t *mkvTrack) error {
 	return nil
 }
 
-func (d *mkvLiveDemuxer) parseCluster(clusterSize int64, onPacket func(track mkvTrack, ptsNs int64, payload []byte)) error {
+func (d *mkvLiveDemuxer) parseCluster(clusterSize int64, onPacket func(track mkvTrack, ptsNs int64, payload []byte, ref *rawBufRef)) error {
 	var consumed int64
 	for clusterSize < 0 || consumed < clusterSize {
 		id, idLen, err := d.readIDWithLen()
@@ -951,7 +1034,7 @@ func (d *mkvLiveDemuxer) parseCluster(clusterSize int64, onPacket func(track mkv
 	return nil
 }
 
-func (d *mkvLiveDemuxer) parseBlockGroup(bgSize int64, onPacket func(track mkvTrack, ptsNs int64, payload []byte)) error {
+func (d *mkvLiveDemuxer) parseBlockGroup(bgSize int64, onPacket func(track mkvTrack, ptsNs int64, payload []byte, ref *rawBufRef)) error {
 	if bgSize < 0 {
 		return nil
 	}
@@ -983,7 +1066,7 @@ func (d *mkvLiveDemuxer) parseBlockGroup(bgSize int64, onPacket func(track mkvTr
 	return nil
 }
 
-func (d *mkvLiveDemuxer) parseBlock(blockSize int64, onPacket func(track mkvTrack, ptsNs int64, payload []byte)) error {
+func (d *mkvLiveDemuxer) parseBlock(blockSize int64, onPacket func(track mkvTrack, ptsNs int64, payload []byte, ref *rawBufRef)) error {
 	if blockSize < 4 {
 		if blockSize > 0 {
 			return d.discard(blockSize)
@@ -994,8 +1077,8 @@ func (d *mkvLiveDemuxer) parseBlock(blockSize int64, onPacket func(track mkvTrac
 	if err != nil {
 		return err
 	}
-	hdr := make([]byte, 3)
-	if _, err := io.ReadFull(d.br, hdr); err != nil {
+	var hdr [3]byte
+	if _, err := io.ReadFull(d.br, hdr[:]); err != nil {
 		return err
 	}
 	relTS := int64(int16(binary.BigEndian.Uint16(hdr[0:2])))
@@ -1003,22 +1086,33 @@ func (d *mkvLiveDemuxer) parseBlock(blockSize int64, onPacket func(track mkvTrac
 	if payloadSize < 0 {
 		return fmt.Errorf("bozuk MKV SimpleBlock boyutu")
 	}
-	payload := make([]byte, payloadSize)
-	if payloadSize > 0 {
-		if _, err := io.ReadFull(d.br, payload); err != nil {
-			return err
-		}
-	}
 	track, ok := d.tracks[trackNum]
 	if !ok {
+		if payloadSize > 0 {
+			return d.discard(payloadSize)
+		}
 		return nil
+	}
+	var payload []byte
+	var ref *rawBufRef
+	if payloadSize > 0 {
+		if track.Type == 1 && d.videoPool != nil {
+			ref = d.videoPool.acquire(int(payloadSize))
+			payload = ref.data
+		} else {
+			payload = make([]byte, payloadSize)
+		}
+		if _, err := io.ReadFull(d.br, payload); err != nil {
+			ref.Release()
+			return err
+		}
 	}
 	absTicks := int64(d.clusterTS) + relTS
 	if absTicks < 0 {
 		absTicks = 0
 	}
 	ptsNs := absTicks * int64(d.timestampScale)
-	onPacket(track, ptsNs, payload)
+	onPacket(track, ptsNs, payload, ref)
 	return nil
 }
 

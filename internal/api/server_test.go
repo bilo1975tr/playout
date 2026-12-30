@@ -487,3 +487,39 @@ func TestStudioEndpointsAndPlaylistEditDuplicate(t *testing.T) {
 	}
 }
 
+func TestHLSCacheHeadersAndByteRanges(t *testing.T) {
+	dir := t.TempDir()
+	cache := newHLSCache(dir)
+	segData := []byte("0123456789ABCDEF")
+	if err := os.WriteFile(filepath.Join(dir, "live.m3u8"), []byte("#EXTM3U\n#EXTINF:2.0,\nseg0.ts\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "seg0.ts"), segData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Playlist must remain no-store with explicit Content-Length.
+	pRec := httptest.NewRecorder()
+	cache.serve(pRec, httptest.NewRequest(http.MethodGet, "/hls/live.m3u8", nil))
+	if pRec.Code != http.StatusOK || !strings.Contains(pRec.Header().Get("Cache-Control"), "no-store") || pRec.Header().Get("Content-Length") == "" {
+		t.Fatalf("unexpected playlist response: code=%d headers=%v", pRec.Code, pRec.Header())
+	}
+
+	// Segment supports immutable caching, Accept-Ranges, and Content-Length.
+	sRec := httptest.NewRecorder()
+	cache.serve(sRec, httptest.NewRequest(http.MethodGet, "/hls/seg0.ts", nil))
+	if sRec.Code != http.StatusOK || !strings.Contains(sRec.Header().Get("Cache-Control"), "immutable") || sRec.Header().Get("Accept-Ranges") != "bytes" {
+		t.Fatalf("unexpected segment response: code=%d headers=%v", sRec.Code, sRec.Header())
+	}
+
+	// Partial Range request returns 206 with exact slice.
+	rReq := httptest.NewRequest(http.MethodGet, "/hls/seg0.ts", nil)
+	rReq.Header.Set("Range", "bytes=4-9")
+	rRec := httptest.NewRecorder()
+	cache.serve(rRec, rReq)
+	if rRec.Code != http.StatusPartialContent || rRec.Body.String() != "456789" || rRec.Header().Get("Content-Range") != "bytes 4-9/16" {
+		t.Fatalf("unexpected range response: code=%d body=%q headers=%v", rRec.Code, rRec.Body.String(), rRec.Header())
+	}
+}
+
+
