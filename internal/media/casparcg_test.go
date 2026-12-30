@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/xml"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -349,9 +350,60 @@ func TestCasparYTBridgeParsingAndArgs(t *testing.T) {
 		}
 	}
 
+	filtered := formatFFmpegHeaders(map[string]string{
+		"User-Agent":      "SkipMe",
+		"Accept-Encoding": "gzip, deflate",
+		"Referer":         "https://www.youtube.com/",
+		"Origin":          "https://www.youtube.com",
+	})
+	if strings.Contains(filtered, "Accept-Encoding") || strings.Contains(filtered, "User-Agent") {
+		t.Fatalf("expected User-Agent/Accept-Encoding stripped from -headers block, got: %q", filtered)
+	}
+	if !strings.Contains(filtered, "Referer: https://www.youtube.com/\r\n") {
+		t.Fatalf("expected Referer preserved in -headers block, got: %q", filtered)
+	}
+
 	liveJSON := `{"is_live": true, "url": "https://manifest.googlevideo.com/live.m3u8", "http_headers": {"User-Agent": "LiveUA"}}`
 	lurls, _, liveFlag, ldur, err := parseYtDlpExtractJSON(liveJSON)
 	if err != nil || !liveFlag || ldur != 0 || len(lurls) != 1 {
 		t.Fatalf("unexpected live parse result: urls=%v live=%v dur=%v err=%v", lurls, liveFlag, ldur, err)
 	}
 }
+
+func TestYTCacheAbsolutePathAndHeaderValidation(t *testing.T) {
+	tmp := t.TempDir()
+	cache := newYTCache(tmp + "/hls")
+	if !strings.HasPrefix(cache.dir, "/") && (len(cache.dir) < 2 || cache.dir[1] != ':') {
+		t.Fatalf("expected absolute yt_cache dir, got %q", cache.dir)
+	}
+
+	rawURL := "https://youtu.be/T_CYyzbT9B0"
+	_, finalPath, _ := cache.keyPath(rawURL, 1080)
+
+	// Invalid header (e.g. HTML error page) must be rejected and cleaned up.
+	bad := append([]byte("<html>403</html>"), make([]byte, minYTCacheBytes)...)
+	if err := os.WriteFile(finalPath, bad); err != nil {
+		t.Fatalf("write bad cache file: %v", err)
+	}
+	if _, ok := cache.Lookup(rawURL, 1080); ok {
+		t.Fatalf("expected non-MKV/MP4 cache file to be rejected")
+	}
+
+	// Valid EBML/MKV magic must succeed and return an absolute path.
+	good := append([]byte{0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0x01}, make([]byte, minYTCacheBytes)...)
+	if err := os.WriteFile(finalPath, good); err != nil {
+		t.Fatalf("write good cache file: %v", err)
+	}
+	got, ok := cache.Lookup(rawURL, 1080)
+	if !ok {
+		t.Fatalf("expected valid MKV cache hit")
+	}
+	if !strings.HasPrefix(got, "/") && (len(got) < 2 || got[1] != ':') {
+		t.Fatalf("expected absolute path from ytCache.Lookup, got %q", got)
+	}
+	cache.Invalidate(rawURL, 1080)
+	if _, ok := cache.Lookup(rawURL, 1080); ok {
+		t.Fatalf("expected Invalidate to remove cached entry")
+	}
+}
+

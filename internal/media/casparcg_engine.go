@@ -407,6 +407,9 @@ func (e *CasparCGEngine) PrepareNext(source string) {
 			_, maxH := parseResolutionPair(e.profile.Resolution)
 			e.mu.Unlock()
 			if cached, ok := e.ytCache.Lookup(source, maxH); ok {
+				if absCached, absErr := filepath.Abs(cached); absErr == nil {
+					cached = absCached
+				}
 				src := filepath.ToSlash(cached)
 				if err := e.amcp.LoadBG(ctx, casparVideoChannel, casparVideoLayer, src, false, true, 0); err == nil {
 					e.mu.Lock()
@@ -488,6 +491,7 @@ func (e *CasparCGEngine) Start(ctx context.Context, req PlayRequest) error {
 	e.runSeq++
 	seq := e.runSeq
 	fps := fallbackInt(e.profile.FPS, 25)
+	_, maxH := parseResolutionPair(e.profile.Resolution)
 	prevStandbyRaw := e.standbyRaw
 	prevStandbySrc := e.standbySource
 	overlayURL := e.overlayURL
@@ -504,7 +508,7 @@ func (e *CasparCGEngine) Start(ctx context.Context, req PlayRequest) error {
 		}
 	}
 
-	resSrc, err := e.resolveForCaspar(ctx, req.Item.Source, req.UseTestSrc)
+	resSrc, err := e.resolveForCasparWithOptions(ctx, req.Item.Source, req.UseTestSrc, false)
 	if err != nil {
 		e.mu.Lock()
 		e.lastError = err.Error()
@@ -563,8 +567,28 @@ func (e *CasparCGEngine) Start(ctx context.Context, req PlayRequest) error {
 		}
 		cmdErr = e.amcp.PlayWithOptions(ctx, casparVideoChannel, casparVideoLayer, playSrc, req.Loop, seekFrames, resSrc.seekableZero)
 	}
+	if cmdErr != nil && resSrc.fromCache && strings.Contains(cmdErr.Error(), "404") {
+		log.Printf("[CASPAR] Onbellek dosyasi reddedildi (%s -> %v), canli akis koprusu ile deneniyor...", playSrc, cmdErr)
+		if e.ytCache != nil {
+			e.ytCache.Invalidate(req.Item.Source, maxH)
+		}
+		if fallbackSrc, ferr := e.resolveForCasparWithOptions(ctx, req.Item.Source, false, true); ferr == nil && fallbackSrc.playSrc != "" {
+			resSrc = fallbackSrc
+			playSrc = fallbackSrc.playSrc
+			isLive = fallbackSrc.isLive
+			inputDev = fallbackSrc.inputDev
+			seekFrames = 0
+			cmdLabel = fmt.Sprintf("PLAY %d-%d %s", casparVideoChannel, casparVideoLayer, AMCPQuote(playSrc))
+			if resSrc.seekableZero {
+				cmdLabel += " SEEKABLE 0"
+			}
+			cmdErr = e.amcp.PlayWithOptions(ctx, casparVideoChannel, casparVideoLayer, playSrc, req.Loop, seekFrames, resSrc.seekableZero)
+		}
+	}
 	if cmdErr != nil {
+		log.Printf("[CASPAR] PLAY basarisiz (%s): %v", cmdLabel, cmdErr)
 		e.mu.Lock()
+		e.lastCommand = cmdLabel
 		e.lastError = cmdErr.Error()
 		e.mu.Unlock()
 		return cmdErr
@@ -601,11 +625,16 @@ type resolvedCasparSource struct {
 	isLive       bool
 	inputDev     string
 	seekableZero bool
+	fromCache    bool
 	ytToken      string
 	expectedDur  float64
 }
 
 func (e *CasparCGEngine) resolveForCaspar(ctx context.Context, raw string, useTestSrc bool) (resolvedCasparSource, error) {
+	return e.resolveForCasparWithOptions(ctx, raw, useTestSrc, false)
+}
+
+func (e *CasparCGEngine) resolveForCasparWithOptions(ctx context.Context, raw string, useTestSrc, bypassCache bool) (resolvedCasparSource, error) {
 	raw = strings.TrimSpace(raw)
 	if useTestSrc || raw == "" {
 		return resolvedCasparSource{isLive: true}, nil
@@ -633,8 +662,13 @@ func (e *CasparCGEngine) resolveForCaspar(ctx context.Context, raw string, useTe
 		bridge := e.ytBridge
 		e.mu.Unlock()
 
-		if cached, ok := e.ytCache.Lookup(raw, maxH); ok {
-			return resolvedCasparSource{playSrc: filepath.ToSlash(cached)}, nil
+		if !bypassCache {
+			if cached, ok := e.ytCache.Lookup(raw, maxH); ok {
+				if absCached, absErr := filepath.Abs(cached); absErr == nil {
+					cached = absCached
+				}
+				return resolvedCasparSource{playSrc: filepath.ToSlash(cached), fromCache: true}, nil
+			}
 		}
 		// Warm local cache in background for future plays while streaming live through loopback HTTP bridge.
 		e.ytCache.Prewarm(ytBin, raw, maxH)

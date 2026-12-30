@@ -535,7 +535,7 @@ func isVideoPlatformURL(lower string) bool {
 	}
 	host := strings.TrimPrefix(u.Hostname(), "www.")
 	switch host {
-	case "youtube.com", "m.youtube.com", "youtu.be", "twitch.tv", "vimeo.com", "dailymotion.com", "kick.com":
+	case "youtube.com", "m.youtube.com", "music.youtube.com", "youtube-nocookie.com", "youtu.be", "twitch.tv", "vimeo.com", "dailymotion.com", "kick.com":
 		return true
 	default:
 		return false

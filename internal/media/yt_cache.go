@@ -36,6 +36,9 @@ func newYTCache(hlsDir string) *ytCache {
 		base = filepath.Dir(filepath.Clean(hlsDir))
 	}
 	dir := filepath.Join(base, "yt_cache")
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
 	_ = os.MkdirAll(dir, 0o755)
 	return &ytCache{
 		dir:      dir,
@@ -62,13 +65,50 @@ func (c *ytCache) keyPath(rawURL string, maxHeight int) (key string, finalPath s
 	return key, finalPath, tmpPath
 }
 
+func isValidCachedMediaHeader(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var hdr [12]byte
+	n, err := f.Read(hdr[:])
+	if err != nil || n < 8 {
+		return false
+	}
+	// EBML / Matroska / WebM magic: 1A 45 DF A3
+	if hdr[0] == 0x1A && hdr[1] == 0x45 && hdr[2] == 0xDF && hdr[3] == 0xA3 {
+		return true
+	}
+	// ISO-BMFF / MP4 magic: ....ftyp
+	if n >= 8 && string(hdr[4:8]) == "ftyp" {
+		return true
+	}
+	return false
+}
+
+func (c *ytCache) Invalidate(rawURL string, maxHeight int) {
+	if c == nil || strings.TrimSpace(rawURL) == "" {
+		return
+	}
+	_, finalPath, _ := c.keyPath(rawURL, maxHeight)
+	_ = os.Remove(finalPath)
+}
+
 func (c *ytCache) Lookup(rawURL string, maxHeight int) (string, bool) {
 	if c == nil || strings.TrimSpace(rawURL) == "" {
 		return "", false
 	}
 	_, finalPath, _ := c.keyPath(rawURL, maxHeight)
+	if abs, err := filepath.Abs(finalPath); err == nil {
+		finalPath = abs
+	}
 	st, err := os.Stat(finalPath)
 	if err != nil || st.IsDir() || st.Size() < minYTCacheBytes {
+		return "", false
+	}
+	if !isValidCachedMediaHeader(finalPath) {
+		_ = os.Remove(finalPath)
 		return "", false
 	}
 	// Touch mtime on hit so LRU eviction preserves actively used clips
@@ -118,6 +158,9 @@ func (c *ytCache) Prewarm(ytBin, rawURL string, maxHeight int) {
 		}
 		formatExpr := fmt.Sprintf("bv*[height<=%d][ext=mp4]+ba[ext=m4a]/bv*[height<=%d]+ba/b[height<=%d]/best", h, h, h)
 		args := append([]string{}, ytDlpRuntimeArgsForBin(ytResolved)...)
+		if ffResolved, ferr := resolveToolBinary("", "ffmpeg"); ferr == nil && ffResolved != "" {
+			args = append(args, "--ffmpeg-location", filepath.Dir(ffResolved))
+		}
 		args = append(args,
 			"--no-playlist",
 			"--no-warnings",
@@ -136,7 +179,7 @@ func (c *ytCache) Prewarm(ytBin, rawURL string, maxHeight int) {
 			return
 		}
 		st, err := os.Stat(tmpPath)
-		if err != nil || st.Size() < minYTCacheBytes {
+		if err != nil || st.Size() < minYTCacheBytes || !isValidCachedMediaHeader(tmpPath) {
 			_ = os.Remove(tmpPath)
 			return
 		}

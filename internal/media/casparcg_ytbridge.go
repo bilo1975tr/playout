@@ -267,78 +267,96 @@ func (b *casparYTBridge) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodHead {
 		w.Header().Set("Content-Type", "video/x-matroska")
+		w.Header().Set("Accept-Ranges", "none")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
 		return
 	}
 
-	ffBin, ffErr := resolveFFmpegForBridge(ffCfg, casparDir)
-	var cmd *exec.Cmd
-	if ffErr == nil && ffBin != "" {
-		args := buildFFmpegBridgeArgs(entry)
-		cmd = exec.CommandContext(r.Context(), ffBin, args...)
-	} else {
-		ytBin, ytErr := resolveToolBinary(ytCfg, "yt-dlp")
-		if ytErr != nil {
-			http.Error(w, "ffmpeg ve yt-dlp bulunamadı", http.StatusInternalServerError)
-			return
-		}
-		args := buildYouTubePipeArgs(ytBin, entry.originalURL, entry.maxHeight)
-		cmd = exec.CommandContext(r.Context(), ytBin, args...)
-	}
-	proc.HideWindow(cmd)
-
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	if err := cmd.Start(); err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-
-	var stderrLines []string
-	var errMu sync.Mutex
-	var errWG sync.WaitGroup
-	errWG.Add(1)
-	go func() {
-		defer errWG.Done()
-		sc := bufio.NewScanner(stderr)
-		for sc.Scan() {
-			ln := strings.TrimSpace(sc.Text())
-			if ln == "" {
-				continue
+	spawnPipe := func(useFFmpeg bool) (*exec.Cmd, io.ReadCloser, io.ReadCloser, error) {
+		var c *exec.Cmd
+		if useFFmpeg {
+			ffBin, ffErr := resolveFFmpegForBridge(ffCfg, casparDir)
+			if ffErr != nil || ffBin == "" {
+				return nil, nil, nil, fmt.Errorf("ffmpeg bulunamadı")
 			}
+			args := buildFFmpegBridgeArgs(entry)
+			c = exec.CommandContext(r.Context(), ffBin, args...)
+		} else {
+			ytBin, ytErr := resolveToolBinary(ytCfg, "yt-dlp")
+			if ytErr != nil {
+				return nil, nil, nil, fmt.Errorf("yt-dlp bulunamadı")
+			}
+			args := buildYouTubePipeArgs(ytBin, entry.originalURL, entry.maxHeight)
+			c = exec.CommandContext(r.Context(), ytBin, args...)
+		}
+		proc.HideWindow(c)
+		so, err := c.StdoutPipe()
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		se, err := c.StderrPipe()
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if err := c.Start(); err != nil {
+			return nil, nil, nil, err
+		}
+		return c, so, se, nil
+	}
+
+	startAndProbeFirstBytes := func(useFFmpeg bool) (*exec.Cmd, io.ReadCloser, []byte, int, string, error) {
+		c, so, se, err := spawnPipe(useFFmpeg)
+		if err != nil {
+			return nil, nil, nil, 0, "", err
+		}
+		var stderrLines []string
+		var errMu sync.Mutex
+		var errWG sync.WaitGroup
+		errWG.Add(1)
+		go func() {
+			defer errWG.Done()
+			sc := bufio.NewScanner(se)
+			for sc.Scan() {
+				ln := strings.TrimSpace(sc.Text())
+				if ln == "" {
+					continue
+				}
+				errMu.Lock()
+				stderrLines = append(stderrLines, ln)
+				if len(stderrLines) > 8 {
+					stderrLines = stderrLines[len(stderrLines)-8:]
+				}
+				errMu.Unlock()
+			}
+		}()
+
+		firstBuf := make([]byte, 32*1024)
+		n, firstErr := io.ReadAtLeast(so, firstBuf, 1)
+		if n == 0 || (firstErr != nil && n == 0) {
+			_ = c.Wait()
+			errWG.Wait()
 			errMu.Lock()
-			stderrLines = append(stderrLines, ln)
-			if len(stderrLines) > 8 {
-				stderrLines = stderrLines[len(stderrLines)-8:]
-			}
+			tail := strings.Join(stderrLines, " | ")
 			errMu.Unlock()
+			return nil, nil, nil, 0, tail, firstErr
 		}
-	}()
+		return c, so, firstBuf, n, "", nil
+	}
 
-	// Wait for the first stream bytes before sending HTTP 200 so upstream 403/errors surface cleanly.
-	firstBuf := make([]byte, 32*1024)
-	n, firstErr := io.ReadAtLeast(stdout, firstBuf, 1)
-	if n == 0 || firstErr != nil && n == 0 {
-		_ = cmd.Wait()
-		errWG.Wait()
-		errMu.Lock()
-		tail := strings.Join(stderrLines, " | ")
-		errMu.Unlock()
+	cmd, stdout, firstBuf, n, tail, firstErr := startAndProbeFirstBytes(true)
+	if cmd == nil {
+		// Fall back automatically to yt-dlp direct pipe if FFmpeg could not open upstream googlevideo URLs.
+		cmd, stdout, firstBuf, n, tail, firstErr = startAndProbeFirstBytes(false)
+	}
+	if cmd == nil {
 		log.Printf("[CASPAR-YT] Akis acilamadi (%s): err=%v stderr=%s", redactLogURL(entry.originalURL), firstErr, tail)
 		http.Error(w, "YouTube akisi baslatilamadi: "+tail, http.StatusBadGateway)
 		return
 	}
 
 	w.Header().Set("Content-Type", "video/x-matroska")
+	w.Header().Set("Accept-Ranges", "none")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 
@@ -347,7 +365,6 @@ func (b *casparYTBridge) handleStream(w http.ResponseWriter, r *http.Request) {
 	if _, werr := w.Write(firstBuf[:n]); werr != nil {
 		_ = stdout.Close()
 		_ = cmd.Wait()
-		errWG.Wait()
 		return
 	}
 	totalSent += int64(n)
@@ -373,18 +390,14 @@ func (b *casparYTBridge) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	waitErr := cmd.Wait()
-	errWG.Wait()
 	if waitErr == nil && totalSent > 0 {
 		entry.mu.Lock()
 		entry.eofClean = true
 		entry.bytesSent = totalSent
 		entry.mu.Unlock()
 	} else if waitErr != nil && r.Context().Err() == nil {
-		errMu.Lock()
-		tail := strings.Join(stderrLines, " | ")
-		errMu.Unlock()
-		log.Printf("[CASPAR-YT] Akis kesildi (%s, %.2f MB): err=%v stderr=%s",
-			redactLogURL(entry.originalURL), float64(totalSent)/(1024*1024), waitErr, tail)
+		log.Printf("[CASPAR-YT] Akis kesildi (%s, %.2f MB): err=%v",
+			redactLogURL(entry.originalURL), float64(totalSent)/(1024*1024), waitErr)
 	}
 }
 
@@ -395,7 +408,14 @@ func buildFFmpegBridgeArgs(entry *ytBridgeStream) []string {
 		if i < len(entry.headers) {
 			hdrs = entry.headers[i]
 		}
-		if ua := strings.TrimSpace(hdrs["User-Agent"]); ua != "" {
+		var ua string
+		for k, v := range hdrs {
+			if strings.EqualFold(strings.TrimSpace(k), "User-Agent") {
+				ua = strings.TrimSpace(v)
+				break
+			}
+		}
+		if ua != "" {
 			args = append(args, "-user_agent", ua)
 		}
 		if hdrBlock := formatFFmpegHeaders(hdrs); hdrBlock != "" {
@@ -424,7 +444,7 @@ func formatFFmpegHeaders(hdrs map[string]string) string {
 	for k, v := range hdrs {
 		lk := strings.ToLower(strings.TrimSpace(k))
 		val := strings.TrimSpace(v)
-		if lk == "" || val == "" || lk == "user-agent" || lk == "host" || lk == "connection" {
+		if lk == "" || val == "" || lk == "user-agent" || lk == "host" || lk == "connection" || lk == "accept-encoding" || lk == "content-length" {
 			continue
 		}
 		b.WriteString(strings.TrimSpace(k))
