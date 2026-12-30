@@ -484,18 +484,26 @@ func (e *CasparCGEngine) Start(ctx context.Context, req PlayRequest) error {
 	}
 
 	if playSrc == "" {
-		// Clear foreground layer cleanly when no valid source / testsrc fallback is requested.
-		_ = e.amcp.Clear(ctx, casparVideoChannel, casparVideoLayer)
+		// Play clean dark-slate color background behind HTML5 /overlay when failover/testsrc filler is active.
+		cmdLabel := fmt.Sprintf("PLAY %d-%d \"#FF080E1A\"", casparVideoChannel, casparVideoLayer)
+		if err := e.amcp.Play(ctx, casparVideoChannel, casparVideoLayer, "#FF080E1A", false, 0); err != nil {
+			cmdLabel = fmt.Sprintf("CLEAR %d-%d", casparVideoChannel, casparVideoLayer)
+			_ = e.amcp.Clear(ctx, casparVideoChannel, casparVideoLayer)
+		}
 		e.mu.Lock()
 		e.activeItemID = req.Item.ID
-		e.activeSource = ""
+		e.activeSource = "#FF080E1A"
 		e.activeInputDev = ""
 		e.standbyRaw = ""
 		e.standbySource = ""
 		e.lastReq = &req
-		e.lastCommand = "CLEAR 1-10"
+		e.lastCommand = cmdLabel
 		e.lastStartedAt = time.Now()
 		e.lastError = ""
+		if e.monitorCancel != nil {
+			e.monitorCancel()
+			e.monitorCancel = nil
+		}
 		e.mu.Unlock()
 		return nil
 	}
@@ -895,14 +903,66 @@ func (e *CasparCGEngine) waitProcess(cmd *exec.Cmd, stdinW io.WriteCloser, procD
 
 var (
 	reCasparFGFrame = regexp.MustCompile(`<frame>(\d+)</frame>`)
-	reCasparTotal   = regexp.MustCompile(`<total>(\d+)</total>`)
+	reCasparTotal   = regexp.MustCompile(`<(?:total|nb-frames)>(\d+)</(?:total|nb-frames)>`)
+	reCasparFGTime  = regexp.MustCompile(`<time>(\d+(?:\.\d+)?)</time>`)
+	reCasparClipDur = regexp.MustCompile(`<clip>(\d+(?:\.\d+)?)</clip>`)
 )
+
+type casparLayerSnapshot struct {
+	Frame          int
+	TotalFrames    int
+	TimeSec        float64
+	ClipSec        float64
+	Paused         bool
+	HasProducer    bool
+	HasProgressVal bool
+	ProgressKey    string
+}
+
+func extractForegroundBlock(xmlStr string) string {
+	start := strings.Index(xmlStr, "<foreground>")
+	if start < 0 {
+		return xmlStr
+	}
+	end := strings.Index(xmlStr[start:], "</foreground>")
+	if end < 0 {
+		return xmlStr[start:]
+	}
+	return xmlStr[start : start+end+len("</foreground>")]
+}
+
+func parseCasparLayerSnapshot(xmlStr string) casparLayerSnapshot {
+	fg := extractForegroundBlock(xmlStr)
+	frame := extractIntRegex(reCasparFGFrame, fg)
+	total := extractIntRegex(reCasparTotal, fg)
+	tSec := extractFloatRegex(reCasparFGTime, fg)
+	clipSec := extractMaxFloatRegex(reCasparClipDur, fg)
+	paused := strings.Contains(fg, "<paused>true</paused>")
+	hasProd := strings.Contains(fg, "<file>") ||
+		(strings.Contains(fg, "<producer>") && !strings.Contains(fg, "<producer>empty</producer>"))
+
+	hasProg := frame > 0 || tSec > 0.05
+	key := ""
+	if frame >= 0 || tSec >= 0 {
+		key = fmt.Sprintf("%d|%.3f", frame, tSec)
+	}
+	return casparLayerSnapshot{
+		Frame:          frame,
+		TotalFrames:    total,
+		TimeSec:        tSec,
+		ClipSec:        clipSec,
+		Paused:         paused,
+		HasProducer:    hasProd,
+		HasProgressVal: hasProg,
+		ProgressKey:    key,
+	}
+}
 
 func (e *CasparCGEngine) monitorPlayback(ctx context.Context, seq uint64, itemID string, loop, isLive bool) {
 	ticker := time.NewTicker(750 * time.Millisecond)
 	defer ticker.Stop()
 
-	lastFrame := -1
+	lastProgressKey := ""
 	lastProgressAt := time.Now()
 	seenActive := false
 
@@ -930,41 +990,57 @@ func (e *CasparCGEngine) monitorPlayback(ctx context.Context, seq uint64, itemID
 			continue
 		}
 
-		frame := extractIntRegex(reCasparFGFrame, info)
-		total := extractIntRegex(reCasparTotal, info)
-
-		if frame > 0 {
+		snap := parseCasparLayerSnapshot(info)
+		if snap.Paused {
+			lastProgressAt = time.Now()
+			continue
+		}
+		if snap.HasProgressVal {
 			seenActive = true
 		}
-		if frame != lastFrame {
-			lastFrame = frame
+		if snap.ProgressKey != "" && snap.ProgressKey != lastProgressKey && snap.HasProgressVal {
+			lastProgressKey = snap.ProgressKey
 			lastProgressAt = time.Now()
 		}
 
-		// Detect finite clip EOF (CasparCG clears or parks at total frame count).
-		if !loop && !isLive && seenActive && total > 0 && frame >= total-1 {
-			if onEnded != nil {
-				go onEnded(itemID)
+		// Detect finite clip EOF (supports both CasparCG 2.5 <time>/<clip> and legacy <frame>/<total>).
+		if !loop && !isLive && seenActive {
+			if snap.TotalFrames > 0 && snap.Frame >= snap.TotalFrames-1 {
+				if onEnded != nil {
+					go onEnded(itemID)
+				}
+				return
 			}
-			return
-		}
-		if !loop && !isLive && seenActive && !strings.Contains(info, "<file>") && !strings.Contains(info, "<producer>") {
-			if onEnded != nil {
-				go onEnded(itemID)
+			if snap.ClipSec > 0.2 && snap.TimeSec > 0 && snap.TimeSec >= snap.ClipSec-0.12 {
+				if onEnded != nil {
+					go onEnded(itemID)
+				}
+				return
 			}
-			return
+			if !snap.HasProducer {
+				if onEnded != nil {
+					go onEnded(itemID)
+				}
+				return
+			}
 		}
 
-		// Stall watchdog (only when user enabled a positive stall timeout).
-		if stallSec > 0 && time.Since(lastProgressAt) > time.Duration(stallSec)*time.Second {
-			e.mu.Lock()
-			e.failoverCount++
-			e.lastError = fmt.Sprintf("CasparCG %ds boyunca kare ilerlemesi algılamadı", stallSec)
-			e.mu.Unlock()
-			if onFailover != nil {
-				go onFailover(fmt.Sprintf("CasparCG yayın donması (%ds)", stallSec))
+		// Stall watchdog (allow sufficient initial stream probe/open window before first active frame).
+		if stallSec > 0 {
+			effectiveStall := time.Duration(stallSec) * time.Second
+			if !seenActive && effectiveStall < 15*time.Second {
+				effectiveStall = 15 * time.Second
 			}
-			return
+			if time.Since(lastProgressAt) > effectiveStall {
+				e.mu.Lock()
+				e.failoverCount++
+				e.lastError = fmt.Sprintf("CasparCG %ds boyunca kare ilerlemesi algılamadı", stallSec)
+				e.mu.Unlock()
+				if onFailover != nil {
+					go onFailover(fmt.Sprintf("CasparCG yayın donması (%ds)", stallSec))
+				}
+				return
+			}
 		}
 	}
 }
@@ -979,6 +1055,32 @@ func extractIntRegex(re *regexp.Regexp, s string) int {
 		return -1
 	}
 	return v
+}
+
+func extractFloatRegex(re *regexp.Regexp, s string) float64 {
+	m := re.FindStringSubmatch(s)
+	if len(m) < 2 {
+		return -1
+	}
+	v, err := strconv.ParseFloat(m[1], 64)
+	if err != nil {
+		return -1
+	}
+	return v
+}
+
+func extractMaxFloatRegex(re *regexp.Regexp, s string) float64 {
+	all := re.FindAllStringSubmatch(s, -1)
+	maxVal := -1.0
+	for _, m := range all {
+		if len(m) < 2 {
+			continue
+		}
+		if v, err := strconv.ParseFloat(m[1], 64); err == nil && v > maxVal {
+			maxVal = v
+		}
+	}
+	return maxVal
 }
 
 func (e *CasparCGEngine) isProcessAliveLocked() bool {

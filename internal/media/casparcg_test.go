@@ -96,9 +96,12 @@ func TestBuildCasparCGConfigXMLIsHeadless(t *testing.T) {
 	if !strings.Contains(outXML, "-filter:v format=yuv420p") || !strings.Contains(outXML, "-g:v 50") {
 		t.Fatalf("expected :v suffixed ffmpeg consumer args:\n%s", outXML)
 	}
+	if !strings.Contains(outXML, "-filter:a pan=stereo|c0=c0|c1=c1") {
+		t.Fatalf("expected stereo audio pan filter to avoid 9.1.6 AAC rejection:\n%s", outXML)
+	}
 	sc, ok := CasparCGStreamArgs(domain.OutputTarget{Type: "hls", Enabled: true, URL: "data/hls/live.m3u8"}, domain.VideoProfile{FPS: 25}, "data/hls")
-	if !ok || len(sc.Args) == 0 {
-		t.Fatalf("expected valid non-empty HLS consumer args")
+	if !ok || len(sc.Args) == 0 || !strings.Contains(sc.Args, "pan=stereo|c0=c0|c1=c1") {
+		t.Fatalf("expected valid non-empty HLS consumer args with stereo audio filter, got %q", sc.Args)
 	}
 }
 
@@ -204,7 +207,7 @@ func TestAMCPClientAndCasparEngineLifecycle(t *testing.T) {
 					case strings.HasPrefix(cmd, "VERSION"):
 						_, _ = c.Write([]byte("201 VERSION OK\r\n2.5.1 Stable\r\n"))
 					case strings.HasPrefix(cmd, "INFO"):
-						_, _ = c.Write([]byte("200 INFO OK\r\n<layer><frame>10</frame><total>250</total></layer>\r\n\r\n"))
+						_, _ = c.Write([]byte("201 INFO OK\r\n<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<channel>\n  <stage>\n    <layer>\n      <10>\n        <foreground>\n          <file>\n            <time>3.04</time>\n            <clip>0</clip>\n            <clip>120.5</clip>\n          </file>\n          <paused>false</paused>\n          <producer>ffmpeg</producer>\n        </foreground>\n      </10>\n    </layer>\n  </stage>\n</channel>\r\n"))
 					case strings.HasPrefix(cmd, "BAD"):
 						_, _ = c.Write([]byte("404 ERROR\r\n"))
 					default:
@@ -227,6 +230,19 @@ func TestAMCPClientAndCasparEngineLifecycle(t *testing.T) {
 	ver, err := eng.amcp.Version(ctx)
 	if err != nil || ver != "2.5.1 Stable" {
 		t.Fatalf("Version() = (%q, %v), want (2.5.1 Stable, nil)", ver, err)
+	}
+
+	// Verify back-to-back multi-line 201 INFO OK + VERSION reuse the same socket without desync.
+	infoBody, err := eng.amcp.InfoLayer(ctx, 1, 10)
+	if err != nil || !strings.Contains(infoBody, "</channel>") {
+		t.Fatalf("InfoLayer() = (%q, %v), expected complete multi-line XML", infoBody, err)
+	}
+	snap := parseCasparLayerSnapshot(infoBody)
+	if !snap.HasProgressVal || snap.TimeSec < 3.0 || snap.ClipSec < 120.0 || !snap.HasProducer || snap.Paused {
+		t.Fatalf("unexpected CasparCG 2.5 snapshot parsed: %+v", snap)
+	}
+	if ver2, err := eng.amcp.Version(ctx); err != nil || ver2 != "2.5.1 Stable" {
+		t.Fatalf("subsequent Version() after multi-line 201 INFO failed: (%q, %v)", ver2, err)
 	}
 
 	err = eng.Start(ctx, PlayRequest{

@@ -211,7 +211,7 @@ func CasparCGStreamArgs(out domain.OutputTarget, profile domain.VideoProfile, hl
 	}
 
 	common := fmt.Sprintf(
-		"-codec:v %s -filter:v format=yuv420p -preset:v %s -tune:v zerolatency -b:v %s -maxrate:v %s -bufsize:v %s -g:v %d -keyint_min:v %d -sc_threshold:v 0 -codec:a aac -b:a %s",
+		"-codec:v %s -filter:v format=yuv420p -preset:v %s -tune:v zerolatency -b:v %s -maxrate:v %s -bufsize:v %s -g:v %d -keyint_min:v %d -sc_threshold:v 0 -codec:a aac -filter:a pan=stereo|c0=c0|c1=c1 -b:a %s",
 		vCodec, preset, vBit, vBit, doubleBitrate(vBit), gop, gop, aBit,
 	)
 

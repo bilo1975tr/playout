@@ -194,11 +194,18 @@ func AMCPQuote(s string) string {
 }
 
 func readAMCPResponse(r *bufio.Reader) (AMCPResponse, error) {
-	header, err := r.ReadString('\n')
-	if err != nil {
-		return AMCPResponse{}, err
+	var header string
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			return AMCPResponse{}, err
+		}
+		trimmed := strings.TrimRight(line, "\r\n")
+		if trimmed != "" {
+			header = trimmed
+			break
+		}
 	}
-	header = strings.TrimRight(header, "\r\n")
 	if len(header) < 3 {
 		return AMCPResponse{}, fmt.Errorf("gecersiz AMCP yanit basligi: %q", header)
 	}
@@ -226,7 +233,7 @@ func readAMCPResponse(r *bufio.Reader) (AMCPResponse, error) {
 			resp.Lines = append(resp.Lines, line)
 		}
 	case 201:
-		// Single data line response.
+		// Single data line response OR multi-line XML payload (e.g. CasparCG 2.2-2.5 INFO).
 		line, err := r.ReadString('\n')
 		if err != nil {
 			return resp, err
@@ -234,6 +241,24 @@ func readAMCPResponse(r *bufio.Reader) (AMCPResponse, error) {
 		line = strings.TrimRight(line, "\r\n")
 		if line != "" {
 			resp.Lines = append(resp.Lines, line)
+		}
+		if isXMLChunkStart(line) {
+			rootTag, complete := scanXMLRootCompletion(line, "")
+			for !complete {
+				nextLine, err := r.ReadString('\n')
+				if err != nil {
+					return resp, err
+				}
+				nextTrim := strings.TrimRight(nextLine, "\r\n")
+				if nextTrim == "" {
+					if rootTag == "" {
+						break
+					}
+					continue
+				}
+				resp.Lines = append(resp.Lines, nextTrim)
+				rootTag, complete = scanXMLRootCompletion(nextTrim, rootTag)
+			}
 		}
 	case 400, 500:
 		// Error responses in some CasparCG versions may carry no extra line;
@@ -257,6 +282,57 @@ func readAMCPResponse(r *bufio.Reader) (AMCPResponse, error) {
 		resp.Raw = resp.Header
 	}
 	return resp, nil
+}
+
+func isXMLChunkStart(line string) bool {
+	s := strings.TrimSpace(line)
+	return strings.HasPrefix(s, "<?xml") || (strings.HasPrefix(s, "<") && !strings.HasPrefix(s, "</"))
+}
+
+func scanXMLRootCompletion(line, rootTag string) (string, bool) {
+	s := strings.TrimSpace(line)
+	if rootTag == "" {
+		// Find first opening element name ignoring <?...?> processing instructions and <!...> comments/doctypes.
+		idx := 0
+		for idx < len(s) {
+			lt := strings.IndexByte(s[idx:], '<')
+			if lt < 0 {
+				break
+			}
+			pos := idx + lt
+			if pos+1 >= len(s) {
+				break
+			}
+			next := s[pos+1]
+			if next == '?' || next == '!' || next == '/' {
+				gt := strings.IndexByte(s[pos:], '>')
+				if gt < 0 {
+					break
+				}
+				idx = pos + gt + 1
+				continue
+			}
+			rest := s[pos+1:]
+			end := strings.IndexAny(rest, " \t/>")
+			if end <= 0 {
+				break
+			}
+			rootTag = rest[:end]
+			// Handle single-line self-closing root element (e.g., <channel/> or <layer />).
+			gt := strings.IndexByte(rest, '>')
+			if gt > 0 && rest[gt-1] == '/' {
+				return rootTag, true
+			}
+			break
+		}
+	}
+	if rootTag == "" {
+		return "", false
+	}
+	if strings.Contains(s, "</"+rootTag+">") {
+		return rootTag, true
+	}
+	return rootTag, false
 }
 
 // Version queries CasparCG Server's version string.
