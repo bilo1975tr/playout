@@ -414,6 +414,7 @@ func TestEncodedBusSlowConsumerIsolationAndKeyframeRecovery(t *testing.T) {
 
 	for i := 0; i < 10; i++ {
 		bus.Publish(makeTSPacket(false))
+		time.Sleep(5 * time.Millisecond)
 	}
 	bus.Publish(makeTSPacket(true))
 	bus.Stop()
