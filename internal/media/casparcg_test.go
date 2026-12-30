@@ -160,6 +160,23 @@ func TestDiagnoseCasparExitAndWaitReadyOrExit(t *testing.T) {
 		t.Fatalf("expected stderr context in diagnoseCasparExit, got %q", msg)
 	}
 
+	bannerMsg := diagnoseCasparExit(nil, []string{
+		"[CASPAR] [2026-12-30 15:16:33.702] [fatal]   #######################",
+		"[CASPAR] [2026-12-30 15:16:33.702] [fatal]    UNHANDLED EXCEPTION: ",
+		"[CASPAR] [2026-12-30 15:16:33.702] [fatal]   Adress:0x00007FFA1234",
+		"[CASPAR] [2026-12-30 15:16:33.702] [fatal]   Code:3221225477",
+		"[CASPAR] [2026-12-30 15:16:33.702] [fatal]   Flag:0",
+		"[CASPAR] [2026-12-30 15:16:33.702] [fatal]   Info:0x0",
+		"[CASPAR] [2026-12-30 15:16:33.702] [fatal]    Continuing execution...",
+		"[CASPAR] [2026-12-30 15:16:33.702] [fatal]   #######################",
+	})
+	if strings.Contains(bannerMsg, "###") {
+		t.Fatalf("diagnoseCasparExit must skip decorative # borders, got %q", bannerMsg)
+	}
+	if !strings.Contains(bannerMsg, "Code:3221225477") || !strings.Contains(bannerMsg, "Adress:0x00007FFA1234") {
+		t.Fatalf("expected real exception info from diagnoseCasparExit, got %q", bannerMsg)
+	}
+
 	procDone := make(chan struct{})
 	close(procDone)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -300,5 +317,41 @@ func TestManagedEngineFallbackWhenCasparMissing(t *testing.T) {
 	}
 	if st.FallbackReason == "" {
 		t.Fatalf("expected fallback reason message when CasparCG requested but missing")
+	}
+}
+
+func TestCasparYTBridgeParsingAndArgs(t *testing.T) {
+	dualJSON := `{
+		"is_live": false,
+		"duration": 216.5,
+		"requested_formats": [
+			{"url": "https://rr1.googlevideo.com/v", "http_headers": {"User-Agent": "TestUA/1.0", "Referer": "https://www.youtube.com/"}},
+			{"url": "https://rr1.googlevideo.com/a", "http_headers": {"User-Agent": "TestUA/1.0"}}
+		]
+	}`
+	urls, hdrs, isLive, dur, err := parseYtDlpExtractJSON(dualJSON)
+	if err != nil {
+		t.Fatalf("parseYtDlpExtractJSON dual error: %v", err)
+	}
+	if isLive || dur != 216.5 || len(urls) != 2 {
+		t.Fatalf("unexpected parsed metadata: urls=%d live=%v dur=%v", len(urls), isLive, dur)
+	}
+	args := buildFFmpegBridgeArgs(&ytBridgeStream{urls: urls, headers: hdrs})
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"-user_agent TestUA/1.0",
+		"-reconnect 1",
+		"-map 0:v:0 -map 1:a:0",
+		"-c copy -f matroska pipe:1",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected FFmpeg bridge args to contain %q, got: %s", want, joined)
+		}
+	}
+
+	liveJSON := `{"is_live": true, "url": "https://manifest.googlevideo.com/live.m3u8", "http_headers": {"User-Agent": "LiveUA"}}`
+	lurls, _, liveFlag, ldur, err := parseYtDlpExtractJSON(liveJSON)
+	if err != nil || !liveFlag || ldur != 0 || len(lurls) != 1 {
+		t.Fatalf("unexpected live parse result: urls=%v live=%v dur=%v err=%v", lurls, liveFlag, ldur, err)
 	}
 }

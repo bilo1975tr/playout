@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"bioplayout-go/internal/config"
 	"bioplayout-go/internal/domain"
@@ -43,6 +44,7 @@ type CasparCGEngine struct {
 	caps            domain.MediaCapabilities
 	resolver        SourceResolver
 	ytCache         *ytCache
+	ytBridge        *casparYTBridge
 	amcp            *AMCPClient
 	binaryPath      string
 	configPath      string
@@ -120,6 +122,10 @@ func NewCasparCGEngine(cfg config.MediaConfig) *CasparCGEngine {
 	if absCfg, err := filepath.Abs(cfgPath); err == nil {
 		cfgPath = absCfg
 	}
+	bridge := newCasparYTBridge(cfg.FFmpegBinary, cfg.YtDlpBinary)
+	if binPath != "" {
+		bridge.SetCasparDir(filepath.Dir(binPath))
+	}
 	return &CasparCGEngine{
 		cfg:        cfg,
 		profile:    profile,
@@ -127,6 +133,7 @@ func NewCasparCGEngine(cfg config.MediaConfig) *CasparCGEngine {
 		caps:       caps,
 		resolver:   NewDefaultResolver(cfg.YtDlpBinary),
 		ytCache:    newYTCache(cfg.HLSDir),
+		ytBridge:   bridge,
 		amcp:       NewAMCPClient(amcpAddr),
 		binaryPath: binPath,
 		configPath: cfgPath,
@@ -190,6 +197,9 @@ func (e *CasparCGEngine) RefreshCapabilities() domain.MediaCapabilities {
 
 	e.mu.Lock()
 	e.binaryPath = binPath
+	if e.ytBridge != nil && binPath != "" {
+		e.ytBridge.SetCasparDir(filepath.Dir(binPath))
+	}
 	caps.EngineBackend = fallbackStr(e.cfg.EngineBackend, "auto")
 	e.caps = caps
 	e.mu.Unlock()
@@ -391,20 +401,39 @@ func (e *CasparCGEngine) PrepareNext(source string) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		src, _, _, err := e.resolveForCaspar(ctx, source, false)
-		if err != nil || src == "" {
+		if e.resolver.Classify(source) == KindYouTube {
+			e.mu.Lock()
+			ytBin := e.cfg.YtDlpBinary
+			_, maxH := parseResolutionPair(e.profile.Resolution)
+			e.mu.Unlock()
+			if cached, ok := e.ytCache.Lookup(source, maxH); ok {
+				src := filepath.ToSlash(cached)
+				if err := e.amcp.LoadBG(ctx, casparVideoChannel, casparVideoLayer, src, false, true, 0); err == nil {
+					e.mu.Lock()
+					e.standbyRaw = source
+					e.standbySource = src
+					e.mu.Unlock()
+					log.Printf("[CASPAR] Sonraki YouTube onbellekten on-yuklendi: %s", src)
+				}
+				return
+			}
+			e.ytCache.Prewarm(ytBin, source, maxH)
+			return
+		}
+		resSrc, err := e.resolveForCaspar(ctx, source, false)
+		if err != nil || resSrc.playSrc == "" {
 			return
 		}
 
-		if err := e.amcp.LoadBG(ctx, casparVideoChannel, casparVideoLayer, src, false, true, 0); err != nil {
+		if err := e.amcp.LoadBG(ctx, casparVideoChannel, casparVideoLayer, resSrc.playSrc, false, true, 0); err != nil {
 			log.Printf("[CASPAR] LOADBG uyarisi (%s): %v", source, err)
 			return
 		}
 		e.mu.Lock()
 		e.standbyRaw = source
-		e.standbySource = src
+		e.standbySource = resSrc.playSrc
 		e.mu.Unlock()
-		log.Printf("[CASPAR] Sonraki icerik on-yuklendi (LOADBG AUTO): %s", src)
+		log.Printf("[CASPAR] Sonraki icerik on-yuklendi (LOADBG AUTO): %s", resSrc.playSrc)
 	}()
 }
 
@@ -475,13 +504,16 @@ func (e *CasparCGEngine) Start(ctx context.Context, req PlayRequest) error {
 		}
 	}
 
-	playSrc, isLive, inputDev, err := e.resolveForCaspar(ctx, req.Item.Source, req.UseTestSrc)
+	resSrc, err := e.resolveForCaspar(ctx, req.Item.Source, req.UseTestSrc)
 	if err != nil {
 		e.mu.Lock()
 		e.lastError = err.Error()
 		e.mu.Unlock()
 		return err
 	}
+	playSrc := resSrc.playSrc
+	isLive := resSrc.isLive
+	inputDev := resSrc.inputDev
 
 	if playSrc == "" {
 		// Play clean dark-slate color background behind HTML5 /overlay when failover/testsrc filler is active.
@@ -509,7 +541,7 @@ func (e *CasparCGEngine) Start(ctx context.Context, req PlayRequest) error {
 	}
 
 	seekFrames := 0
-	if !isLive && req.StartOffsetSec > 0.2 {
+	if !isLive && !resSrc.seekableZero && req.StartOffsetSec > 0.2 {
 		seekFrames = int(req.StartOffsetSec * float64(fps))
 	}
 
@@ -526,7 +558,10 @@ func (e *CasparCGEngine) Start(ctx context.Context, req PlayRequest) error {
 		}
 	} else {
 		cmdLabel = fmt.Sprintf("PLAY %d-%d %s", casparVideoChannel, casparVideoLayer, AMCPQuote(playSrc))
-		cmdErr = e.amcp.Play(ctx, casparVideoChannel, casparVideoLayer, playSrc, req.Loop, seekFrames)
+		if resSrc.seekableZero {
+			cmdLabel += " SEEKABLE 0"
+		}
+		cmdErr = e.amcp.PlayWithOptions(ctx, casparVideoChannel, casparVideoLayer, playSrc, req.Loop, seekFrames, resSrc.seekableZero)
 	}
 	if cmdErr != nil {
 		e.mu.Lock()
@@ -556,15 +591,24 @@ func (e *CasparCGEngine) Start(ctx context.Context, req PlayRequest) error {
 	e.mu.Unlock()
 
 	if !e.skipSpawn {
-		go e.monitorPlayback(monCtx, seq, req.Item.ID, req.Loop, isLive)
+		go e.monitorPlayback(monCtx, seq, req.Item.ID, req.Loop, isLive, resSrc.ytToken, resSrc.expectedDur)
 	}
 	return nil
 }
 
-func (e *CasparCGEngine) resolveForCaspar(ctx context.Context, raw string, useTestSrc bool) (playSrc string, isLive bool, inputDev string, err error) {
+type resolvedCasparSource struct {
+	playSrc      string
+	isLive       bool
+	inputDev     string
+	seekableZero bool
+	ytToken      string
+	expectedDur  float64
+}
+
+func (e *CasparCGEngine) resolveForCaspar(ctx context.Context, raw string, useTestSrc bool) (resolvedCasparSource, error) {
 	raw = strings.TrimSpace(raw)
 	if useTestSrc || raw == "" {
-		return "", true, "", nil
+		return resolvedCasparSource{isLive: true}, nil
 	}
 	kind := e.resolver.Classify(raw)
 
@@ -574,42 +618,63 @@ func (e *CasparCGEngine) resolveForCaspar(ctx context.Context, raw string, useTe
 		if abs, absErr := filepath.Abs(p); absErr == nil {
 			p = abs
 		}
-		return filepath.ToSlash(p), false, "", nil
+		return resolvedCasparSource{playSrc: filepath.ToSlash(p)}, nil
 
 	case KindYouTube:
 		e.mu.Lock()
 		ytBin := e.cfg.YtDlpBinary
 		_, maxH := parseResolutionPair(e.profile.Resolution)
+		if e.ytBridge == nil {
+			e.ytBridge = newCasparYTBridge(e.cfg.FFmpegBinary, ytBin)
+		}
+		if e.binaryPath != "" {
+			e.ytBridge.SetCasparDir(filepath.Dir(e.binaryPath))
+		}
+		bridge := e.ytBridge
 		e.mu.Unlock()
+
 		if cached, ok := e.ytCache.Lookup(raw, maxH); ok {
-			return filepath.ToSlash(cached), false, "", nil
+			return resolvedCasparSource{playSrc: filepath.ToSlash(cached)}, nil
 		}
-		// Kick off background cache download so subsequent plays are instant.
+		// Warm local cache in background for future plays while streaming live through loopback HTTP bridge.
 		e.ytCache.Prewarm(ytBin, raw, maxH)
-		res, rerr := e.resolver.Resolve(ctx, raw, false)
-		if rerr != nil {
-			return "", true, "", fmt.Errorf("YouTube kaynağı çözümlenemedi: %w", rerr)
+		streamURL, tok, live, durSec, berr := bridge.RegisterYouTube(ctx, raw, maxH)
+		if berr != nil {
+			return resolvedCasparSource{}, berr
 		}
-		return res.PlayableURL, res.IsLive, "", nil
+		return resolvedCasparSource{
+			playSrc:      streamURL,
+			isLive:       live,
+			seekableZero: true,
+			ytToken:      tok,
+			expectedDur:  durSec,
+		}, nil
 
 	case KindDeckLink, KindSDI:
 		idx := parseDeckLinkIndex(raw)
-		return fmt.Sprintf("DECKLINK %d", idx), true, fmt.Sprintf("decklink://%d", idx), nil
+		return resolvedCasparSource{
+			playSrc:  fmt.Sprintf("DECKLINK %d", idx),
+			isLive:   true,
+			inputDev: fmt.Sprintf("decklink://%d", idx),
+		}, nil
 
 	case KindNDI:
 		name := strings.TrimPrefix(raw, "ndi://")
 		name = strings.TrimPrefix(name, "NDI://")
-		return "NDI " + strings.TrimSpace(name), true, "", nil
+		return resolvedCasparSource{
+			playSrc: "NDI " + strings.TrimSpace(name),
+			isLive:  true,
+		}, nil
 
 	case KindHLS, KindSRT, KindRTMP, KindUDP, KindRTSP, KindHTTP:
-		return raw, true, "", nil
+		return resolvedCasparSource{playSrc: raw, isLive: true}, nil
 
 	default:
 		res, rerr := e.resolver.Resolve(ctx, raw, true)
 		if rerr != nil {
-			return raw, true, "", nil
+			return resolvedCasparSource{playSrc: raw, isLive: true}, nil
 		}
-		return filepath.ToSlash(res.PlayableURL), res.IsLive, "", nil
+		return resolvedCasparSource{playSrc: filepath.ToSlash(res.PlayableURL), isLive: res.IsLive}, nil
 	}
 }
 
@@ -803,6 +868,35 @@ func waitReadyOrExit(ctx context.Context, amcp *AMCPClient, procDone <-chan stru
 	}
 }
 
+func stripCasparLogPrefixes(line string) string {
+	s := strings.TrimSpace(line)
+	for strings.HasPrefix(s, "[") {
+		end := strings.IndexByte(s, ']')
+		if end < 0 {
+			break
+		}
+		s = strings.TrimSpace(s[end+1:])
+	}
+	return s
+}
+
+func isCasparMeaningfulLine(line string) bool {
+	msg := stripCasparLogPrefixes(line)
+	if msg == "" {
+		return false
+	}
+	lowerMsg := strings.ToLower(msg)
+	if lowerMsg == "continuing execution..." || strings.HasPrefix(lowerMsg, "flag:") || strings.HasPrefix(lowerMsg, "info:") {
+		return false
+	}
+	for _, r := range msg {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return true
+		}
+	}
+	return false
+}
+
 func diagnoseCasparExit(exitErr error, stderrLines []string) string {
 	var exitDetail string
 	if exitErr != nil {
@@ -814,23 +908,50 @@ func diagnoseCasparExit(exitErr error, stderrLines []string) string {
 		exitDetail = s
 	}
 
-	var tail string
+	var matchedRev []string
+	var fallbackTail string
 	for i := len(stderrLines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(stderrLines[i])
-		if line == "" {
+		if !isCasparMeaningfulLine(line) {
 			continue
 		}
+		if fallbackTail == "" {
+			fallbackTail = line
+		}
 		lower := strings.ToLower(line)
-		if strings.Contains(lower, "error") || strings.Contains(lower, "fatal") || strings.Contains(lower, "exception") ||
-			strings.Contains(lower, "failed") || strings.Contains(lower, "opengl") || strings.Contains(lower, "not found") ||
-			strings.Contains(lower, "bulunamad") {
-			tail = line
+		isErr := strings.Contains(lower, "unhandled exception") || strings.Contains(lower, "adress:") ||
+			strings.Contains(lower, "address:") || strings.Contains(lower, "code:") ||
+			strings.Contains(lower, "error") || strings.Contains(lower, "fatal") ||
+			strings.Contains(lower, "exception") || strings.Contains(lower, "failed") ||
+			strings.Contains(lower, "opengl") || strings.Contains(lower, "not found") ||
+			strings.Contains(lower, "bulunamad")
+		if isErr {
+			matchedRev = append(matchedRev, line)
+			if len(matchedRev) >= 3 || (!strings.Contains(lower, "code:") && !strings.Contains(lower, "adress:") && !strings.Contains(lower, "address:") && !strings.Contains(lower, "flag:") && !strings.Contains(lower, "info:")) {
+				break
+			}
+		} else if len(matchedRev) > 0 {
 			break
 		}
-		if tail == "" {
-			tail = line
-		}
 	}
+
+	var tail string
+	if len(matchedRev) > 0 {
+		// Reverse matchedRev so details appear in chronological order (e.g. UNHANDLED EXCEPTION -> Adress -> Code).
+		parts := make([]string, 0, len(matchedRev))
+		for i := len(matchedRev) - 1; i >= 0; i-- {
+			msg := stripCasparLogPrefixes(matchedRev[i])
+			if len(matchedRev) == 1 {
+				parts = append(parts, matchedRev[i])
+			} else if msg != "" {
+				parts = append(parts, msg)
+			}
+		}
+		tail = strings.Join(parts, " | ")
+	} else {
+		tail = fallbackTail
+	}
+
 	if tail != "" && exitDetail != "" {
 		return fmt.Sprintf("CasparCG kapandı (%s): %s", exitDetail, tail)
 	}
@@ -958,13 +1079,14 @@ func parseCasparLayerSnapshot(xmlStr string) casparLayerSnapshot {
 	}
 }
 
-func (e *CasparCGEngine) monitorPlayback(ctx context.Context, seq uint64, itemID string, loop, isLive bool) {
+func (e *CasparCGEngine) monitorPlayback(ctx context.Context, seq uint64, itemID string, loop, isLive bool, ytToken string, expectedDur float64) {
 	ticker := time.NewTicker(750 * time.Millisecond)
 	defer ticker.Stop()
 
 	lastProgressKey := ""
 	lastProgressAt := time.Now()
 	seenActive := false
+	var ytEOFAt time.Time
 
 	for {
 		select {
@@ -981,6 +1103,7 @@ func (e *CasparCGEngine) monitorPlayback(ctx context.Context, seq uint64, itemID
 		stallSec := e.stallTimeoutSec
 		onEnded := e.onItemEnded
 		onFailover := e.onFailover
+		bridge := e.ytBridge
 		e.mu.Unlock()
 
 		qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -1003,8 +1126,19 @@ func (e *CasparCGEngine) monitorPlayback(ctx context.Context, seq uint64, itemID
 			lastProgressAt = time.Now()
 		}
 
-		// Detect finite clip EOF (supports both CasparCG 2.5 <time>/<clip> and legacy <frame>/<total>).
+		// Detect finite clip EOF (supports both CasparCG 2.5 <time>/<clip>, legacy <frame>/<total>, and piped YouTube EOF).
 		if !loop && !isLive && seenActive {
+			if ytToken != "" && bridge != nil && bridge.IsStreamEOF(ytToken) {
+				if ytEOFAt.IsZero() {
+					ytEOFAt = time.Now()
+				}
+				if (expectedDur > 0.5 && snap.TimeSec >= expectedDur-0.4) || time.Since(ytEOFAt) >= 2*time.Second {
+					if onEnded != nil {
+						go onEnded(itemID)
+					}
+					return
+				}
+			}
 			if snap.TotalFrames > 0 && snap.Frame >= snap.TotalFrames-1 {
 				if onEnded != nil {
 					go onEnded(itemID)
@@ -1028,8 +1162,14 @@ func (e *CasparCGEngine) monitorPlayback(ctx context.Context, seq uint64, itemID
 		// Stall watchdog (allow sufficient initial stream probe/open window before first active frame).
 		if stallSec > 0 {
 			effectiveStall := time.Duration(stallSec) * time.Second
-			if !seenActive && effectiveStall < 15*time.Second {
-				effectiveStall = 15 * time.Second
+			if !seenActive {
+				minInit := 15 * time.Second
+				if isLive || ytToken != "" {
+					minInit = 25 * time.Second
+				}
+				if effectiveStall < minInit {
+					effectiveStall = minInit
+				}
 			}
 			if time.Since(lastProgressAt) > effectiveStall {
 				e.mu.Lock()
@@ -1149,9 +1289,13 @@ func (e *CasparCGEngine) Stop() error {
 	e.standbyRaw = ""
 	e.standbySource = ""
 	e.activeInputDev = ""
+	bridge := e.ytBridge
 	e.mu.Unlock()
 
 	e.stopProcessLocked()
+	if bridge != nil {
+		bridge.Close()
+	}
 	return nil
 }
 

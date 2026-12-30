@@ -35,14 +35,14 @@ ArchitecturesInstallIn64BitMode=x64compatible
 Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+#define CasparCGDownloadURL "https://casparcg.com/builds/CasparCG%20Server/master/casparcg-server-31b6ef7ec7181832d04d3ca0aa395e502ca62202-windows.zip"
+
 [Types]
 Name: "full"; Description: "Tam kurulum (BIO Playout + CasparCG Server)"
 
 [Components]
 Name: "core"; Description: "BIO Playout ve yardimci araclar (yt-dlp, Deno)"; Types: full; Flags: fixed
-#if DirExists("..\bundle-tools\casparcg")
-Name: "casparcg"; Description: "CasparCG Server + Paylasimli FFmpeg/FFprobe motoru (Basliksiz NDI/SDI/HTML5)"; Types: full; Flags: fixed
-#endif
+Name: "casparcg"; Description: "CasparCG Server + FFmpeg/FFprobe (Kurulumda otomatik indirilir)"; Types: full
 
 [Tasks]
 Name: "desktopicon"; Description: "Masaustu kisayolu olustur"; GroupDescription: "Ek gorevler:"
@@ -71,24 +71,13 @@ Source: "..\bundle-tools\ffmpeg.exe"; DestDir: "{app}\tools"; Flags: ignoreversi
 Source: "..\bundle-tools\ffprobe.exe"; DestDir: "{app}\tools"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\bundle-tools\yt-dlp.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "..\bundle-tools\deno.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
-#if DirExists("..\bundle-tools\casparcg")
-Source: "..\bundle-tools\casparcg\*"; DestDir: "{app}\tools\casparcg"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: casparcg
-#endif
 
 [InstallDelete]
 Type: files; Name: "{app}\tools\NDI6Runtime.exe"
-#if FileExists("..\bundle-tools\casparcg\ffmpeg.exe")
-Type: files; Name: "{app}\tools\ffmpeg.exe"
-Type: files; Name: "{app}\tools\ffprobe.exe"
-#endif
-Type: files; Name: "{app}\tools\casparcg\casparcg.config"
-Type: files; Name: "{app}\tools\casparcg\casparcg.exp"
-Type: files; Name: "{app}\tools\casparcg\casparcg.lib"
-Type: files; Name: "{app}\tools\casparcg\casparcg_auto_restart.bat"
-Type: files; Name: "{app}\tools\casparcg\CHANGELOG.md"
-Type: files; Name: "{app}\tools\casparcg\README.md"
-Type: files; Name: "{app}\tools\casparcg\casparcg-scanner*.exe"
-Type: files; Name: "{app}\tools\casparcg\cg20.fth.*"
+Type: files; Name: "{app}\tools\ffmpeg.exe"; Check: ShouldCleanCasparCGDir
+Type: files; Name: "{app}\tools\ffprobe.exe"; Check: ShouldCleanCasparCGDir
+Type: filesandordirs; Name: "{app}\tools\casparcg"; Check: ShouldCleanCasparCGDir
+Type: filesandordirs; Name: "{app}\data\casparcg\cef_cache"; Check: ShouldCleanCasparCGDir
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "-config configs\config.yaml"; WorkingDir: "{app}"
@@ -98,3 +87,128 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameter
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "-config configs\config.yaml"; WorkingDir: "{app}"; Description: "{#MyAppName} uygulamasini simdi baslat"; Flags: nowait postinstall skipifsilent
+
+[Code]
+var
+  DownloadPage: TDownloadWizardPage;
+  CasparZipReady: Boolean;
+
+function ShouldCleanCasparCGDir: Boolean;
+begin
+  Result := CasparZipReady;
+end;
+
+function OnDownloadProgress(const Url, FileName: String; const Progress, ProgressMax: Int64): Boolean;
+begin
+  if ProgressMax > 0 then
+    Log(Format('Indiriliyor %s: %d / %d', [FileName, Progress, ProgressMax]));
+  Result := True;
+end;
+
+function EscapePS(const S: String): String;
+begin
+  Result := S;
+  StringChangeEx(Result, '''', '''''', True);
+end;
+
+procedure InitializeWizard;
+begin
+  CasparZipReady := False;
+  DownloadPage := CreateDownloadPage(
+    'CasparCG Server Indiriliyor',
+    'Yayin motoru ve FFmpeg/FFprobe bilesenleri indiriliyor...',
+    @OnDownloadProgress
+  );
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  if (CurPageID = wpReady) and WizardIsComponentSelected('casparcg') then begin
+    CasparZipReady := False;
+    DownloadPage.Clear;
+    DownloadPage.Add('{#CasparCGDownloadURL}', 'casparcg-server.zip', '');
+    DownloadPage.Show;
+    try
+      try
+        DownloadPage.Download;
+        CasparZipReady := FileExists(ExpandConstant('{tmp}\casparcg-server.zip'));
+        Result := True;
+      except
+        if DownloadPage.AbortedByUser then begin
+          Log('CasparCG download aborted by user.');
+          Result := False;
+        end else begin
+          SuppressibleMsgBox(
+            'CasparCG Server indirilemedi (' + GetExceptionMessage + '). Kurulum devam edecek; uygulama acildiginda Ayarlar / Cikislar bolumunden tekrar indirebilirsiniz.',
+            mbError, MB_OK, IDOK
+          );
+          Result := True;
+        end;
+      end;
+    finally
+      DownloadPage.Hide;
+    end;
+  end else
+    Result := True;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  if WizardSilent and WizardIsComponentSelected('casparcg') and (not CasparZipReady) then begin
+    try
+      DownloadTemporaryFile('{#CasparCGDownloadURL}', 'casparcg-server.zip', '', @OnDownloadProgress);
+      CasparZipReady := FileExists(ExpandConstant('{tmp}\casparcg-server.zip'));
+    except
+      Log('Silent CasparCG download failed: ' + GetExceptionMessage);
+      CasparZipReady := False;
+    end;
+  end;
+end;
+
+procedure ExtractDownloadedCasparCG;
+var
+  ZipPath, TmpDir, DstDir, PSCommand: String;
+  ResultCode: Integer;
+begin
+  ZipPath := ExpandConstant('{tmp}\casparcg-server.zip');
+  if not FileExists(ZipPath) then
+    Exit;
+
+  TmpDir := ExpandConstant('{tmp}\casparcg-ext');
+  DstDir := ExpandConstant('{app}\tools\casparcg');
+
+  WizardForm.StatusLabel.Caption := 'CasparCG Server arsivi cikartiliyor...';
+  PSCommand :=
+    '$ErrorActionPreference = ''Stop''; ' +
+    '$zip = ''' + EscapePS(ZipPath) + '''; ' +
+    '$tmp = ''' + EscapePS(TmpDir) + '''; ' +
+    '$dst = ''' + EscapePS(DstDir) + '''; ' +
+    'if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }; ' +
+    'Add-Type -AssemblyName System.IO.Compression.FileSystem; ' +
+    '[System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $tmp); ' +
+    '$exe = Get-ChildItem -Path $tmp -Recurse -Filter ''casparcg.exe'' | Select-Object -First 1; ' +
+    'if (-not $exe) { throw ''casparcg.exe bulunamadi'' }; ' +
+    'New-Item -ItemType Directory -Force -Path $dst | Out-Null; ' +
+    'Copy-Item -Path (Join-Path $exe.DirectoryName ''*'') -Destination $dst -Recurse -Force; ' +
+    '@(''casparcg.exp'',''casparcg.lib'',''casparcg.config'',''casparcg_auto_restart.bat'',''CHANGELOG.md'',''README.md'') | ForEach-Object { Remove-Item -Path (Join-Path $dst $_) -Force -ErrorAction SilentlyContinue }; ' +
+    'Get-ChildItem -Path $dst -Filter ''casparcg-scanner*.exe'' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue; ' +
+    'Get-ChildItem -Path $dst -Filter ''cg20.fth.*'' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue; ' +
+    '$loc = Join-Path $dst ''locales''; ' +
+    'if (Test-Path $loc) { Get-ChildItem -Path $loc -File | Where-Object { $_.Name -notin @(''en-US.pak'',''tr.pak'') } | Remove-Item -Force -ErrorAction SilentlyContinue }; ' +
+    'Remove-Item -Path $tmp, $zip -Recurse -Force -ErrorAction SilentlyContinue';
+
+  if Exec('powershell.exe', '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + PSCommand + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then begin
+    if ResultCode <> 0 then
+      Log(Format('CasparCG extraction PowerShell exited with code %d', [ResultCode]))
+    else
+      Log('CasparCG Server extracted cleanly to ' + DstDir);
+  end else
+    Log('Failed to launch PowerShell for CasparCG extraction.');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssPostInstall) and CasparZipReady then
+    ExtractDownloadedCasparCG;
+end;

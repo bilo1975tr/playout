@@ -398,7 +398,7 @@ type xmlCasparTCP struct {
 	Protocol string `xml:"protocol"`
 }
 
-// BuildCasparCGConfigXML generates a strictly headless CasparCG v2.5.x configuration.
+// BuildCasparCGConfigXML generates a strictly headless CasparCG v2.4.x+ configuration.
 // It intentionally omits any <screen> consumer so zero GUI window is ever opened.
 func BuildCasparCGConfigXML(opts CasparCGConfigOptions) (string, error) {
 	port := opts.AMCPPort

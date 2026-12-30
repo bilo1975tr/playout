@@ -16,10 +16,11 @@ import (
 )
 
 const (
-	// Official CasparCG Server GitHub Releases API and verified fallback archive.
-	CasparCGLatestReleaseAPI  = "https://api.github.com/repos/CasparCG/server/releases/latest"
-	OfficialCasparCGFallback  = "https://github.com/CasparCG/server/releases/download/v2.5.1-stable/casparcg-server-v2.5.1-windows.zip"
-	minCasparCGArchiveBytes   = 20 * 1024 * 1024
+	// Verified working CasparCG Server Windows build (includes FFmpeg 8 abuffersink fix).
+	CasparCGLatestReleaseAPI = "https://casparcg.com/builds/CasparCG%20Server/master/casparcg-server-31b6ef7ec7181832d04d3ca0aa395e502ca62202-windows.zip"
+	OfficialCasparCGFallback = "https://casparcg.com/builds/CasparCG%20Server/master/casparcg-server-31b6ef7ec7181832d04d3ca0aa395e502ca62202-windows.zip"
+	casparCGPinnedTag        = "master-31b6ef7"
+	minCasparCGArchiveBytes  = 20 * 1024 * 1024
 )
 
 // CasparCGRuntimeStatus describes CasparCG Server installation status and progress.
@@ -174,14 +175,25 @@ func (i *CasparCGRuntimeInstaller) runInstall() {
 	}
 
 	i.setProgress(85, 0, 0, "CasparCG Server dosyaları çıkarılıyor...")
+	_ = os.RemoveAll(targetDir)
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		i.finish("", fmt.Errorf("CasparCG klasörü oluşturulamadı: %w", err))
+		return
+	}
 	if err := extractCasparCGZip(zipPath, targetDir); err != nil {
 		i.finish("", fmt.Errorf("CasparCG arşivi açılamadı: %w", err))
 		return
 	}
 
-	if DetectCasparCGBinary(i.configuredBinary) == "" {
+	if bin := DetectCasparCGBinary(i.configuredBinary); bin == "" {
 		i.finish("", fmt.Errorf("arşiv açıldı ancak casparcg.exe bulunamadı"))
 		return
+	} else {
+		dir := filepath.Dir(bin)
+		curPath := os.Getenv("PATH")
+		if !strings.Contains(strings.ToLower(curPath), strings.ToLower(dir)) {
+			_ = os.Setenv("PATH", dir+string(os.PathListSeparator)+curPath)
+		}
 	}
 	i.finish("CasparCG Server kuruldu. Yayın motoru arka plan (başsız) modda hazır.", nil)
 }
@@ -215,22 +227,25 @@ func findBundledCasparCGZip() string {
 }
 
 func resolveLatestCasparCGWindowsURL() (string, string) {
+	if strings.HasSuffix(strings.ToLower(CasparCGLatestReleaseAPI), ".zip") {
+		return OfficialCasparCGFallback, casparCGPinnedTag
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, CasparCGLatestReleaseAPI, nil)
 	if err != nil {
-		return OfficialCasparCGFallback, "v2.5.1-stable"
+		return OfficialCasparCGFallback, casparCGPinnedTag
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "BIO-Playout-Installer")
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return OfficialCasparCGFallback, "v2.5.1-stable"
+		return OfficialCasparCGFallback, casparCGPinnedTag
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return OfficialCasparCGFallback, "v2.5.1-stable"
+		return OfficialCasparCGFallback, casparCGPinnedTag
 	}
 
 	var payload struct {
@@ -241,7 +256,7 @@ func resolveLatestCasparCGWindowsURL() (string, string) {
 		} `json:"assets"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 2*1024*1024)).Decode(&payload); err != nil {
-		return OfficialCasparCGFallback, "v2.5.1-stable"
+		return OfficialCasparCGFallback, casparCGPinnedTag
 	}
 	for _, a := range payload.Assets {
 		lower := strings.ToLower(a.Name)
@@ -249,7 +264,7 @@ func resolveLatestCasparCGWindowsURL() (string, string) {
 			return a.BrowserDownloadURL, payload.TagName
 		}
 	}
-	return OfficialCasparCGFallback, "v2.5.1-stable"
+	return OfficialCasparCGFallback, casparCGPinnedTag
 }
 
 func (i *CasparCGRuntimeInstaller) downloadArchive(urlStr, dstPath string) error {

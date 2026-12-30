@@ -112,8 +112,12 @@ func (c *ytCache) Prewarm(ytBin, rawURL string, maxHeight int) {
 		ctx, cancel := context.WithTimeout(context.Background(), dlTimeout)
 		defer cancel()
 
+		ytResolved, rerr := resolveToolBinary(ytBin, "yt-dlp")
+		if rerr != nil {
+			return
+		}
 		formatExpr := fmt.Sprintf("bv*[height<=%d][ext=mp4]+ba[ext=m4a]/bv*[height<=%d]+ba/b[height<=%d]/best", h, h, h)
-		args := append([]string{}, ytDlpRuntimeArgsForBin(ytBin)...)
+		args := append([]string{}, ytDlpRuntimeArgsForBin(ytResolved)...)
 		args = append(args,
 			"--no-playlist",
 			"--no-warnings",
@@ -125,7 +129,7 @@ func (c *ytCache) Prewarm(ytBin, rawURL string, maxHeight int) {
 			"-o", tmpPath,
 			strings.TrimSpace(rawURL),
 		)
-		cmd := exec.CommandContext(ctx, ytBin, args...)
+		cmd := exec.CommandContext(ctx, ytResolved, args...)
 		proc.HideWindow(cmd)
 		if err := cmd.Run(); err != nil {
 			_ = os.Remove(tmpPath)

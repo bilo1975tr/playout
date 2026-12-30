@@ -143,11 +143,11 @@ func ytDlpRuntimeArgsForBin(ytBin string) []string {
 	}
 	var args []string
 	if caps.hasJSRuntime {
-		if p, err := exec.LookPath("deno"); err == nil {
+		if p := findJSRuntimeBinary(ytBin, "deno"); p != "" {
 			args = append(args, "--js-runtimes", "deno:"+p)
-		} else if p, err := exec.LookPath("node"); err == nil {
+		} else if p := findJSRuntimeBinary(ytBin, "node"); p != "" {
 			args = append(args, "--js-runtimes", "node:"+p)
-		} else if p, err := exec.LookPath("bun"); err == nil {
+		} else if p := findJSRuntimeBinary(ytBin, "bun"); p != "" {
 			args = append(args, "--js-runtimes", "bun:"+p)
 		}
 	}
@@ -157,13 +157,31 @@ func ytDlpRuntimeArgsForBin(ytBin string) []string {
 	return args
 }
 
+func findJSRuntimeBinary(ytBin, name string) string {
+	if p, err := exec.LookPath(name); err == nil && p != "" {
+		return p
+	}
+	if ytBin != "" {
+		dir := filepath.Dir(ytBin)
+		for _, cand := range []string{filepath.Join(dir, name+".exe"), filepath.Join(dir, name)} {
+			if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+				return cand
+			}
+		}
+	}
+	if p, err := resolveToolBinary("", name); err == nil && p != "" {
+		return p
+	}
+	return ""
+}
+
 func ytDlpJSArgs(includeRemote bool) []string {
 	var args []string
-	if p, err := exec.LookPath("deno"); err == nil {
+	if p := findJSRuntimeBinary("", "deno"); p != "" {
 		args = append(args, "--js-runtimes", "deno:"+p)
-	} else if p, err := exec.LookPath("node"); err == nil {
+	} else if p := findJSRuntimeBinary("", "node"); p != "" {
 		args = append(args, "--js-runtimes", "node:"+p)
-	} else if p, err := exec.LookPath("bun"); err == nil {
+	} else if p := findJSRuntimeBinary("", "bun"); p != "" {
 		args = append(args, "--js-runtimes", "bun:"+p)
 	}
 	if includeRemote {
@@ -242,7 +260,7 @@ func (r *DefaultResolver) Resolve(ctx context.Context, raw string, capsHasNDI bo
 		}, nil
 
 	case KindYouTube:
-		ytBin, err := exec.LookPath(r.YtDlpBinary)
+		ytBin, err := resolveToolBinary(r.YtDlpBinary, "yt-dlp")
 		if err != nil {
 			return ResolvedSource{}, fmt.Errorf("YouTube/sosyal medya akışı için 'yt-dlp' aracı kurulu değil (%s)", trimmed)
 		}

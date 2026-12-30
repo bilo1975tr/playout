@@ -400,6 +400,11 @@ func (c *AMCPClient) LoadBG(ctx context.Context, channel, layer int, source stri
 
 // Play starts playback immediately on a channel-layer.
 func (c *AMCPClient) Play(ctx context.Context, channel, layer int, source string, loop bool, seekFrames int) error {
+	return c.PlayWithOptions(ctx, channel, layer, source, loop, seekFrames, false)
+}
+
+// PlayWithOptions starts playback immediately on a channel-layer with optional SEEKABLE 0 for streaming HTTP sources.
+func (c *AMCPClient) PlayWithOptions(ctx context.Context, channel, layer int, source string, loop bool, seekFrames int, seekableZero bool) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "PLAY %d-%d %s", channel, layer, AMCPQuote(source))
 	if seekFrames > 0 {
@@ -407,6 +412,9 @@ func (c *AMCPClient) Play(ctx context.Context, channel, layer int, source string
 	}
 	if loop {
 		b.WriteString(" LOOP")
+	}
+	if seekableZero {
+		b.WriteString(" SEEKABLE 0")
 	}
 	resp, err := c.Send(ctx, b.String())
 	if err != nil {
