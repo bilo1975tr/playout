@@ -627,7 +627,8 @@ func (e *CasparCGEngine) ensureServerLocked(ctx context.Context, forceRestart bo
 	logDir := filepath.Join(baseDir, "logs")
 	dataDir := filepath.Join(baseDir, "data")
 	tmplDir := filepath.Join(baseDir, "templates")
-	for _, d := range []string{baseDir, mediaDir, logDir, dataDir, tmplDir} {
+	cefDir := filepath.Join(baseDir, "cef_cache")
+	for _, d := range []string{baseDir, mediaDir, logDir, dataDir, tmplDir, cefDir} {
 		_ = os.MkdirAll(d, 0o755)
 	}
 	if strings.TrimSpace(hlsDir) != "" {

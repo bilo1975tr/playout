@@ -69,6 +69,12 @@ func TestBuildCasparCGConfigXMLIsHeadless(t *testing.T) {
 	if !strings.Contains(outXML, "<video-mode>1080p2500</video-mode>") {
 		t.Fatalf("expected 1080p2500 video mode:\n%s", outXML)
 	}
+	if !strings.Contains(outXML, "<enable-gpu>true</enable-gpu>") {
+		t.Fatalf("expected official <html><enable-gpu>true</enable-gpu>:\n%s", outXML)
+	}
+	if !strings.Contains(outXML, "<auto-deinterlace>interlaced</auto-deinterlace>") {
+		t.Fatalf("expected official <ffmpeg><producer><auto-deinterlace>interlaced</auto-deinterlace>:\n%s", outXML)
+	}
 	if !strings.Contains(outXML, "<name>BIO_PLAYOUT_1</name>") {
 		t.Fatalf("expected NDI consumer:\n%s", outXML)
 	}
@@ -76,7 +82,10 @@ func TestBuildCasparCGConfigXMLIsHeadless(t *testing.T) {
 		t.Fatalf("expected DeckLink device 2:\n%s", outXML)
 	}
 	if !strings.Contains(outXML, "srt://127.0.0.1:9000?mode=listener") {
-		t.Fatalf("expected SRT stream consumer:\n%s", outXML)
+		t.Fatalf("expected ffmpeg SRT consumer:\n%s", outXML)
+	}
+	if !strings.Contains(outXML, "<ffmpeg>") || strings.Contains(outXML, "<stream>") {
+		t.Fatalf("expected official <ffmpeg> consumer tag (not <stream>):\n%s", outXML)
 	}
 	if strings.Contains(outXML, "rtmp://unused") {
 		t.Fatalf("disabled output should not appear in config:\n%s", outXML)

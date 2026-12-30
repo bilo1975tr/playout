@@ -285,8 +285,7 @@ type Server struct {
 	upgrader websocket.Upgrader
 	wsMu     sync.Mutex
 	clients      map[*wsClient]struct{}
-	hlsCache     *hlsCache
-	ndiInstaller    *media.NDIRuntimeInstaller
+	hlsCache        *hlsCache
 	casparInstaller *media.CasparCGRuntimeInstaller
 	studio          *studioStore
 }
@@ -335,10 +334,6 @@ func NewServer(
 		dataDir = filepath.Dir(filepath.Clean(cfg.Storage.PlaylistFile))
 	}
 	s.studio = newStudioStore(dataDir, cfg.Storage.LibraryUploadsDir)
-	s.ndiInstaller = media.NewNDIRuntimeInstaller(func() {
-		sched.RefreshMediaCapabilities()
-		s.Broadcast(sched.Snapshot())
-	})
 	s.casparInstaller = media.NewCasparCGRuntimeInstaller(cfg.Media.CasparCGBinary, func() {
 		sched.RefreshMediaCapabilities()
 		if cfg.Media.EngineBackend == "" || strings.EqualFold(cfg.Media.EngineBackend, "auto") || strings.EqualFold(cfg.Media.EngineBackend, "casparcg") {
@@ -863,21 +858,16 @@ func (s *Server) handleUpdateOutputs(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleNDIStatus(w http.ResponseWriter, _ *http.Request) {
 	caps := s.scheduler.Snapshot().MediaHealth.Capabilities
-	st := s.ndiInstaller.Status(caps.HasNDI, s.scheduler.ActiveNDISenders())
+	activeSenders := s.scheduler.ActiveNDISenders()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"supported":         st.Supported,
-		"available":         st.Available,
-		"has_ffmpeg_ndi":    st.HasFFmpegNDI,
-		"dll_path":          st.DLLPath,
-		"bundled_exe_found": st.BundledExeFound,
-		"installing":        st.Installing,
-		"progress_pct":      st.ProgressPct,
-		"downloaded_bytes":  st.DownloadedBytes,
-		"total_bytes":       st.TotalBytes,
-		"message":           st.Message,
-		"error":             st.Error,
-		"download_url":      st.DownloadURL,
-		"active_senders":    st.ActiveSenders,
+		"supported":         true,
+		"available":         caps.HasCasparCG || caps.HasNDI || caps.HasNDIRuntime,
+		"has_ffmpeg_ndi":    false,
+		"bundled_exe_found": false,
+		"installing":        false,
+		"progress_pct":      100,
+		"message":           "NDI çıkışı CasparCG Server tarafından yerleşik olarak yönetiliyor.",
+		"active_senders":    activeSenders,
 		"sync":              s.scheduler.SyncStatuses(),
 	})
 }
@@ -905,17 +895,12 @@ func (s *Server) handleAVSyncStatus(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func (s *Server) handleNDIInstall(w http.ResponseWriter, r *http.Request) {
-	if !media.IsLocalClientRequest(r) {
-		writeError(w, http.StatusForbidden, "NDI bileşeni kurulumu yalnızca yerel makineden başlatılabilir")
-		return
-	}
-	st, err := s.ndiInstaller.StartInstall()
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusAccepted, st)
+func (s *Server) handleNDIInstall(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"supported": false,
+		"available": s.scheduler.Snapshot().MediaHealth.Capabilities.HasCasparCG,
+		"message":   "Ayrı NDI bileşeni gerekmez; NDI çıkışı CasparCG Server içinde yerleşiktir.",
+	})
 }
 
 func (s *Server) handleCasparCGStatus(w http.ResponseWriter, _ *http.Request) {

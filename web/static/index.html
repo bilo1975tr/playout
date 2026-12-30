@@ -1142,38 +1142,16 @@
           <div id="engine-runtime-panel" class="p-3 rounded bg-[#0E131D] border border-white/10 flex flex-col gap-2">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="min-w-0">
-                <div class="text-xs font-semibold text-white">Yayın Motoru (CasparCG / FFmpeg)</div>
-                <div id="casparcg-runtime-msg" class="text-[11px] text-slate-400">Motor durumu kontrol ediliyor...</div>
+                <div class="text-xs font-semibold text-white">Yayın Motoru — CasparCG Server (Başsız)</div>
+                <div id="casparcg-runtime-msg" class="text-[11px] text-slate-400">CasparCG durumu kontrol ediliyor...</div>
               </div>
-              <div class="flex items-center gap-2 shrink-0">
-                <select id="engine-backend-select" class="field text-xs py-1">
-                  <option value="auto">Otomatik (Önerilen)</option>
-                  <option value="casparcg">CasparCG (Başsız)</option>
-                  <option value="ffmpeg">FFmpeg</option>
-                </select>
-                <button type="button" id="btn-install-casparcg" class="hidden btn btn-primary btn-sm shrink-0">CasparCG Kur</button>
-              </div>
+              <button type="button" id="btn-install-casparcg" class="hidden btn btn-primary btn-sm shrink-0">CasparCG Kur</button>
             </div>
             <div id="casparcg-progress-wrap" class="hidden flex flex-col gap-1">
               <div class="w-full h-1.5 bg-[#090D16] rounded overflow-hidden">
                 <div id="casparcg-progress-bar" class="h-full bg-emerald-500 transition-[width] duration-150" style="width: 0%"></div>
               </div>
               <div id="casparcg-progress-text" class="text-[11px] mono text-slate-400">0%</div>
-            </div>
-          </div>
-          <div id="ndi-runtime-panel" class="p-3 rounded bg-[#0E131D] border border-white/10 flex flex-col gap-2">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="min-w-0">
-                <div class="text-xs font-semibold text-white">NDI için gerekli bileşen (NDI 6 Runtime)</div>
-                <div id="ndi-runtime-msg" class="text-[11px] text-slate-400">Durum kontrol ediliyor...</div>
-              </div>
-              <button type="button" id="btn-install-ndi" class="hidden btn btn-primary btn-sm shrink-0">NDI Bileşenini Kur</button>
-            </div>
-            <div id="ndi-progress-wrap" class="hidden flex flex-col gap-1">
-              <div class="w-full h-1.5 bg-[#090D16] rounded overflow-hidden">
-                <div id="ndi-progress-bar" class="h-full bg-amber-500 transition-[width] duration-150" style="width: 0%"></div>
-              </div>
-              <div id="ndi-progress-text" class="text-[11px] mono text-slate-400">0%</div>
             </div>
           </div>
           <div id="sdi-runtime-panel" class="p-3 rounded bg-[#0E131D] border border-white/10 flex flex-col gap-2">
@@ -1328,10 +1306,10 @@
           </div>
         </div>
 
-        <!-- FFmpeg Console -->
+        <!-- Engine Console -->
         <div class="flex flex-col gap-2">
           <div class="flex items-center justify-between text-xs text-slate-400">
-            <span class="text-sm font-bold text-white">FFmpeg Komut ve Günlük</span>
+            <span class="text-sm font-bold text-white">Yayın Motoru (CasparCG) Komut ve Günlük</span>
             <span id="ff-meta" class="mono">-</span>
           </div>
           <div id="ff-warnings" class="hidden p-2.5 rounded bg-amber-950/60 border border-amber-600/40 text-xs text-amber-200"></div>
@@ -2105,11 +2083,10 @@
       const gpuEncList = Array.isArray(caps.video_encoders) ? caps.video_encoders : [];
       const gpuLabel = gpuEncList.length > 0 ? gpuEncList.join(', ') : 'CPU (libx264)';
       document.getElementById('caps-banner').innerHTML = `
-        <span>FFmpeg: <strong class="${caps.ffmpeg_available ? 'text-emerald-400' : 'text-red-400'}">${caps.ffmpeg_available ? 'Hazır' : 'Yok'}</strong></span>
-        <span>GPU Kodlayıcı: <strong class="${gpuEncList.length > 0 ? 'text-emerald-400' : 'text-slate-300'}">${esc(gpuLabel)}</strong></span>
-        <span>Multi-Output Tee: <strong class="${caps.has_tee_muxer ? 'text-emerald-400' : 'text-amber-400'}">${caps.has_tee_muxer ? 'Aktif' : 'Yok'}</strong></span>
-        <span>NDI SDK: <strong class="${caps.has_ndi || caps.has_ndi_runtime ? 'text-emerald-400' : 'text-amber-400'}">${caps.has_ndi ? 'FFmpeg Native' : (caps.has_ndi_runtime ? 'Runtime PTS' : 'Bridge')}</strong></span>
-        <span>SDI: <strong class="${caps.has_sdi ? 'text-emerald-400' : 'text-slate-400'}">${caps.has_decklink_ffmpeg ? 'DeckLink I/O' : (caps.has_sdi ? 'Capture Hazır' : 'Yok')}</strong></span>
+        <span>CasparCG: <strong class="${caps.has_casparcg ? 'text-emerald-400' : 'text-amber-400'}">${caps.has_casparcg ? 'Hazır (Başsız)' : 'Kurulu değil'}</strong></span>
+        <span>NDI: <strong class="${caps.has_casparcg ? 'text-emerald-400' : 'text-slate-400'}">${caps.has_casparcg ? 'Yerleşik' : 'Bekleniyor'}</strong></span>
+        <span>SDI: <strong class="${caps.has_sdi ? 'text-emerald-400' : 'text-slate-400'}">${caps.has_decklink || caps.has_sdi ? 'DeckLink I/O' : 'Yok'}</strong></span>
+        <span>HTML5 Overlay: <strong class="text-emerald-400">Aktif</strong></span>
         <span>YouTube (yt-dlp): <strong class="${caps.has_yt_dlp ? 'text-emerald-400' : 'text-amber-400'}">${caps.has_yt_dlp ? 'Kurulu' : 'Yok'}</strong></span>`;
 
       if (!profileSyncedOnce && s.video_profile) {
@@ -2334,7 +2311,7 @@
       note.textContent = outputsDirty ? 'Kaydedilmemiş değişiklikler var — "Çıkışları Uygula"ya basın.' : 'HLS, YouTube, Facebook, Twitch, NDI (Ortak PTS), SDI, SRT ve UDP eşzamanlı çalışır.';
       note.className = outputsDirty ? 'text-xs text-amber-400 font-semibold' : 'text-xs text-slate-400';
 
-      const ndiReady = !!(latestState?.media_health?.capabilities?.has_ndi || latestState?.media_health?.capabilities?.has_ndi_runtime);
+      const ndiReady = !!(latestState?.media_health?.capabilities?.has_casparcg || latestState?.media_health?.capabilities?.has_ndi || latestState?.media_health?.capabilities?.has_ndi_runtime);
       const sdiModes = ['auto', '1080p25', '1080p50', '1080i50', '1080p2997', '1080p5994', '720p50', '2160p25'];
       document.getElementById('outputs-list').innerHTML = outputsDraft.map((o, idx) => `
         <div class="py-3 grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
@@ -2347,7 +2324,7 @@
           </label>
           <input data-out-url="${idx}" class="sm:col-span-4 field mono text-xs" value="${esc(o.type === 'sdi' ? (o.device_id || o.url || '') : (o.url || ''))}" placeholder="${o.type === 'sdi' ? 'DeckLink cihaz adı (ör. DeckLink Duo (1))' : 'Hedef URL'}" />
           ${o.type === 'ndi'
-            ? `<input data-out-bridge="${idx}" class="sm:col-span-3 field mono text-xs" value="${esc(o.bridge_url || '')}" placeholder="${ndiReady ? 'Opsiyonel Bridge (boş = ortak PTS NDI)' : 'Bridge URL veya NDI Bileşenini Kur'}" title="${ndiReady ? 'Boş bırakırsanız Stage-2 ortak PTS üzerinden doğrudan ağa NDI yayını verilir' : 'Doğrudan NDI için üstteki NDI Bileşenini Kur düğmesini kullanın veya UDP/SRT köprüsü girin'}" />`
+            ? `<input data-out-bridge="${idx}" class="sm:col-span-3 field mono text-xs" value="${esc(o.bridge_url || '')}" placeholder="Opsiyonel Bridge (boş = CasparCG yerleşik NDI)" title="Boş bırakırsanız CasparCG üzerinden doğrudan ağa NDI yayını verilir" />`
             : o.type === 'sdi'
               ? `<div class="sm:col-span-3 flex gap-1.5">
                   <select data-out-mode="${idx}" class="field text-xs flex-1">
@@ -3417,7 +3394,7 @@
         await apiCall('/api/media/outputs', 'PUT', { outputs: outputsDraft });
         outputsDirty = false;
         renderOutputsList();
-        loadNDIStatus();
+        loadCasparCGStatus();
         if (latestState && ['PLAYING', 'FAILOVER', 'EMERGENCY'].includes(latestState.state)) {
           waitForHLSManifestAndPlay();
         }
@@ -3425,114 +3402,14 @@
       } catch (err) { showToast(err.message, true); }
     };
 
-    let ndiPollTimer = null;
-    function renderNDIStatus(st) {
-      const msgEl = document.getElementById('ndi-runtime-msg');
-      const btn = document.getElementById('btn-install-ndi');
-      const wrap = document.getElementById('ndi-progress-wrap');
-      const bar = document.getElementById('ndi-progress-bar');
-      const pctText = document.getElementById('ndi-progress-text');
-      if (!msgEl || !btn || !wrap) return;
-
-      if (st.has_ffmpeg_ndi) {
-        msgEl.textContent = 'FFmpeg içinde dahili libndi_newtek desteği aktif — doğrudan NDI yayını hazır.';
-        msgEl.className = 'text-[11px] text-emerald-400';
-        btn.classList.add('hidden');
-        wrap.classList.add('hidden');
-        return;
-      }
-      if (st.installing) {
-        msgEl.textContent = st.message || 'NDI için gerekli bileşen kuruluyor...';
-        msgEl.className = 'text-[11px] text-amber-300';
-        btn.classList.remove('hidden');
-        btn.disabled = true;
-        btn.textContent = 'Kuruluyor...';
-        wrap.classList.remove('hidden');
-        const pct = Math.max(2, Math.min(100, Number(st.progress_pct) || 0));
-        bar.style.width = `${pct}%`;
-        pctText.textContent = `${pct}%`;
-        return;
-      }
-      wrap.classList.add('hidden');
-      if (st.available) {
-        const activeTxt = Array.isArray(st.active_senders) && st.active_senders.length
-          ? ` (Aktif yayın: ${st.active_senders.join(', ')})`
-          : '';
-        msgEl.textContent = `Kurulu ve hazır — NDI kutusunu işaretleyip uyguladığınızda doğrudan ağa yayınlanır.${activeTxt}`;
-        msgEl.className = 'text-[11px] text-emerald-400';
-        btn.classList.add('hidden');
-        return;
-      }
-      if (!st.supported) {
-        msgEl.textContent = 'Otomatik NDI Runtime kurulumu yalnızca Windows sürümünde desteklenir. Bridge URL kullanabilirsiniz.';
-        msgEl.className = 'text-[11px] text-slate-400';
-        btn.classList.add('hidden');
-        return;
-      }
-      msgEl.textContent = st.error
-        ? `Hata: ${st.error}`
-        : (st.bundled_exe_found
-          ? 'Kurulu değil. Paketteki NDI 6 Runtime bileşeni tek tıkla kurulmaya hazır.'
-          : 'Kurulu değil. Tek tıkla resmi NDI 6 Runtime indirip kurabilirsiniz.');
-      msgEl.className = st.error ? 'text-[11px] text-red-400' : 'text-[11px] text-amber-300';
-      btn.classList.remove('hidden');
-      btn.disabled = false;
-      btn.textContent = st.error ? 'Tekrar Dene' : 'NDI Bileşenini Kur';
-    }
-
-    async function loadNDIStatus() {
-      try {
-        const st = await apiCall('/api/media/ndi/status');
-        renderNDIStatus(st);
-        if (st.installing && !ndiPollTimer) {
-          ndiPollTimer = setInterval(async () => {
-            try {
-              const cur = await apiCall('/api/media/ndi/status');
-              renderNDIStatus(cur);
-              if (!cur.installing) {
-                clearInterval(ndiPollTimer);
-                ndiPollTimer = null;
-                if (cur.available) {
-                  showToast('NDI için gerekli bileşen kuruldu. Doğrudan NDI çıkışı hazır.');
-                  apiCall('/api/state').then((s) => { renderState(s); renderOutputsList(); }).catch(() => {});
-                } else if (cur.error) {
-                  showToast(cur.error, true);
-                }
-              }
-            } catch {
-              clearInterval(ndiPollTimer);
-              ndiPollTimer = null;
-            }
-          }, 1000);
-        }
-      } catch {}
-    }
-
-    document.getElementById('btn-install-ndi').onclick = async () => {
-      try {
-        const st = await apiCall('/api/media/ndi/install', 'POST', {});
-        renderNDIStatus(st);
-        showToast('NDI bileşeni indirme/kurulumu başlatıldı. Windows yönetici onayı isterse kabul edin.');
-        loadNDIStatus();
-      } catch (err) {
-        showToast(err.message, true);
-        loadNDIStatus();
-      }
-    };
-
     let casparPollTimer = null;
     function renderCasparCGStatus(st) {
       const msgEl = document.getElementById('casparcg-runtime-msg');
-      const sel = document.getElementById('engine-backend-select');
       const btn = document.getElementById('btn-install-casparcg');
       const wrap = document.getElementById('casparcg-progress-wrap');
       const bar = document.getElementById('casparcg-progress-bar');
       const pctText = document.getElementById('casparcg-progress-text');
       if (!msgEl || !btn || !wrap) return;
-
-      const eng = st.engine || {};
-      if (sel && eng.selected_mode) sel.value = eng.selected_mode;
-      const activeLabel = eng.active_backend === 'casparcg' ? 'CasparCG (Başsız)' : 'FFmpeg';
 
       if (st.installing) {
         msgEl.textContent = st.message || 'CasparCG Server indiriliyor / kuruluyor...';
@@ -3549,20 +3426,20 @@
       wrap.classList.add('hidden');
       if (st.available) {
         const ver = st.version ? ` (${st.version})` : '';
-        msgEl.textContent = `Aktif motor: ${activeLabel} · CasparCG hazır${ver} (penceresiz arka plan modu).`;
+        msgEl.textContent = `Hazır${ver} — penceresiz arka plan modu aktif, NDI ve DeckLink yerleşik.`;
         msgEl.className = 'text-[11px] text-emerald-400';
         btn.classList.add('hidden');
         return;
       }
       if (!st.supported) {
-        msgEl.textContent = `Aktif motor: ${activeLabel} · Otomatik CasparCG kurulumu yalnızca Windows için desteklenir.`;
+        msgEl.textContent = 'Otomatik CasparCG kurulumu yalnızca Windows sürümünde desteklenir.';
         msgEl.className = 'text-[11px] text-slate-400';
         btn.classList.add('hidden');
         return;
       }
       msgEl.textContent = st.error
         ? `Hata: ${st.error}`
-        : `Aktif motor: ${activeLabel} · CasparCG kurulu değil (tek tıkla penceresiz arka plan motorunu kurabilirsiniz).`;
+        : 'CasparCG Server kurulu değil. Tek tıkla penceresiz arka plan motorunu kurabilirsiniz.';
       msgEl.className = st.error ? 'text-[11px] text-red-400' : 'text-[11px] text-amber-300';
       btn.classList.remove('hidden');
       btn.disabled = false;
@@ -3605,22 +3482,6 @@
           renderCasparCGStatus(st);
           showToast('CasparCG kurulumu başlatıldı.');
           loadCasparCGStatus();
-        } catch (err) {
-          showToast(err.message, true);
-          loadCasparCGStatus();
-        }
-      };
-    }
-
-    const engineSel = document.getElementById('engine-backend-select');
-    if (engineSel) {
-      engineSel.onchange = async () => {
-        try {
-          const st = await apiCall('/api/media/engine/backend', 'PUT', { mode: engineSel.value });
-          const label = st.active_backend === 'casparcg' ? 'CasparCG (Başsız)' : 'FFmpeg';
-          showToast(st.fallback_reason || `Aktif yayın motoru: ${label}`);
-          loadCasparCGStatus();
-          apiCall('/api/state').then(renderState).catch(() => {});
         } catch (err) {
           showToast(err.message, true);
           loadCasparCGStatus();
@@ -4003,7 +3864,6 @@
     initHLS();
     loadStudioSettings();
     loadTurkeyCatalog();
-    loadNDIStatus();
     loadCasparCGStatus();
     loadUpdateStatus();
     setInterval(loadUpdateStatus, 15 * 1000);

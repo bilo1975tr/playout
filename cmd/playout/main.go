@@ -158,12 +158,20 @@ func main() {
 		}
 	}()
 
-	sched.Start(ctx)
-
 	httpServer := &http.Server{
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+
+	go func() {
+		if err := httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("http server error: %v", err)
+		}
+	}()
+
+	// Start scheduler asynchronously so HTTP server and desktop UI open immediately
+	// even while CasparCG Server initializes in the background.
+	go sched.Start(ctx)
 
 	cwd, _ := os.Getwd()
 	caps := mediaEng.Capabilities()
@@ -184,12 +192,6 @@ func main() {
 	log.Printf("[BOOT] profile: res=%s fps=%d vbit=%s abit=%s codec=%s hw=%s preset=%s aspect=%s overlay_mode=%s stall_timeout=%ds",
 		effProf.Resolution, effProf.FPS, effProf.VideoBitrate, effProf.AudioBitrate,
 		effProf.VideoCodec, effProf.HardwareAccel, effProf.Preset, effProf.AspectMode, cfg.Media.OverlayMode, cfg.Policy.StallTimeoutSec)
-
-	go func() {
-		if err := httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatalf("http server error: %v", err)
-		}
-	}()
 
 	var winTracker appWindowTracker
 	var tray *systemTray

@@ -7,6 +7,8 @@ server:
   listen_addr: ":3000"
 
 media:
+  engine_backend: "casparcg"
+  casparcg_amcp_addr: "127.0.0.1:5250"
   ffmpeg_binary: "ffmpeg"
   yt_dlp_binary: "yt-dlp"
   output_mode: "hls"

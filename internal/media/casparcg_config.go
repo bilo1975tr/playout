@@ -313,14 +313,15 @@ func parseDeckLinkIndex(raw string) int {
 }
 
 type xmlCasparConfig struct {
-	XMLName         xml.Name           `xml:"configuration"`
-	Paths           xmlCasparPaths     `xml:"paths"`
-	LockClearPhrase string             `xml:"lock-clear-phrase"`
-	LogLevel        string             `xml:"log-level"`
-	AutoDeinterlace bool               `xml:"auto-deinterlace"`
-	HTML            xmlCasparHTML      `xml:"html"`
-	Channels        xmlCasparChannels  `xml:"channels"`
-	Controllers     xmlCasparControl   `xml:"controllers"`
+	XMLName         xml.Name          `xml:"configuration"`
+	Paths           xmlCasparPaths    `xml:"paths"`
+	LockClearPhrase string            `xml:"lock-clear-phrase"`
+	LogLevel        string            `xml:"log-level"`
+	FFmpeg          xmlCasparFFmpeg   `xml:"ffmpeg"`
+	HTML            xmlCasparHTML     `xml:"html"`
+	NDI             xmlCasparNDIRoot  `xml:"ndi"`
+	Channels        xmlCasparChannels `xml:"channels"`
+	Controllers     xmlCasparControl  `xml:"controllers"`
 }
 
 type xmlCasparPaths struct {
@@ -330,8 +331,24 @@ type xmlCasparPaths struct {
 	TemplatePath string `xml:"template-path"`
 }
 
+type xmlCasparFFmpeg struct {
+	Producer xmlCasparFFmpegProducer `xml:"producer"`
+}
+
+type xmlCasparFFmpegProducer struct {
+	AutoDeinterlace string `xml:"auto-deinterlace"`
+	Threads         int    `xml:"threads"`
+}
+
 type xmlCasparHTML struct {
-	EnableGPU bool `xml:"enable-gpu,attr"`
+	RemoteDebuggingPort int    `xml:"remote-debugging-port"`
+	EnableGPU           bool   `xml:"enable-gpu"`
+	AngleBackend        string `xml:"angle-backend,omitempty"`
+	CachePath           string `xml:"cache-path,omitempty"`
+}
+
+type xmlCasparNDIRoot struct {
+	AutoLoad bool `xml:"auto-load"`
 }
 
 type xmlCasparChannels struct {
@@ -346,7 +363,7 @@ type xmlCasparChannel struct {
 type xmlCasparConsumers struct {
 	NDI      []xmlCasparNDI      `xml:"ndi,omitempty"`
 	DeckLink []xmlCasparDeckLink `xml:"decklink,omitempty"`
-	Stream   []xmlCasparStream   `xml:"stream,omitempty"`
+	FFmpeg   []xmlCasparStream   `xml:"ffmpeg,omitempty"`
 }
 
 type xmlCasparNDI struct {
@@ -355,12 +372,12 @@ type xmlCasparNDI struct {
 }
 
 type xmlCasparDeckLink struct {
-	Device         int    `xml:"device"`
-	EmbeddedAudio  bool   `xml:"embedded-audio"`
-	Latency        string `xml:"latency"`
-	Keyer          string `xml:"keyer"`
-	KeyOnly        bool   `xml:"key-only"`
-	BufferDepth    int    `xml:"buffer-depth"`
+	Device        int    `xml:"device"`
+	EmbeddedAudio bool   `xml:"embedded-audio"`
+	Latency       string `xml:"latency"`
+	Keyer         string `xml:"keyer"`
+	KeyOnly       bool   `xml:"key-only"`
+	BufferDepth   int    `xml:"buffer-depth"`
 }
 
 type xmlCasparStream struct {
@@ -377,7 +394,7 @@ type xmlCasparTCP struct {
 	Protocol string `xml:"protocol"`
 }
 
-// BuildCasparCGConfigXML generates a strictly headless CasparCG configuration.
+// BuildCasparCGConfigXML generates a strictly headless CasparCG v2.5.x configuration.
 // It intentionally omits any <screen> consumer so zero GUI window is ever opened.
 func BuildCasparCGConfigXML(opts CasparCGConfigOptions) (string, error) {
 	port := opts.AMCPPort
@@ -388,6 +405,12 @@ func BuildCasparCGConfigXML(opts CasparCGConfigOptions) (string, error) {
 	logDir := normalizeCasparDir(opts.LogDir, filepath.Join("data", "casparcg", "logs"))
 	dataDir := normalizeCasparDir(opts.DataDir, filepath.Join("data", "casparcg", "data"))
 	templateDir := normalizeCasparDir(opts.TemplateDir, filepath.Join("data", "casparcg", "templates"))
+	cefCacheDir := normalizeCasparDir(filepath.Join(filepath.Dir(strings.TrimSuffix(dataDir, "/")), "cef_cache"), filepath.Join("data", "casparcg", "cef_cache"))
+
+	deint := "none"
+	if opts.AutoDeint {
+		deint = "interlaced"
+	}
 
 	videoMode := CasparCGVideoMode(opts.Profile.Resolution, opts.Profile.FPS)
 	consumers := xmlCasparConsumers{}
@@ -418,7 +441,7 @@ func BuildCasparCGConfigXML(opts CasparCGConfigOptions) (string, error) {
 			})
 		default:
 			if sc, ok := CasparCGStreamArgs(out, opts.Profile, opts.HLSDir); ok {
-				consumers.Stream = append(consumers.Stream, xmlCasparStream{
+				consumers.FFmpeg = append(consumers.FFmpeg, xmlCasparStream{
 					Path: sc.Path,
 					Args: sc.Args,
 				})
@@ -435,9 +458,20 @@ func BuildCasparCGConfigXML(opts CasparCGConfigOptions) (string, error) {
 		},
 		LockClearPhrase: "bioplayout-lock",
 		LogLevel:        "info",
-		AutoDeinterlace: opts.AutoDeint,
+		FFmpeg: xmlCasparFFmpeg{
+			Producer: xmlCasparFFmpegProducer{
+				AutoDeinterlace: deint,
+				Threads:         4,
+			},
+		},
 		HTML: xmlCasparHTML{
-			EnableGPU: opts.EnableGPUHTML,
+			RemoteDebuggingPort: 0,
+			EnableGPU:           opts.EnableGPUHTML,
+			AngleBackend:        "d3d11",
+			CachePath:           cefCacheDir,
+		},
+		NDI: xmlCasparNDIRoot{
+			AutoLoad: false,
 		},
 		Channels: xmlCasparChannels{
 			Channel: []xmlCasparChannel{

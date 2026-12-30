@@ -36,17 +36,14 @@ Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Types]
-Name: "full"; Description: "Tam kurulum (CasparCG ve NDI dahil)"
-Name: "compact"; Description: "Standart kurulum (yalnizca FFmpeg)"
+Name: "full"; Description: "Tam kurulum (CasparCG Server dahil)"
+Name: "compact"; Description: "Standart kurulum"
 Name: "custom"; Description: "Ozel kurulum"; Flags: iscustom
 
 [Components]
-Name: "core"; Description: "BIO Playout ve temel yayin araclari (FFmpeg, FFprobe, yt-dlp, Deno)"; Types: full compact custom; Flags: fixed
+Name: "core"; Description: "BIO Playout ve yardimci araclar (yt-dlp, Deno, FFprobe)"; Types: full compact custom; Flags: fixed
 #if DirExists("..\bundle-tools\casparcg")
-Name: "casparcg"; Description: "CasparCG Server (Basliksiz profesyonel yayin motoru - ek pencere acilmaz)"; Types: full
-#endif
-#if FileExists("..\bundle-tools\NDI6Runtime.exe")
-Name: "ndi"; Description: "NDI icin gerekli bilesen (NDI 6 Runtime - dogrudan ag yayini)"; Types: full
+Name: "casparcg"; Description: "CasparCG Server (Basliksiz profesyonel yayin motoru - NDI/SDI/HTML5 dahil)"; Types: full
 #endif
 
 [Tasks]
@@ -66,6 +63,7 @@ Name: "{app}\data\casparcg"
 Name: "{app}\data\casparcg\logs"
 Name: "{app}\data\casparcg\data"
 Name: "{app}\data\casparcg\templates"
+Name: "{app}\data\casparcg\cef_cache"
 
 [Files]
 Source: "..\dist\BioPlayout.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -78,9 +76,6 @@ Source: "..\bundle-tools\deno.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
 #if DirExists("..\bundle-tools\casparcg")
 Source: "..\bundle-tools\casparcg\*"; DestDir: "{app}\tools\casparcg"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: casparcg
 #endif
-#if FileExists("..\bundle-tools\NDI6Runtime.exe")
-Source: "..\bundle-tools\NDI6Runtime.exe"; DestDir: "{app}\tools"; Flags: ignoreversion; Components: ndi
-#endif
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "-config configs\config.yaml"; WorkingDir: "{app}"
@@ -89,7 +84,4 @@ Name: "{group}\{#MyAppName} Kaldir"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "-config configs\config.yaml"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-#if FileExists("..\bundle-tools\NDI6Runtime.exe")
-Filename: "{app}\tools\NDI6Runtime.exe"; Parameters: "/SP- /VERYSILENT /SUPPRESSMSGBOXES /NORESTART"; StatusMsg: "NDI icin gerekli bilesen (NDI 6 Runtime) kuruluyor..."; Flags: waituntilterminated runhidden skipifdoesntexist; Components: ndi
-#endif
 Filename: "{app}\{#MyAppExeName}"; Parameters: "-config configs\config.yaml"; WorkingDir: "{app}"; Description: "{#MyAppName} uygulamasini simdi baslat"; Flags: nowait postinstall skipifsilent
