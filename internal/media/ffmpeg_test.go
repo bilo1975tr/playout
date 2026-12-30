@@ -412,16 +412,18 @@ func TestExternalHLSM3U8RealtimePacingAndPTSReset(t *testing.T) {
 		},
 	})
 
+	// 1) VOD HLS (#EXT-X-ENDLIST) keeps -re pacing and PTS reset
 	feederArgs, err := eng.BuildFeederArgs(PlayRequest{
 		Item: domain.PlaylistItem{
-			ID:        "ext-hls-1",
-			Title:     "Harici M3U8 Yayını",
-			Source:    "https://cdn.example.com/live/channel.m3u8",
+			ID:        "ext-hls-vod",
+			Title:     "Harici VOD M3U8",
+			Source:    "https://cdn.example.com/vod/video.m3u8",
 			MediaType: domain.MediaTypeLive,
 		},
+		HLSLive: false,
 	}, 0.1)
 	if err != nil {
-		t.Fatalf("BuildFeederArgs failed: %v", err)
+		t.Fatalf("BuildFeederArgs (VOD HLS) failed: %v", err)
 	}
 	fJoined := strings.Join(feederArgs, " ")
 	for _, want := range []string{
@@ -432,12 +434,59 @@ func TestExternalHLSM3U8RealtimePacingAndPTSReset(t *testing.T) {
 		"-tune zerolatency",
 	} {
 		if !strings.Contains(fJoined, want) {
-			t.Errorf("expected HLS feeder args to contain %q, got: %s", want, fJoined)
+			t.Errorf("expected VOD HLS feeder args to contain %q, got: %s", want, fJoined)
 		}
 	}
 	for _, forbid := range []string{"-reconnect_streamed", "-rw_timeout", "-http_persistent", "-thread_queue_size"} {
 		if strings.Contains(fJoined, forbid) {
 			t.Errorf("did not expect HLS feeder args to contain %q, got: %s", forbid, fJoined)
+		}
+	}
+
+	// 2) Live HLS fallback proxy omits -re and independent setpts/asetpts resets
+	liveArgs, err := eng.BuildFeederArgs(PlayRequest{
+		Item: domain.PlaylistItem{
+			ID:        "ext-hls-live",
+			Title:     "Harici Canli M3U8",
+			Source:    "https://cdn.example.com/live/channel.m3u8",
+			MediaType: domain.MediaTypeLive,
+		},
+		HLSLive: true,
+	}, 0.1)
+	if err != nil {
+		t.Fatalf("BuildFeederArgs (live HLS) failed: %v", err)
+	}
+	liveJoined := strings.Join(liveArgs, " ")
+	for _, forbid := range []string{"-re ", "setpts=PTS-STARTPTS", "asetpts=PTS-STARTPTS", "first_pts=0"} {
+		if strings.Contains(liveJoined, forbid) {
+			t.Errorf("did not expect live HLS feeder args to contain %q, got: %s", forbid, liveJoined)
+		}
+	}
+
+	// 3) Live HLS direct Go MPEG-TS puller with matching profile uses -c:v copy and no -re / -f hls
+	directArgs, err := eng.BuildFeederArgs(PlayRequest{
+		Item: domain.PlaylistItem{
+			ID:        "ext-hls-direct",
+			Title:     "TRT Turk Canli",
+			Source:    "pipe:0",
+			MediaType: domain.MediaTypeLive,
+		},
+		HLSLive:         true,
+		HLSDirectPipe:   true,
+		HLSCanVideoCopy: true,
+	}, 42.5)
+	if err != nil {
+		t.Fatalf("BuildFeederArgs (direct live HLS) failed: %v", err)
+	}
+	dJoined := strings.Join(directArgs, " ")
+	for _, want := range []string{"-f mpegts -i pipe:0", "-c:v copy", "-output_ts_offset 42.500"} {
+		if !strings.Contains(dJoined, want) {
+			t.Errorf("expected direct live HLS args to contain %q, got: %s", want, dJoined)
+		}
+	}
+	for _, forbid := range []string{"-re ", "-f hls", "setpts=PTS-STARTPTS", "asetpts=PTS-STARTPTS"} {
+		if strings.Contains(dJoined, forbid) {
+			t.Errorf("did not expect direct live HLS args to contain %q, got: %s", forbid, dJoined)
 		}
 	}
 

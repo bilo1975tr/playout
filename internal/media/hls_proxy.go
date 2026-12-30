@@ -68,10 +68,10 @@ var allowedHLSProxyExts = map[string]bool{
 
 const (
 	maxHLSSessionEntries = 2048
-	maxPrefetchEntries   = 6
-	maxPrefetchSegBytes  = 8 * 1024 * 1024
-	maxPrefetchTTL       = 35 * time.Second
-	prefetchWorkers      = 2
+	maxPrefetchEntries   = 10
+	maxPrefetchSegBytes  = 24 * 1024 * 1024
+	maxPrefetchTTL       = 45 * time.Second
+	prefetchWorkers      = 3
 )
 
 type cachedHLSSegment struct {
@@ -118,7 +118,7 @@ func newHLSSessionForProfile(rootURL string, targetW, targetH int) *hlsSession {
 		cancel:       cancel,
 		segCache:     make(map[string]*cachedHLSSegment, maxPrefetchEntries+1),
 		inflight:     make(map[string]chan struct{}, maxPrefetchEntries+1),
-		prefetchQ:    make(chan string, 12),
+		prefetchQ:    make(chan string, 24),
 	}
 }
 
@@ -563,16 +563,31 @@ func (p *hlsProxy) handleRequest(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusPartialContent
 		}
 		w.WriteHeader(status)
-		copied, copyErr := io.Copy(w, resp.Body)
+		var cacheBuf bytes.Buffer
+		shouldCache := status == http.StatusOK && !strings.HasSuffix(lowerAction, ".key")
+		var reader io.Reader = resp.Body
+		if shouldCache {
+			reader = io.TeeReader(resp.Body, &limitedWriter{buf: &cacheBuf, limit: maxPrefetchSegBytes})
+		}
+		copied, copyErr := io.Copy(w, reader)
 		dur := time.Since(reqStart)
 		if copyErr != nil {
 			if r.Context().Err() == nil && !isExpectedConnClose(copyErr) {
 				log.Printf("[HLS-PROXY] Segment aktarma hatasi: sid=%s action=%s bytes=%d elapsed=%v err=%v",
 					sid, action, copied, dur.Round(time.Millisecond), copyErr)
 			}
-		} else if dur > 400*time.Millisecond {
-			log.Printf("[HLS-PROXY] YAVAS segment (cache=MISS): sid=%s action=%s status=%d bytes=%d elapsed=%v url=%s",
-				sid, action, status, copied, dur.Round(time.Millisecond), redactLogURL(targetURL))
+		} else {
+			if shouldCache && copied > 0 && copied <= maxPrefetchSegBytes && cacheBuf.Len() == int(copied) {
+				cacheCT := w.Header().Get("Content-Type")
+				if cacheCT == "" {
+					cacheCT = "video/mp2t"
+				}
+				sess.putCachedSegment(targetURL, cacheCT, cacheBuf.Bytes())
+			}
+			if dur > 400*time.Millisecond {
+				log.Printf("[HLS-PROXY] YAVAS segment (cache=MISS): sid=%s action=%s status=%d bytes=%d elapsed=%v url=%s",
+					sid, action, status, copied, dur.Round(time.Millisecond), redactLogURL(targetURL))
+			}
 		}
 		return
 	}
@@ -625,9 +640,9 @@ func (p *hlsProxy) handleRequest(w http.ResponseWriter, r *http.Request) {
 		}
 		rewritten, segURLs := rewriteM3U8PlaylistWithSegments(string(cleanBody), finalBase, p.baseURL, sid, sess)
 		rewritten = strings.TrimLeft(rewritten, "\r\n\t ")
-		// Prefetch the newest 3 segments in parallel so slow CDNs never stall Stage-1 playback.
+		// Prefetch the newest 4 segments in parallel so slow CDNs never stall Stage-1 playback.
 		if len(segURLs) > 0 {
-			start := len(segURLs) - 3
+			start := len(segURLs) - 4
 			if start < 0 {
 				start = 0
 			}
@@ -983,3 +998,20 @@ func filterHLSMasterVariants(lines []string, targetW, targetH int) []string {
 	return filtered
 }
 
+type limitedWriter struct {
+	buf      *bytes.Buffer
+	limit    int
+	overflow bool
+}
+
+func (w *limitedWriter) Write(p []byte) (int, error) {
+	if !w.overflow {
+		if w.buf.Len()+len(p) <= w.limit {
+			_, _ = w.buf.Write(p)
+		} else {
+			w.overflow = true
+			w.buf.Reset()
+		}
+	}
+	return len(p), nil
+}
