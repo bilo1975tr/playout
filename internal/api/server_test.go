@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"bioplayout-go/internal/ai"
 	"bioplayout-go/internal/config"
@@ -81,20 +82,51 @@ func TestAPIEndpointsEndToEnd(t *testing.T) {
 	}
 
 	// 2. Reject invalid RTÜK lower_third > 10s, accept 90s video_audio spot
-	badPSA := bytes.NewBufferString(`{"law_no":4207,"institution":"Bakanlık","title":"Uzun Alt Bant","media_type":"lower_third","lower_third_text":"Test","duration_sec":15,"start_date":"2026-01-01T00:00:00Z","end_date":"2027-01-01T00:00:00Z","active":true}`)
-	req = httptest.NewRequest(http.MethodPost, "/api/psa", badPSA)
+	now := time.Now().UTC()
+	psaStart := now.Add(-time.Hour).Format(time.RFC3339)
+	psaEnd := now.Add(365 * 24 * time.Hour).Format(time.RFC3339)
+
+	badPSABody, _ := json.Marshal(map[string]any{
+		"law_no":           4207,
+		"institution":      "Bakanlık",
+		"title":            "Uzun Alt Bant",
+		"media_type":       "lower_third",
+		"lower_third_text": "Test",
+		"duration_sec":     15,
+		"start_date":       psaStart,
+		"end_date":         psaEnd,
+		"active":           true,
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/psa", bytes.NewReader(badPSABody))
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("expected 422 on >10s lower_third PSA, got %d", rec.Code)
 	}
 
-	longPSA := bytes.NewBufferString(`{"law_no":6112,"institution":"Bakanlık","title":"90sn Spot","media_type":"video_audio","source_path":"a.mp4","duration_sec":90,"start_date":"2026-01-01T00:00:00Z","end_date":"2027-01-01T00:00:00Z","active":true}`)
-	req = httptest.NewRequest(http.MethodPost, "/api/psa", longPSA)
+	longPSABody, _ := json.Marshal(map[string]any{
+		"law_no":       6112,
+		"institution":  "Bakanlık",
+		"title":        "90sn Spot",
+		"media_type":   "video_audio",
+		"source_path":  "a.mp4",
+		"duration_sec": 90,
+		"start_date":   psaStart,
+		"end_date":     psaEnd,
+		"active":       true,
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/psa", bytes.NewReader(longPSABody))
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("expected 201 on 90s video_audio PSA, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var savedPSA domain.PSACampaign
+	if err := json.Unmarshal(rec.Body.Bytes(), &savedPSA); err != nil {
+		t.Fatalf("decode saved PSA: %v", err)
+	}
+	if !savedPSA.Active || savedPSA.Status != "approved" {
+		t.Fatalf("expected active approved PSA, got active=%v status=%q", savedPSA.Active, savedPSA.Status)
 	}
 
 	// 3. Trigger lower third
@@ -264,7 +296,8 @@ func TestAPIEndpointsEndToEnd(t *testing.T) {
 		}
 	}
 	if filmID != "" {
-		splitReq := httptest.NewRequest(http.MethodPost, "/api/playlist/split-psa-break/"+filmID, bytes.NewBufferString(`{}`))
+		splitBody, _ := json.Marshal(map[string]string{"campaign_id": savedPSA.ID})
+		splitReq := httptest.NewRequest(http.MethodPost, "/api/playlist/split-psa-break/"+filmID, bytes.NewReader(splitBody))
 		rec = httptest.NewRecorder()
 		h.ServeHTTP(rec, splitReq)
 		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"split_part_label"`) || !strings.Contains(rec.Body.String(), "Devam") {
