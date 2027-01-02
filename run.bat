@@ -1,17 +1,17 @@
 @echo off
 chcp 65001 >nul
 setlocal enabledelayedexpansion
-title BIO Playout (Go + FFmpeg) - Otomatik Kurulum ve Baslatici
+title BIO Playout (Go + CasparCG) - Otomatik Kurulum ve Baslatici
 
 cd /d "%~dp0"
 
 echo ============================================================
-echo   BIO Playout - Go + FFmpeg Yayin Otomasyonu Baslatiliyor
+echo   BIO Playout - Go + CasparCG Yayin Otomasyonu Baslatiliyor
 echo ============================================================
 echo.
 
 :: Calisma klasorlerini olustur
-for %%D in ("bin" "tools" "data" "data\hls" "data\media" "data\rtuk_quarantine" "data\rtuk_spots") do (
+for %%D in ("bin" "tools" "tools\casparcg" "data" "data\hls" "data\media" "data\rtuk_quarantine" "data\rtuk_spots" "data\casparcg" "data\casparcg\logs" "data\casparcg\data" "data\casparcg\templates" "data\casparcg\cef_cache") do (
     if not exist "%%~D" mkdir "%%~D"
 )
 
@@ -48,38 +48,106 @@ if %errorlevel% neq 0 (
     for /f "tokens=*" %%v in ('go version') do echo [OK] %%v
 )
 
-:: 2. FFMPEG + FFPROBE KONTROL VE OTOMATIK INDIRME (tools\ffmpeg veya C:\ffmpeg)
+:: 2. CASPARCG SERVER KONTROL VE OTOMATIK INDIRME (Setup ile birebir ayni URL - FFmpeg 8 abuffersink duzeltmeli master-31b6ef7)
+set "PATH=%~dp0tools;%~dp0tools\casparcg;%PATH%"
+set "CASPAR_TAG=master-31b6ef7"
+set "CASPAR_MARKER=%~dp0tools\casparcg\.bio_caspar_build"
+set "CASPAR_URL=https://casparcg.com/builds/CasparCG%%20Server/master/casparcg-server-31b6ef7ec7181832d04d3ca0aa395e502ca62202-windows.zip"
+set "CASPAR_ZIP=tools\casparcg-server-windows.zip"
+set "CASPARCG_OK=0"
+if exist "C:\CasparCG\casparcg.exe" set "CASPARCG_OK=1"
+if exist "C:\Program Files\CasparCG\casparcg.exe" set "CASPARCG_OK=1"
+if exist "%~dp0tools\casparcg\casparcg.exe" (
+    if exist "%CASPAR_MARKER%" (
+        set /p CUR_CASPAR_TAG=<"%CASPAR_MARKER%"
+        if "!CUR_CASPAR_TAG!"=="%CASPAR_TAG%" set "CASPARCG_OK=1"
+    )
+)
+if "!CASPARCG_OK!"=="1" goto :casparcg_ready
+
+if exist "%~dp0tools\casparcg\casparcg.exe" (
+    echo [!] CasparCG eski/uyumsuz surum tespit edildi; setup surumu ^(%CASPAR_TAG%^) indiriliyor...
+) else (
+    echo [!] CasparCG Server bulunamadi. Setup surumu ^(%CASPAR_TAG%^) indiriliyor...
+)
+
+where curl.exe >nul 2>&1
+if %errorlevel% equ 0 (
+    curl.exe -fSL --http1.1 -C - --retry 5 --retry-delay 2 --connect-timeout 20 -o "%CASPAR_ZIP%" "%CASPAR_URL%"
+    if errorlevel 1 if exist "%CASPAR_ZIP%" del /f /q "%CASPAR_ZIP%" >nul 2>&1
+)
+if exist "%CASPAR_ZIP%" goto :casparcg_extract
+
+echo [*] Alternatif indirici deneniyor ^(BITS / WebClient^)...
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+    "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; " ^
+    "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; " ^
+    "try { Start-BitsTransfer -Source '%CASPAR_URL%' -Destination '%CASPAR_ZIP%'; } catch { " ^
+    "  try { (New-Object Net.WebClient).DownloadFile('%CASPAR_URL%', '%CASPAR_ZIP%'); } catch { " ^
+    "    Write-Host ('[UYARI] CasparCG indirilemedi: ' + $_.Exception.Message); " ^
+    "    if (Test-Path '%CASPAR_ZIP%') { Remove-Item '%CASPAR_ZIP%' -Force } " ^
+    "  } " ^
+    "}"
+
+:casparcg_extract
+if not exist "%CASPAR_ZIP%" goto :casparcg_ready
+
+echo [*] CasparCG arsivi dogrulaniyor ve cikartiliyor...
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+    "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; " ^
+    "Add-Type -AssemblyName System.IO.Compression.FileSystem; " ^
+    "$zip = '%CASPAR_ZIP%'; $tmp = 'tools\casparcg_tmp'; $dst = 'tools\casparcg'; " ^
+    "try { " ^
+    "  $fs = [IO.File]::OpenRead($zip); $sig = New-Object byte[] 2; [void]$fs.Read($sig,0,2); $len = $fs.Length; $fs.Close(); " ^
+    "  if ($sig[0] -ne 0x50 -or $sig[1] -ne 0x4B -or $len -lt 20971520) { throw ('Gecersiz veya eksik ZIP dosyasi (' + $len + ' bayt).') }; " ^
+    "  $arch = [IO.Compression.ZipFile]::OpenRead($zip); $arch.Dispose(); " ^
+    "  if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }; " ^
+    "  [IO.Compression.ZipFile]::ExtractToDirectory($zip, $tmp); " ^
+    "  $exe = Get-ChildItem -Path $tmp -Filter 'casparcg.exe' -Recurse | Select-Object -First 1; " ^
+    "  if (-not $exe) { throw 'Arsivde casparcg.exe bulunamadi.' }; " ^
+    "  if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }; " ^
+    "  New-Item -ItemType Directory -Path $dst -Force | Out-Null; " ^
+    "  Copy-Item -Path (Join-Path $exe.Directory.FullName '*') -Destination $dst -Recurse -Force; " ^
+    "  @('casparcg.exp','casparcg.lib','casparcg.config','casparcg_auto_restart.bat','CHANGELOG.md','README.md') | ForEach-Object { Remove-Item -Path (Join-Path $dst $_) -Force -ErrorAction SilentlyContinue }; " ^
+    "  Get-ChildItem -Path $dst -Filter 'casparcg-scanner*.exe' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue; " ^
+    "  Get-ChildItem -Path $dst -Filter 'cg20.fth.*' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue; " ^
+    "  $loc = Join-Path $dst 'locales'; " ^
+    "  if (Test-Path $loc) { Get-ChildItem -Path $loc -File | Where-Object { $_.Name -notin @('en-US.pak','tr.pak') } | Remove-Item -Force -ErrorAction SilentlyContinue }; " ^
+    "  Set-Content -Path (Join-Path $dst '.bio_caspar_build') -Value '%CASPAR_TAG%' -NoNewline; " ^
+    "} catch { " ^
+    "  Write-Host ('[UYARI] CasparCG kurulamadi: ' + $_.Exception.Message); " ^
+    "} finally { " ^
+    "  Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue; " ^
+    "  Remove-Item $zip -Force -ErrorAction SilentlyContinue; " ^
+    "}"
+if exist "%~dp0tools\casparcg\casparcg.exe" if exist "%CASPAR_MARKER%" set "CASPARCG_OK=1"
+
+:casparcg_ready
+if "!CASPARCG_OK!"=="1" (
+    echo [OK] CasparCG Server hazir ^(%CASPAR_TAG%^).
+) else (
+    echo [UYARI] CasparCG Server kurulamadi. Paneldeki Cikislar sekmesinden tekrar kurabilirsiniz.
+)
+
+:: 2b. FFMPEG + FFPROBE KONTROLU (Harici indirme yapilmaz; CasparCG veya sistem PATH kullanilir)
 where ffmpeg >nul 2>&1
 if %errorlevel% neq 0 (
     for /f "delims=" %%i in ('dir /s /b /ad "%~dp0tools\ffmpeg\*bin" 2^>nul') do set "FFMPEG_BIN=%%i"
     if not defined FFMPEG_BIN (
         for /f "delims=" %%i in ('dir /s /b /ad "C:\ffmpeg\*bin" 2^>nul') do set "FFMPEG_BIN=%%i"
     )
-    if not defined FFMPEG_BIN (
-        echo [!] FFmpeg / FFprobe bulunamadi. Otomatik indiriliyor...
-        powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; " ^
-            "Invoke-WebRequest -UseBasicParsing -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile 'tools\ffmpeg.zip'; " ^
-            "Expand-Archive -Path 'tools\ffmpeg.zip' -DestinationPath 'tools\ffmpeg' -Force; " ^
-            "Remove-Item 'tools\ffmpeg.zip' -Force"
-        for /f "delims=" %%i in ('dir /s /b /ad "%~dp0tools\ffmpeg\*bin" 2^>nul') do set "FFMPEG_BIN=%%i"
-    )
     if defined FFMPEG_BIN (
         set "PATH=!FFMPEG_BIN!;%PATH%"
     )
 )
-
 where ffmpeg >nul 2>&1
 if %errorlevel% equ 0 (
     echo [OK] FFmpeg ve FFprobe hazir.
 ) else (
-    echo [HATA] FFmpeg kurulumu basarisiz oldu. Internet baglantinizi kontrol edin.
-    pause
-    exit /b 1
+    echo [UYARI] FFmpeg bulunamadi. CasparCG paketi veya sistem FFmpeg kullanilacaktir.
 )
 
 :: 3. YT-DLP KONTROL VE OTOMATIK INDIRME (YouTube / Canli URL destegi icin)
-set "PATH=%~dp0tools;%PATH%"
 where yt-dlp >nul 2>&1
 if %errorlevel% neq 0 (
     echo [!] yt-dlp indiriliyor ^(YouTube ve canli yayin URL girisleri icin^)...
@@ -121,7 +189,7 @@ if %errorlevel% neq 0 (
 )
 echo [OK] Derleme tamamlandi: bin\playout.exe
 
-:: 5. TARAYICIYI OTOMATIK AC VE SUNUCUYU BASLAT
+:: 5. SUNUCUYU BASLAT (Uygulama penceresi bin\playout.exe tarafindan tek olarak acilir)
 echo.
 echo ============================================================
 echo   Panel:   http://localhost:3000/
@@ -130,7 +198,6 @@ echo   Kapatmak icin bu pencerede Ctrl+C tuslayin.
 echo ============================================================
 echo.
 
-start "" /b cmd /c "timeout /t 3 /nobreak >nul && start http://localhost:3000/"
 "bin\playout.exe" -config configs\config.yaml
 
 echo.

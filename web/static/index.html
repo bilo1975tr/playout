@@ -207,7 +207,7 @@
           <div class="flex items-center gap-3 min-w-0">
             <span id="ws-status" class="mono shrink-0">Bağlanıyor</span>
             <span aria-hidden="true">·</span>
-            <span id="vu-wrap" class="flex items-center gap-2 shrink-0">
+            <span id="vu-wrap" class="flex items-center gap-2 shrink-0" title="Ses seviyesini görmek için 'Sesi Aç' düğmesine basın">
               <span>VU</span>
               <span class="w-16 h-1.5 bg-[#0B0E14] rounded overflow-hidden inline-block">
                 <span id="vu-bar" class="block h-full bg-emerald-500 transition-[width] duration-75" style="width:0%"></span>
@@ -286,7 +286,7 @@
           <div id="kpi-outputs" class="text-xl font-bold mono text-white mt-0.5">1</div>
         </div>
         <div>
-          <div class="text-xs text-slate-400">Hava Durumu</div>
+          <div id="kpi-weather-label" class="text-xs text-slate-400 truncate">Hava Durumu</div>
           <div id="kpi-weather" class="text-xl font-bold mono text-white mt-0.5">--°C</div>
         </div>
       </div>
@@ -1088,22 +1088,22 @@
               <option value="60">60 fps (Akıcı Ticker/NDI)</option>
             </select>
           </div>
-          <div class="sm:col-span-3">
+          <div class="sm:col-span-2">
             <label class="block text-xs text-slate-400 mb-1">Video Bitrate</label>
             <input id="prof-vbit" class="field mono" value="4500k" />
           </div>
-          <div class="sm:col-span-3">
+          <div class="sm:col-span-2">
             <label class="block text-xs text-slate-400 mb-1">Ses Bitrate</label>
             <input id="prof-abit" class="field mono" value="192k" />
           </div>
-          <div class="sm:col-span-3">
+          <div class="sm:col-span-4">
             <label class="block text-xs text-slate-400 mb-1">Video Codec</label>
             <select id="prof-codec" class="field">
               <option value="h264">H.264 / AVC (RTMP + HLS + NDI)</option>
               <option value="h265">H.265 / HEVC (SRT/UDP/8K)</option>
             </select>
           </div>
-          <div class="sm:col-span-3">
+          <div class="sm:col-span-4">
             <label class="block text-xs text-slate-400 mb-1">Donanım Kodlayıcı</label>
             <select id="prof-hwaccel" class="field">
               <option value="auto">Otomatik GPU (NVENC/QSV/AMF → CPU)</option>
@@ -2074,6 +2074,8 @@
       }
 
       document.getElementById('kpi-outputs').textContent = String((s.outputs || []).filter((o) => o.enabled).length);
+      const wLabel = document.getElementById('kpi-weather-label');
+      if (wLabel) wLabel.textContent = s.weather?.city ? `Hava · ${s.weather.city}` : 'Hava Durumu';
       document.getElementById('kpi-weather').textContent = s.weather ? `${Math.round(s.weather.temp_c)}°C` : '--°C';
 
       renderPlaylist(s);
@@ -2082,10 +2084,19 @@
       const caps = s.media_health?.capabilities || {};
       const gpuEncList = Array.isArray(caps.video_encoders) ? caps.video_encoders : [];
       const gpuLabel = gpuEncList.length > 0 ? gpuEncList.join(', ') : 'CPU (libx264)';
+      const sdiReady = !!(caps.has_decklink && caps.has_decklink_ffmpeg);
+      const sdiText = sdiReady
+        ? 'DeckLink I/O'
+        : caps.has_decklink
+          ? 'DeckLink (FFmpeg eksik)'
+          : caps.has_directshow
+            ? 'DirectShow (Giriş)'
+            : 'Yok';
+      const sdiClass = sdiReady ? 'text-emerald-400' : caps.has_decklink ? 'text-amber-400' : caps.has_directshow ? 'text-sky-400' : 'text-slate-400';
       document.getElementById('caps-banner').innerHTML = `
         <span>CasparCG: <strong class="${caps.has_casparcg ? 'text-emerald-400' : 'text-amber-400'}">${caps.has_casparcg ? 'Hazır (Başsız)' : 'Kurulu değil'}</strong></span>
         <span>NDI: <strong class="${caps.has_casparcg ? 'text-emerald-400' : 'text-slate-400'}">${caps.has_casparcg ? 'Yerleşik' : 'Bekleniyor'}</strong></span>
-        <span>SDI: <strong class="${caps.has_sdi ? 'text-emerald-400' : 'text-slate-400'}">${caps.has_decklink || caps.has_sdi ? 'DeckLink I/O' : 'Yok'}</strong></span>
+        <span>SDI / Giriş: <strong class="${sdiClass}">${sdiText}</strong></span>
         <span>HTML5 Overlay: <strong class="text-emerald-400">Aktif</strong></span>
         <span>YouTube (yt-dlp): <strong class="${caps.has_yt_dlp ? 'text-emerald-400' : 'text-amber-400'}">${caps.has_yt_dlp ? 'Kurulu' : 'Yok'}</strong></span>`;
 
@@ -2322,7 +2333,7 @@
               <span class="block text-[11px] mono text-slate-400">${esc((o.type || '').toUpperCase())}</span>
             </span>
           </label>
-          <input data-out-url="${idx}" class="sm:col-span-4 field mono text-xs" value="${esc(o.type === 'sdi' ? (o.device_id || o.url || '') : (o.url || ''))}" placeholder="${o.type === 'sdi' ? 'DeckLink cihaz adı (ör. DeckLink Duo (1))' : 'Hedef URL'}" />
+          <input data-out-url="${idx}" class="sm:col-span-4 field mono text-xs" value="${esc(o.type === 'sdi' ? (o.device_id || o.url || '') : (o.url || ''))}" title="${esc(o.type === 'sdi' ? (o.device_id || o.url || '') : (o.url || ''))}" placeholder="${o.type === 'sdi' ? 'DeckLink cihaz adı (ör. DeckLink Duo (1))' : 'Hedef URL'}" />
           ${o.type === 'ndi'
             ? `<input data-out-bridge="${idx}" class="sm:col-span-3 field mono text-xs" value="${esc(o.bridge_url || '')}" placeholder="Opsiyonel Bridge (boş = CasparCG yerleşik NDI)" title="Boş bırakırsanız CasparCG üzerinden doğrudan ağa NDI yayını verilir" />`
             : o.type === 'sdi'

@@ -200,7 +200,14 @@ func (i *CasparCGRuntimeInstaller) runInstall() {
 
 func casparCGInstallDir() string {
 	if exe, err := os.Executable(); err == nil {
-		return filepath.Join(filepath.Dir(exe), "tools", "casparcg")
+		base := filepath.Dir(exe)
+		if strings.EqualFold(filepath.Base(base), "bin") {
+			parent := filepath.Dir(base)
+			if _, err := os.Stat(filepath.Join(parent, "configs", "config.yaml")); err == nil {
+				return filepath.Join(parent, "tools", "casparcg")
+			}
+		}
+		return filepath.Join(base, "tools", "casparcg")
 	}
 	return filepath.Join("tools", "casparcg")
 }
@@ -323,8 +330,24 @@ func (i *CasparCGRuntimeInstaller) downloadArchive(urlStr, dstPath string) error
 			return fmt.Errorf("CasparCG indirme akışı kesildi: %w", rerr)
 		}
 	}
+	if total > 0 && downloaded != total {
+		return fmt.Errorf("indirilen CasparCG arşivi eksik (%d / %d bayt)", downloaded, total)
+	}
 	if downloaded < minCasparCGArchiveBytes {
 		return fmt.Errorf("indirilen CasparCG arşivi eksik görünüyor (%d bayt)", downloaded)
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	f, err := os.Open(dstPath)
+	if err != nil {
+		return err
+	}
+	var magic [2]byte
+	_, mErr := io.ReadFull(f, magic[:])
+	f.Close()
+	if mErr != nil || magic[0] != 'P' || magic[1] != 'K' {
+		return fmt.Errorf("indirilen CasparCG dosyası geçerli bir ZIP arşivi değil")
 	}
 	return nil
 }

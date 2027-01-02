@@ -260,13 +260,18 @@ func prependLocalToolsToPath() {
 		return
 	}
 	baseDir := filepath.Dir(exePath)
+	parentDir := filepath.Dir(baseDir)
 	candidates := []string{
 		filepath.Join(baseDir, "tools"),
 		filepath.Join(baseDir, "tools", "casparcg"),
+		filepath.Join(parentDir, "tools"),
+		filepath.Join(parentDir, "tools", "casparcg"),
 	}
-	// Also detect tools\ffmpeg\*\bin (created by run.bat)
+	// Also detect tools\ffmpeg\*\bin (created by older setups)
 	ffMatches, _ := filepath.Glob(filepath.Join(baseDir, "tools", "ffmpeg", "*", "bin"))
 	candidates = append(candidates, ffMatches...)
+	ffParentMatches, _ := filepath.Glob(filepath.Join(parentDir, "tools", "ffmpeg", "*", "bin"))
+	candidates = append(candidates, ffParentMatches...)
 	// Also detect C:\ffmpeg\*\bin or C:\ffmpeg\bin
 	if runtime.GOOS == "windows" {
 		if _, err := os.Stat(`C:\ffmpeg\bin`); err == nil {

@@ -44,11 +44,14 @@ func DetectCasparCGBinary(configured string) string {
 	}
 	if exe, err := os.Executable(); err == nil {
 		base := filepath.Dir(exe)
+		parent := filepath.Dir(base)
 		candidates = append(candidates,
 			filepath.Join(base, "tools", "casparcg", "casparcg.exe"),
 			filepath.Join(base, "tools", "casparcg", "casparcg"),
 			filepath.Join(base, "casparcg", "casparcg.exe"),
 			filepath.Join(base, "casparcg", "casparcg"),
+			filepath.Join(parent, "tools", "casparcg", "casparcg.exe"),
+			filepath.Join(parent, "tools", "casparcg", "casparcg"),
 		)
 	}
 	// Relative workspace paths for local dev runs.
