@@ -736,7 +736,19 @@ func (s *Server) handleJumpPlaylistItem(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	snap := s.scheduler.Snapshot()
+	title := ""
+	if snap.CurrentItem != nil {
+		title = snap.CurrentItem.Title
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":              !snap.FailoverActive,
+		"state":           snap.State,
+		"failover_active": snap.FailoverActive,
+		"failover_reason": snap.FailoverReason,
+		"last_error":      snap.MediaHealth.LastError,
+		"current_title":   title,
+	})
 }
 
 func (s *Server) handleGetOverlays(w http.ResponseWriter, _ *http.Request) {

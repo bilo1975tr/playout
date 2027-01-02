@@ -115,53 +115,10 @@ jobs:
             throw "Inno Setup compiler (ISCC.exe) not found."
           }
 
-      - name: Download lightweight helper tools (yt-dlp, Deno)
+      - name: Note installer-managed runtime tools
         shell: pwsh
         run: |
-          $ProgressPreference = 'SilentlyContinue'
-          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-          $outDir = "bundle-tools"
-          if (Test-Path $outDir) { Remove-Item $outDir -Recurse -Force }
-          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-
-          function Invoke-DownloadWithRetry {
-            param([string]$Uri, [string]$OutFile, [int]$Attempts = 3)
-            for ($i = 1; $i -le $Attempts; $i++) {
-              try {
-                Write-Host "Downloading ($i/$Attempts): $Uri"
-                Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $OutFile -TimeoutSec 180
-                if ((Test-Path $OutFile) -and (Get-Item $OutFile).Length -gt 0) { return }
-              } catch {
-                Write-Warning "Download attempt $i failed: $($_.Exception.Message)"
-                if ($i -eq $Attempts) { throw }
-                Start-Sleep -Seconds 3
-              }
-            }
-            throw "Failed to download $Uri"
-          }
-
-          # 1. yt-dlp (YouTube/VOD resolution & caching)
-          Invoke-DownloadWithRetry -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile (Join-Path $outDir "yt-dlp.exe")
-
-          # 2. Deno (JS runtime for modern yt-dlp YouTube extraction)
-          $denoZip = Join-Path $outDir "deno.zip"
-          $denoTmp = Join-Path $outDir "deno-extract"
-          Invoke-DownloadWithRetry -Uri "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip" -OutFile $denoZip
-          Expand-Archive -Path $denoZip -DestinationPath $denoTmp -Force
-          $denoExe = Get-ChildItem -Path $denoTmp -Recurse -Filter "deno.exe" | Select-Object -First 1
-          if (-not $denoExe) { throw "deno.exe not found in archive" }
-          Copy-Item $denoExe.FullName (Join-Path $outDir "deno.exe") -Force
-          Remove-Item $denoZip, $denoTmp -Recurse -Force
-
-          foreach ($name in @("yt-dlp.exe", "deno.exe")) {
-            $p = Join-Path $outDir $name
-            if (-not (Test-Path $p) -or (Get-Item $p).Length -lt 1MB) {
-              throw "Missing or invalid bundled tool: $p"
-            }
-            $sizeMB = [Math]::Round((Get-Item $p).Length / 1MB, 1)
-            Write-Host "[OK] Bundled $name ($sizeMB MB)"
-          }
-          Write-Host "[OK] CasparCG Server + shared FFmpeg/FFprobe will be downloaded automatically during Setup."
+          Write-Host "[OK] CasparCG Server, FFmpeg/FFprobe, yt-dlp, and Deno will be downloaded during Setup only if not already installed."
 
       - name: Build Windows Setup Installer (.exe)
         shell: pwsh

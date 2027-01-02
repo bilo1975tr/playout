@@ -267,6 +267,16 @@
             <button type="button" data-transport="restore" class="btn btn-neutral">Normal Akış</button>
           </div>
 
+          <div id="op-status-bar" class="hidden px-3 py-2 rounded bg-amber-950/60 border border-amber-500/40 text-xs text-amber-100 space-y-1.5">
+            <div class="flex items-center justify-between gap-2">
+              <span id="op-status-text" class="truncate">Hazırlanıyor...</span>
+              <span id="op-status-elapsed" class="mono text-[11px] text-amber-300 shrink-0"></span>
+            </div>
+            <div class="h-1 w-full bg-slate-800/80 rounded overflow-hidden">
+              <div id="op-status-fill" class="h-full bg-amber-400 transition-all duration-300" style="width: 35%"></div>
+            </div>
+          </div>
+
           <div id="failover-alert" class="hidden px-3 py-2 rounded bg-red-950/70 border border-red-700/50 text-xs text-red-200 break-words [overflow-wrap:anywhere] max-h-40 overflow-y-auto"></div>
         </div>
       </div>
@@ -1625,11 +1635,23 @@
       video.addEventListener('playing', () => {
         fallback.classList.add('hidden');
         syncHtmlOverlayVisibility();
+        if (opStatusMode === 'busy' && opStatusIsHLS) clearOpStatus();
       });
       video.addEventListener('canplay', () => {
         if (!video.paused) {
           fallback.classList.add('hidden');
           syncHtmlOverlayVisibility();
+          if (opStatusMode === 'busy' && opStatusIsHLS) clearOpStatus();
+        }
+      });
+      video.addEventListener('waiting', () => {
+        if (latestState && latestState.state === 'PLAYING' && opStatusMode !== 'busy') {
+          setOpStatus('Arabelleğe alınıyor... Canlı önizleme sinyali bekleniyor.', 'busy', 0, true);
+        }
+      });
+      video.addEventListener('stalled', () => {
+        if (latestState && latestState.state === 'PLAYING' && opStatusMode !== 'busy') {
+          setOpStatus('Yayın verisi yavaş geliyor — arabelleğe alınıyor...', 'busy', 0, true);
         }
       });
       video.addEventListener('error', () => {
@@ -1776,12 +1798,71 @@
       }
     }
 
-    async function waitForHLSManifestAndPlay() {
+    let opStatusTimer = null;
+    let opStatusHideTimer = null;
+    let opStatusStartedAt = 0;
+    let opStatusMode = '';
+    let opStatusIsHLS = false;
+
+    function setOpStatus(msg, mode = 'busy', autoHideMs = 0, isHLS = false) {
+      const box = document.getElementById('op-status-bar');
+      const txt = document.getElementById('op-status-text');
+      const el = document.getElementById('op-status-elapsed');
+      const fill = document.getElementById('op-status-fill');
+      if (!box || !txt || !el || !fill) return;
+      if (opStatusHideTimer) { clearTimeout(opStatusHideTimer); opStatusHideTimer = null; }
+      if (opStatusTimer) { clearInterval(opStatusTimer); opStatusTimer = null; }
+
+      opStatusMode = mode;
+      opStatusIsHLS = !!isHLS;
+      txt.textContent = msg;
+      box.classList.remove('hidden', 'bg-amber-950/60', 'border-amber-500/40', 'text-amber-100', 'bg-red-950/70', 'border-red-700/50', 'text-red-200', 'bg-emerald-950/60', 'border-emerald-500/40', 'text-emerald-100');
+      fill.classList.remove('bg-amber-400', 'bg-red-400', 'bg-emerald-400');
+
+      if (mode === 'error') {
+        box.classList.add('bg-red-950/70', 'border-red-700/50', 'text-red-200');
+        fill.classList.add('bg-red-400');
+        fill.style.width = '100%';
+        el.textContent = '';
+      } else if (mode === 'ok') {
+        box.classList.add('bg-emerald-950/60', 'border-emerald-500/40', 'text-emerald-100');
+        fill.classList.add('bg-emerald-400');
+        fill.style.width = '100%';
+        el.textContent = '';
+      } else {
+        box.classList.add('bg-amber-950/60', 'border-amber-500/40', 'text-amber-100');
+        fill.classList.add('bg-amber-400');
+        opStatusStartedAt = Date.now();
+        el.textContent = '0s';
+        fill.style.width = '20%';
+        opStatusTimer = setInterval(() => {
+          const sec = Math.max(1, Math.floor((Date.now() - opStatusStartedAt) / 1000));
+          el.textContent = sec + 's';
+          fill.style.width = Math.min(92, 20 + sec * 6) + '%';
+        }, 500);
+      }
+      if (autoHideMs > 0) {
+        opStatusHideTimer = setTimeout(clearOpStatus, autoHideMs);
+      }
+    }
+
+    function clearOpStatus() {
+      const box = document.getElementById('op-status-bar');
+      if (opStatusTimer) { clearInterval(opStatusTimer); opStatusTimer = null; }
+      if (opStatusHideTimer) { clearTimeout(opStatusHideTimer); opStatusHideTimer = null; }
+      opStatusMode = '';
+      opStatusIsHLS = false;
+      if (box) box.classList.add('hidden');
+    }
+
+    async function waitForHLSManifestAndPlay(label = '') {
       const token = ++hlsWarmupToken;
       hlsWarmupActive = true;
       const video = document.getElementById('hls-video');
+      const prefix = label ? `"${label}" — ` : '';
+      setOpStatus(`${prefix}Arabelleğe alınıyor (HLS önizleme bekleniyor)...`, 'busy', 0, true);
       try {
-        for (let attempt = 0; attempt < 60; attempt++) {
+        for (let attempt = 0; attempt < 90; attempt++) {
           if (token !== hlsWarmupToken) return;
           try {
             const res = await fetch('/hls/live.m3u8', { method: 'HEAD', cache: 'no-store' });
@@ -1791,10 +1872,14 @@
               if (hlsInstance) hlsInstance.loadSource(bustUrl);
               else video.src = bustUrl;
               video.play().catch(() => {});
+              setOpStatus(`${prefix}Yayın hazır, önizleme başlatılıyor...`, 'ok', 2200, true);
               return;
             }
           } catch {}
-          await new Promise((r) => setTimeout(r, 200));
+          await new Promise((r) => setTimeout(r, 250));
+        }
+        if (token === hlsWarmupToken) {
+          setOpStatus(`${prefix}Önizleme henüz hazır değil (motor hazırlanıyor veya çıkış kapalı olabilir).`, 'error', 6000, false);
         }
       } finally {
         if (token === hlsWarmupToken) hlsWarmupActive = false;
@@ -1843,10 +1928,24 @@
     // Transport & Policy
     // -----------------------------------------------------------------------
     async function sendTransport(action) {
+      const labels = {
+        play: 'Yayın başlatılıyor...',
+        resume: 'Yayın sürdürülüyor...',
+        pause: 'Yayın duraklatılıyor...',
+        stop: 'Yayın durduruluyor...',
+        next: 'Sonraki öğeye geçiliyor...',
+        prev: 'Önceki öğeye dönülüyor...',
+        restore: 'Normal akışa dönülüyor...',
+      };
+      if (labels[action]) setOpStatus(labels[action], 'busy');
       try {
         await apiCall(`/api/transport/${action}`, 'POST', {});
-        if (['play', 'resume', 'next', 'prev'].includes(action)) waitForHLSManifestAndPlay();
-      } catch (err) { showToast(err.message, true); }
+        if (['play', 'resume', 'next', 'prev', 'restore'].includes(action)) waitForHLSManifestAndPlay();
+        else clearOpStatus();
+      } catch (err) {
+        setOpStatus(`İşlem başarısız: ${err.message}`, 'error', 6000);
+        showToast(err.message, true);
+      }
     }
 
     async function updatePolicyFromUI() {
@@ -2056,6 +2155,9 @@
       const fAlert = document.getElementById('failover-alert');
       if (s.failover_active) {
         fAlert.textContent = `FAILOVER AKTİF: ${s.failover_reason || 'Kaynak hatası.'}`;
+        fAlert.classList.remove('hidden');
+      } else if (s.state !== 'STOPPED' && s.media_health && s.media_health.last_error) {
+        fAlert.textContent = `YAYIN UYARISI: ${s.media_health.last_error}`;
         fAlert.classList.remove('hidden');
       } else {
         fAlert.classList.add('hidden');
@@ -2701,7 +2803,19 @@
         const id = t.dataset.id;
         const act = t.dataset.plAction;
         try {
-          if (act === 'play') { await apiCall(`/api/playlist/jump/${encodeURIComponent(id)}`, 'POST', {}); waitForHLSManifestAndPlay(); }
+          if (act === 'play') {
+            const targetItem = (latestState?.playlist || []).find((x) => x.id === id);
+            const itemTitle = targetItem ? targetItem.title : 'Seçilen içerik';
+            setOpStatus(`"${itemTitle}" yayına alınıyor... (Kaynak çözümleniyor / CasparCG hazırlanıyor)`, 'busy');
+            const resp = await apiCall(`/api/playlist/jump/${encodeURIComponent(id)}`, 'POST', {});
+            if (resp && resp.failover_active) {
+              const reason = resp.failover_reason || resp.last_error || 'Kaynak açılamadı.';
+              setOpStatus(`Yayına alınamadı: ${reason}`, 'error', 8000);
+              showToast(`Yayına alınamadı: ${reason}`, true);
+            } else {
+              waitForHLSManifestAndPlay((resp && resp.current_title) || itemTitle);
+            }
+          }
           else if (act === 'del') { await apiCall(`/api/playlist/${encodeURIComponent(id)}`, 'DELETE'); }
           else if (act === 'dup') { await apiCall(`/api/playlist/${encodeURIComponent(id)}/duplicate`, 'POST', {}); showToast('Öğe kopyalandı.'); }
           else if (act === 'break') { await apiCall(`/api/playlist/split-psa-break/${encodeURIComponent(id)}`, 'POST', {}); showToast('Kamu spotu arası eklendi.'); }
@@ -2717,7 +2831,10 @@
             document.getElementById('edit-mode').value = it.schedule_mode || 'sequential';
             openModal('modal-edit');
           }
-        } catch (err) { showToast(err.message, true); }
+        } catch (err) {
+          if (act === 'play') setOpStatus(`Yayına alınamadı: ${err.message}`, 'error', 8000);
+          showToast(err.message, true);
+        }
         return;
       }
 
@@ -3401,16 +3518,33 @@
       renderOutputsList();
     };
     document.getElementById('btn-save-outputs').onclick = async () => {
+      const btn = document.getElementById('btn-save-outputs');
+      const prevText = btn ? btn.textContent : 'Çıkışları Uygula';
+      const ndiEnabled = outputsDraft.some((o) => o.enabled && String(o.type).toLowerCase() === 'ndi');
+      if (btn) { btn.disabled = true; btn.textContent = 'Uygulanıyor...'; }
+      setOpStatus(
+        ndiEnabled
+          ? 'Çıkışlar uygulanıyor — NDI ve CasparCG yapılandırması yenileniyor (birkaç saniye sürebilir)...'
+          : 'Çıkışlar uygulanıyor — yayın motoru yapılandırması yenileniyor...',
+        'busy'
+      );
       try {
         await apiCall('/api/media/outputs', 'PUT', { outputs: outputsDraft });
         outputsDirty = false;
         renderOutputsList();
         loadCasparCGStatus();
         if (latestState && ['PLAYING', 'FAILOVER', 'EMERGENCY'].includes(latestState.state)) {
-          waitForHLSManifestAndPlay();
+          waitForHLSManifestAndPlay(ndiEnabled ? 'NDI + Çıkışlar' : 'Çıkışlar');
+        } else {
+          setOpStatus('Çıkış ayarları kaydedildi. Yayın başlatıldığında aktif olacaktır.', 'ok', 3500);
         }
-        showToast('Çıkışlar uygulandı.');
-      } catch (err) { showToast(err.message, true); }
+        showToast(ndiEnabled ? 'Çıkışlar uygulandı (NDI etkinleştirildi).' : 'Çıkışlar uygulandı.');
+      } catch (err) {
+        setOpStatus(`Çıkışlar uygulanamadı: ${err.message}`, 'error', 8000);
+        showToast(err.message, true);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = prevText; }
+      }
     };
 
     let casparPollTimer = null;

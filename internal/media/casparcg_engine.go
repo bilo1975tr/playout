@@ -549,12 +549,25 @@ func (e *CasparCGEngine) Start(ctx context.Context, req PlayRequest) error {
 		seekFrames = int(req.StartOffsetSec * float64(fps))
 	}
 
+	// Stop monitoring the previous item before issuing a potentially slow network PLAY
+	// so the old watchdog cannot fire a false FAILOVER while the operator switches clips.
+	e.mu.Lock()
+	e.runSeq++
+	seq = e.runSeq
+	if e.monitorCancel != nil {
+		e.monitorCancel()
+		e.monitorCancel = nil
+	}
+	e.mu.Unlock()
+
 	// If the exact clip was already pre-loaded via LOADBG AUTO and starts from beginning, trigger seamlessly.
 	var cmdErr error
 	var cmdLabel string
+	playCtx, playCancel := context.WithTimeout(ctx, 20*time.Second)
+	defer playCancel()
 	if prevStandbyRaw != "" && prevStandbyRaw == strings.TrimSpace(req.Item.Source) && seekFrames == 0 && !req.Loop && !req.ForceRestartMaster && prevStandbySrc != "" {
 		cmdLabel = fmt.Sprintf("PLAY %d-%d", casparVideoChannel, casparVideoLayer)
-		resp, err := e.amcp.Send(ctx, cmdLabel)
+		resp, err := e.amcp.Send(playCtx, cmdLabel)
 		if err != nil {
 			cmdErr = err
 		} else if !resp.OK() {
@@ -565,7 +578,7 @@ func (e *CasparCGEngine) Start(ctx context.Context, req PlayRequest) error {
 		if resSrc.seekableZero {
 			cmdLabel += " SEEKABLE 0"
 		}
-		cmdErr = e.amcp.PlayWithOptions(ctx, casparVideoChannel, casparVideoLayer, playSrc, req.Loop, seekFrames, resSrc.seekableZero)
+		cmdErr = e.amcp.PlayWithOptions(playCtx, casparVideoChannel, casparVideoLayer, playSrc, req.Loop, seekFrames, resSrc.seekableZero)
 	}
 	if cmdErr != nil && resSrc.fromCache && strings.Contains(cmdErr.Error(), "404") {
 		log.Printf("[CASPAR] Onbellek dosyasi reddedildi (%s -> %v), canli akis koprusu ile deneniyor...", playSrc, cmdErr)
@@ -1193,25 +1206,30 @@ func (e *CasparCGEngine) monitorPlayback(ctx context.Context, seq uint64, itemID
 			}
 		}
 
-		// Stall watchdog (allow sufficient initial stream probe/open window before first active frame).
+		// Stall watchdog (allow sufficient initial stream probe/open window and network buffering tolerance).
 		if stallSec > 0 {
 			effectiveStall := time.Duration(stallSec) * time.Second
 			if !seenActive {
-				minInit := 15 * time.Second
+				minInit := 18 * time.Second
 				if isLive || ytToken != "" {
-					minInit = 25 * time.Second
+					minInit = 30 * time.Second
 				}
 				if effectiveStall < minInit {
 					effectiveStall = minInit
 				}
+			} else if isLive || ytToken != "" {
+				if effectiveStall < 20*time.Second {
+					effectiveStall = 20 * time.Second
+				}
 			}
 			if time.Since(lastProgressAt) > effectiveStall {
+				reportedSec := int(effectiveStall.Seconds())
 				e.mu.Lock()
 				e.failoverCount++
-				e.lastError = fmt.Sprintf("CasparCG %ds boyunca kare ilerlemesi algılamadı", stallSec)
+				e.lastError = fmt.Sprintf("CasparCG %ds boyunca kare ilerlemesi algılamadı", reportedSec)
 				e.mu.Unlock()
 				if onFailover != nil {
-					go onFailover(fmt.Sprintf("CasparCG yayın donması (%ds)", stallSec))
+					go onFailover(fmt.Sprintf("CasparCG yayın donması (%ds)", reportedSec))
 				}
 				return
 			}

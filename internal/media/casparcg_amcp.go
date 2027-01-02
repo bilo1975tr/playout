@@ -46,7 +46,7 @@ func NewAMCPClient(addr string) *AMCPClient {
 	}
 	return &AMCPClient{
 		addr:    addr,
-		timeout: 5 * time.Second,
+		timeout: 15 * time.Second,
 	}
 }
 

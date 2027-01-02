@@ -51,6 +51,7 @@ type Engine struct {
 	lastPSAInjectedAt   time.Time
 	preEmergency        *domain.PlaylistItem
 	emergencySource     string
+	mediaGen            uint64
 	onStateChange       func(domain.PlayoutSnapshot)
 }
 
@@ -494,6 +495,7 @@ func (e *Engine) Pause() error {
 	}
 	e.pausedElapsed = time.Since(e.itemStartedAt)
 	e.state = domain.StatePaused
+	e.mediaGen++
 	pe := e.pausedElapsed
 	e.mu.Unlock()
 
@@ -520,6 +522,7 @@ func (e *Engine) Stop() error {
 	e.failoverItem = nil
 	e.endFillerActive = false
 	e.endFillerItem = nil
+	e.mediaGen++
 	e.mu.Unlock()
 
 	log.Printf("[SCHED] Stop (onceki state=%s)", prevState)
@@ -1448,6 +1451,15 @@ func (e *Engine) startMediaForIndexWithOffset(idx int, loop bool, startOffsetSec
 	}
 	item := e.playlist[idx]
 	e.state = domain.StatePlaying
+	e.failoverActive = false
+	e.failoverReason = ""
+	e.failoverUntil = nil
+	e.failoverRecoveryIdx = -1
+	e.failoverItem = nil
+	e.endFillerActive = false
+	e.endFillerItem = nil
+	e.mediaGen++
+	gen := e.mediaGen
 	if resetTimer {
 		e.itemStartedAt = time.Now().UTC()
 	}
@@ -1486,6 +1498,13 @@ func (e *Engine) startMediaForIndexWithOffset(idx int, loop bool, startOffsetSec
 		Loop:            loop,
 	})
 	if err != nil {
+		e.mu.RLock()
+		stale := e.mediaGen != gen
+		e.mu.RUnlock()
+		if stale {
+			log.Printf("[SCHED] Eski media.Start hatasi yoksayildi (yeni komut aktif): idx=%d item=%q err=%s", idx, item.Title, redactSchedSource(err.Error()))
+			return nil
+		}
 		log.Printf("[SCHED] media.Start HATA -> failover: idx=%d item=%q err=%s", idx, item.Title, redactSchedSource(err.Error()))
 		e.TriggerFailover(err.Error())
 		return nil
@@ -1497,6 +1516,15 @@ func (e *Engine) startMediaForIndexWithOffset(idx int, loop bool, startOffsetSec
 // RefreshLiveOverlays reapplies updated burned-in overlays/weather/ticker to the active FFmpeg broadcast stream
 // while preserving both the current item playback position and continuous ticker phase.
 func (e *Engine) RefreshLiveOverlays() {
+	if lo, ok := e.media.(interface{ RefreshLiveOverlays() bool }); ok && lo.RefreshLiveOverlays() {
+		log.Printf("[SCHED] RefreshLiveOverlays: HTML5 overlay katmanı güncellendi (CasparCG)")
+		e.notify()
+		return
+	}
+	e.restartActiveStream(true)
+}
+
+func (e *Engine) restartActiveStream(forceRestartMaster bool) {
 	e.mu.RLock()
 	st := e.state
 	idx := e.currentIndex
@@ -1512,12 +1540,7 @@ func (e *Engine) RefreshLiveOverlays() {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if lo, ok := e.media.(interface{ RefreshLiveOverlays() bool }); ok && lo.RefreshLiveOverlays() {
-		log.Printf("[SCHED] RefreshLiveOverlays: HTML5 overlay katmanı güncellendi (CasparCG)")
-		e.notify()
-		return
-	}
-	log.Printf("[SCHED] RefreshLiveOverlays: state=%s idx=%d endFiller=%v", st, idx, endFiller)
+	log.Printf("[SCHED] restartActiveStream: state=%s idx=%d endFiller=%v forceRestart=%v", st, idx, endFiller, forceRestartMaster)
 
 	var curWeather *domain.WeatherData
 	var weatherList []domain.WeatherData
@@ -1537,7 +1560,7 @@ func (e *Engine) RefreshLiveOverlays() {
 				WeatherCities:      weatherList,
 				TickerOffsetSec:    e.overlays.TickerOffsetSeconds(),
 				StallTimeoutSec:    stallSec,
-				ForceRestartMaster: true,
+				ForceRestartMaster: forceRestartMaster,
 				Loop:               true,
 				UseTestSrc:         !sourceExistsOrStream(endItem.Source),
 			})
@@ -1561,7 +1584,7 @@ func (e *Engine) RefreshLiveOverlays() {
 				StartOffsetSec:     elapsed,
 				TickerOffsetSec:    e.overlays.TickerOffsetSeconds(),
 				StallTimeoutSec:    stallSec,
-				ForceRestartMaster: true,
+				ForceRestartMaster: forceRestartMaster,
 				Loop:               false,
 				UseTestSrc:         !sourceExistsOrStream(it.Source),
 			})
@@ -1591,7 +1614,7 @@ func (e *Engine) RefreshLiveOverlays() {
 			WeatherCities:      weatherList,
 			TickerOffsetSec:    e.overlays.TickerOffsetSeconds(),
 			StallTimeoutSec:    stallSec,
-			ForceRestartMaster: true,
+			ForceRestartMaster: forceRestartMaster,
 			Loop:               true,
 			UseTestSrc:         !sourceExistsOrStream(src),
 		})
@@ -1616,7 +1639,7 @@ func (e *Engine) RefreshLiveOverlays() {
 			WeatherCities:      weatherList,
 			TickerOffsetSec:    e.overlays.TickerOffsetSeconds(),
 			StallTimeoutSec:    stallSec,
-			ForceRestartMaster: true,
+			ForceRestartMaster: forceRestartMaster,
 			Loop:               true,
 			UseTestSrc:         !sourceExistsOrStream(fallbackItem.Source),
 		})
@@ -1800,7 +1823,11 @@ func (e *Engine) UpdateOutputs(outputs []domain.OutputTarget) domain.PlayoutSnap
 	log.Printf("[SCHED] Cikislar guncellendi: toplam=%d aktif=%d (%s) yayinAktif=%v",
 		len(outputs), enabledCount, strings.Join(types, ","), active)
 	if active {
-		e.RefreshLiveOverlays()
+		// For CasparCG, false lets ensureServerLocked compare casparcg.config XML SHA-1 and restart
+		// immediately only when outputs (NDI/SDI/RTMP/HLS/SRT/UDP) actually changed.
+		// For FFmpeg, true forces an immediate muxer restart with the new outputs.
+		forceRestart := e.media.Capabilities().ActiveEngine != "casparcg"
+		e.restartActiveStream(forceRestart)
 	} else {
 		e.notify()
 	}
